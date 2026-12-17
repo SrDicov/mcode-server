@@ -71,6 +71,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mcode-core",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

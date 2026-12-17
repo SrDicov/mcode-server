@@ -1098,7 +1098,11 @@ impl DaemonReactor {
         let wd = self.cfg.workdir.clone();
         std::fs::create_dir_all(&wd)?;
         let sandbox = SandboxPlan::prepare(&wd, false)?;
-        let workdir = WorkdirHandle::open(&wd, self.runtime_cfg.allow_outside_reads)?;
+        let workdir = WorkdirHandle::open(
+            &wd,
+            self.runtime_cfg.allow_outside_reads,
+            &self.cfg.state_dir.join("locks"),
+        )?;
         let mut ext = Ext {
             skills: discover_skills_in(&skill_roots(&wd)),
             ..Ext::default()

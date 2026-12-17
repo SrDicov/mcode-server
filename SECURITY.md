@@ -20,8 +20,10 @@ This document states the trust boundaries and fail-closed guarantees of `mcode-d
      `../` traversal, symlinks (including `/proc/self/root`), and absolute paths outside the workdir fail closed.
      Non-regular files are rejected; regular file reads/writes are capped at `8 MiB` (`H-5`).
    - `write_file` and `edit_file` write atomically (`tmp + fdatasync + rename + fsync(dir)`).
-   - `flock(.lock)` is **per session**, not per file. Atomic writes prevent corruption, but two concurrent
-     sessions editing the same file can still lose each other's updates (no file-level lock in the MVP).
+   - `write_file`/`edit_file` take an exclusive advisory `flock` on a per-target lock file
+     (`<state_dir>/locks/<sha256(canonical workdir + rel path)>.lock`, dir `0700`); `edit_file` holds it
+     across the entire read-modify-write, so concurrent sessions cannot lose each other's updates. A
+     separate per-session `.lock` still pins session slots.
 
 2. **Untrusted model output.** Provider SSE output is untrusted input.
    - Tool calls are parsed as typed JSON and executed only after permission/plan checks.
@@ -61,16 +63,28 @@ This document states the trust boundaries and fail-closed guarantees of `mcode-d
 - Remote network exposure: the daemon exposes only a local Unix socket and makes outbound HTTPS requests.
 - Multi-user isolation: the daemon is single-UID; any process of the same UID with socket access is trusted
   at the transport boundary. Accepted limitations below assume that boundary.
-- **Media disk quota/TTL:** `MediaStore` keeps every ingested blob under `<state_dir>/media/` (state dir is
-  `0700`) with no per-ingest quota or expiry; a buggy or malicious client with socket access can fill disk.
-- **Media integrity:** blobs are re-validated on fetch by magic, size, and mime/byte-length against the
-  in-memory entry, but content is not checksummed. A same-magic/same-size on-disk tamper is not detected;
-  WAL persists `{id, mime, size}`, not a SHA-256 (deviation from the original Phase 4 sketch).
-- **Extractor temp-dir TOCTOU:** the temp dir is `0700`, 64-bit random, and files are created exclusively;
-  a same-UID process racing the window between creating the dir and creating its files is out of the
-  single-UID trust boundary.
-- **File-level edit locks:** `flock(.lock)` is per session, not per file. Concurrent writes are atomic and
-  never corrupt a file, but two sessions editing the same file can lose updates.
+- **Media quota/TTL limits:** `MediaStore` enforces a **global** `256 MiB` accounting cap on
+  `<state_dir>/media/` (blob length + fixed `32 B` sidecar allowance per blob) and a `24 h` TTL by mtime
+  (swept on init, insert, and fetch). Accounting ignores filesystem block rounding, inodes, temporary
+  residue, and the in-memory `entries` index/RAM; `insert` rescans the media directory (`O(n)` per
+  insert). Limits are not per-session; TTL is checked lazily on fetch and swept on init/insert, so an
+  expired blob can remain on disk until the next operation. All assume the same-UID boundary.
+- **Media integrity scope:** content is SHA-256 hashed into a `0600` `<id>.sha256` sidecar next to the
+  `0600` blob; every fetch checks magic/size/mime, the in-memory entry, and the sidecar (missing or
+  mismatched sidecar fails closed with `Internal`). Blob/sidecar opens use `O_NOFOLLOW` and the sidecar
+  read is capped at 32 B; temp writes are `O_EXCL`. The media dir is `fsync`ed after sidecar rename. The
+  WAL still persists `{id, mime, size}` without the checksum; same-UID deletion of both blob and sidecar
+  is outside the boundary. Blobs persisted before checksum hardening (no sidecar) fail closed with
+  `Internal "stored media checksum missing"` until re-ingested or expired.
+- **Extractor temp dir:** created `0700` with a 64-bit random name under the system temp base
+  (`TMPDIR`/`/tmp`; daemon env is trusted) outside the untrusted workdir; stdout/stderr files are
+  `O_EXCL|O_NOFOLLOW` and inherited as open fds. Other UIDs cannot enter; same-UID processes are inside
+  the trust boundary.
+- **File-lock scope:** advisory `flock` only, with a `5 s` acquisition timeout (busy lock fails closed
+  with `Timeout` instead of hanging the reactor). Scope is one `state_dir`: two daemons with different
+  `--state-dir` values over the same workdir do not share locks, and a same-UID process that bypasses
+  `fs_safe` and writes the file directly does not take the lock. Zero-byte lock files live under
+  `<state_dir>/locks/` (`0700`) and accumulate per distinct edited path (not garbage-collected).
 - **Unauthorized Telegram callbacks:** `callback_query` from a user outside `TELEGRAM_ALLOWED_USERS` is
   dropped without `answerCallbackQuery`. Telegram clients may show a spinner, but the bot makes no
   unauthenticated outbound API call that could be amplified.

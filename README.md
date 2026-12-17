@@ -97,6 +97,9 @@ with `systemd-analyze verify deploy/systemd/*.service` and
   1,689 KiB, daemon ELF 1,887,436 B) are enforced by `scripts/measure_mem.sh`
   and `scripts/measure_shot.sh`; history and `smaps` breakdown in `BENCH.md`.
   They are measured with nightly + `build-std` + `panic=immediate-abort`.
+- Media: `<state_dir>/media/` has a `256 MiB` accounting cap (blob + `32 B` sidecar allowance; not
+  filesystem blocks/inodes/RAM) and a `24 h` TTL; each blob has a `0600` SHA-256 sidecar verified on
+  fetch. File writes/edits serialize across sessions via per-path `flock` under `<state_dir>/locks/`.
 - Security model, trust boundaries, and accepted out-of-scope items:
   `SECURITY.md`.
 - Phase-by-phase verification log with `file:line` evidence:

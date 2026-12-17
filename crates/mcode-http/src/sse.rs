@@ -138,7 +138,7 @@ impl SseTranslator {
                 project_id: crate::types::PROJECT_ID,
                 slug: session_name,
                 title: session_name,
-                version: env!("CARGO_PKG_VERSION"),
+                version: crate::OPENCODE_COMPAT_VERSION,
             },
         );
 
@@ -153,7 +153,7 @@ impl SseTranslator {
                 project_id: crate::types::PROJECT_ID,
                 directory: &self.workdir,
                 title: session_name.to_string(),
-                version: env!("CARGO_PKG_VERSION"),
+                version: crate::OPENCODE_COMPAT_VERSION,
                 time: V1SessionTime {
                     created: now_ms,
                     updated: now_ms,
@@ -186,7 +186,7 @@ impl SseTranslator {
                     project_id: crate::types::PROJECT_ID,
                     directory: &self.workdir,
                     title: session_name.to_string(),
-                    version: env!("CARGO_PKG_VERSION"),
+                    version: crate::OPENCODE_COMPAT_VERSION,
                     time: V1SessionTime {
                         created: 0,
                         updated: 0,

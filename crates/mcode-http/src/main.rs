@@ -42,6 +42,7 @@ use types::{
 use wal_read::{WalCache, WalMessage, WalRole};
 
 const DEFAULT_BIND: &str = "127.0.0.1:4096";
+const OPENCODE_COMPAT_VERSION: &str = "2.5.1";
 const MAX_HTTP_HEAD: usize = 16 * 1024;
 const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
 const MAX_TCP_CLIENTS: usize = 64;
@@ -1402,6 +1403,53 @@ impl HttpServer {
         // Route matching: v1 & v2
         match (m, p) {
             ("POST", "/api/pair") => self.handle_pair_issue(client_id, ka),
+            ("GET", "/") | ("HEAD", "/") => {
+                let body = b"<!doctype html><html><head><title>M-Code Server</title></head><body><h1>M-Code Server</h1><p>OpenCode-compatible API server.</p></body></html>";
+                let conn = if ka { "keep-alive" } else { "close" };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n",
+                    body.len()
+                );
+                let mut out = head.into_bytes();
+                if m == "GET" {
+                    out.extend_from_slice(body);
+                }
+                self.send_raw_http(client_id, &out, ka);
+            }
+            ("GET", "/openapi.json") => {
+                #[derive(Serialize)]
+                struct OpenApiInfo<'a> {
+                    title: &'a str,
+                    version: &'a str,
+                }
+                #[derive(Serialize)]
+                struct OpenApiDoc<'a> {
+                    openapi: &'a str,
+                    info: OpenApiInfo<'a>,
+                    paths: HashMap<&'a str, HashMap<&'a str, ()>>,
+                }
+                let mut paths = HashMap::new();
+                for path in [
+                    "/api/info",
+                    "/api/event",
+                    "/api/session",
+                    "/api/project",
+                    "/api/location",
+                    "/api/model",
+                    "/api/provider",
+                ] {
+                    paths.insert(path, HashMap::new());
+                }
+                let doc = OpenApiDoc {
+                    openapi: "3.1.0",
+                    info: OpenApiInfo {
+                        title: "OpenCode",
+                        version: OPENCODE_COMPAT_VERSION,
+                    },
+                    paths,
+                };
+                self.send_json(client_id, 200, &doc, ka);
+            }
             ("GET", "/global/health") | ("GET", "/api/health") => {
                 self.start_control_rpc(
                     client_id,
@@ -1595,7 +1643,10 @@ impl HttpServer {
             | ("GET", "/api/plugin")
             | ("GET", "/api/mcp")
             | ("GET", "/api/form")
-            | ("GET", "/api/pty") => {
+            | ("GET", "/api/pty")
+            | ("GET", "/api/shell")
+            | ("GET", "/api/fs/list")
+            | ("GET", "/api/fs/find") => {
                 #[derive(Serialize)]
                 struct EmptyListResp<'a> {
                     location: LocationPublicRef<'a>,
@@ -1609,6 +1660,102 @@ impl HttpServer {
                 };
                 let raw = encode_json_http(200, &resp, ka);
                 self.send_raw_http(client_id, &raw, ka);
+            }
+            ("GET", "/api/experimental/job") | ("GET", "/api/experimental/automation") => {
+                #[derive(Serialize)]
+                struct EmptyDataResp {
+                    data: [(); 0],
+                }
+                self.send_json(client_id, 200, &EmptyDataResp { data: [] }, ka);
+            }
+            ("GET", "/api/experimental/voice/models") => {
+                #[derive(Serialize)]
+                struct VoiceModelsResp {
+                    data: VoiceModelsData,
+                }
+                #[derive(Serialize)]
+                struct VoiceModelsData {
+                    models: [(); 0],
+                    default: Option<String>,
+                }
+                self.send_json(
+                    client_id,
+                    200,
+                    &VoiceModelsResp {
+                        data: VoiceModelsData {
+                            models: [],
+                            default: None,
+                        },
+                    },
+                    ka,
+                );
+            }
+            ("GET", "/api/experimental/flag") => {
+                #[derive(Serialize)]
+                struct FlagsResp<'a> {
+                    location: LocationPublicRef<'a>,
+                    data: HashMap<&'static str, bool>,
+                }
+                let resp = FlagsResp {
+                    location: LocationPublicRef {
+                        directory: &self.cfg.workdir,
+                    },
+                    data: HashMap::new(),
+                };
+                let raw = encode_json_http(200, &resp, ka);
+                self.send_raw_http(client_id, &raw, ka);
+            }
+            ("GET", "/api/config/shell") => {
+                let empty: [(); 0] = [];
+                self.send_json(client_id, 200, &empty, ka);
+            }
+            ("GET", "/api/experimental/push") => {
+                #[derive(Serialize)]
+                struct PushInfoResp {
+                    data: PushInfo,
+                }
+                #[derive(Serialize)]
+                struct PushInfo {
+                    settings: HashMap<&'static str, bool>,
+                    devices: [(); 0],
+                    sessions: HashMap<&'static str, bool>,
+                }
+                self.send_json(
+                    client_id,
+                    200,
+                    &PushInfoResp {
+                        data: PushInfo {
+                            settings: HashMap::new(),
+                            devices: [],
+                            sessions: HashMap::new(),
+                        },
+                    },
+                    ka,
+                );
+            }
+            ("PUT", path) if path.starts_with("/api/experimental/push/device/") => {
+                #[derive(Serialize)]
+                struct PushRegisteredResp {
+                    data: PushRegistered,
+                }
+                #[derive(Serialize)]
+                struct PushRegistered {
+                    #[serde(rename = "publicKey")]
+                    public_key: String,
+                }
+                self.send_json(
+                    client_id,
+                    200,
+                    &PushRegisteredResp {
+                        data: PushRegistered {
+                            public_key: String::new(),
+                        },
+                    },
+                    ka,
+                );
+            }
+            ("DELETE", path) if path.starts_with("/api/experimental/push/device/") => {
+                self.send_no_content(client_id, ka);
             }
             ("GET", "/api/model") => {
                 self.start_control_rpc(
@@ -2474,12 +2621,13 @@ impl HttpServer {
                     self.send_client_error(cid, ka, 502, "Bad health result");
                     return;
                 };
+                let _ = h.daemon_version;
                 self.send_json(
                     cid,
                     200,
                     &V1HealthResp {
                         healthy: true,
-                        version: &h.daemon_version,
+                        version: OPENCODE_COMPAT_VERSION,
                     },
                     ka,
                 );
@@ -2489,13 +2637,14 @@ impl HttpServer {
                     self.send_client_error(cid, ka, 502, "Bad health result");
                     return;
                 };
+                let _ = h.daemon_version;
                 let url = format!("http://{}", self.cfg.bind);
                 let urls = [url.as_str()];
                 self.send_json(
                     cid,
                     200,
                     &V2ServerInfoResp {
-                        version: &h.daemon_version,
+                        version: OPENCODE_COMPAT_VERSION,
                         pid: std::process::id(),
                         urls: &urls,
                         paths: V2ServerPaths { tmp: "/tmp" },
@@ -3377,7 +3526,7 @@ fn build_v1_session_info<'a>(
         project_id: PROJECT_ID,
         directory: workdir,
         title,
-        version: env!("CARGO_PKG_VERSION"),
+        version: OPENCODE_COMPAT_VERSION,
         time: V1SessionTime { created, updated },
     }
 }

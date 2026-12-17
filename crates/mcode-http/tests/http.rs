@@ -698,7 +698,7 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     );
     assert_eq!(s, 200);
     let info: Value = serde_json::from_str(&b).unwrap();
-    assert_eq!(info["version"], "0.1.0-test");
+    assert_eq!(info["version"], "2.5.1");
 
     // Official app pairing: POST /api/pair -> one-time link -> token accepted as Basic password.
     let (s, _, b) = http_call(

@@ -47,14 +47,29 @@ sudo systemctl enable --now mcode-daemon mcode-tg mcode-http
 ```
 
 `mcode-daemon.service` uses `MemoryMax=512M` (the daemon cgroup includes its tool
-children), `mcode-tg.service` and `mcode-http.service` use `MemoryMax=8M`,
-all use `Restart=always`, `NoNewPrivileges=yes`, strict filesystem protection and
-an `AF_UNIX/AF_INET/AF_INET6`-only socket family filter. `mcode-http` binds
-`127.0.0.1:4096` by default; expose remotely via Tailscale / SSH tunnel or a TLS
-reverse proxy (`caddy`/`nginx`) in front of `127.0.0.1:4096` (`mcode-http` refuses
-non-loopback binds without `MCODE_HTTP_PASSWORD`). Connect `opencode-mobile`
-manually with URL + `opencode` + `MCODE_HTTP_PASSWORD`, or `opencode --server http://...`. Runtime state lives in
-`/var/lib/mcode`; the control socket is `/run/mcode/control.sock` (`mcd/1` NDJSON).
+children), `mcode-tg.service` uses `MemoryMax=8M`, and `mcode-http.service` uses
+`MemoryMax=64M` for active WAL/SSE burst headroom (`http_idle` stays `<= 8 MiB` in
+`measure_mem.sh`). All use `Restart=always`, `NoNewPrivileges=yes`, strict
+filesystem protection and an `AF_UNIX/AF_INET/AF_INET6`-only socket family filter.
+`mcode-http` binds `127.0.0.1:4096` by default; runtime state lives in
+`/var/lib/mcode` and the control socket is `/run/mcode/control.sock` (`mcd/1` NDJSON).
+
+## OpenCode Mobile
+
+Use manual server connection in `alvarolorentedev/opencode-mobile` or the OpenCode TUI:
+
+- **Mobile app (`alvarolorentedev/opencode-mobile`):**
+  - **URL:** `http://<tailscale-ip>:4096` (if bound to the Tailscale IP / proxied over `tailscale0`) or `http://127.0.0.1:4096` over an SSH local forward (`ssh -N -L 4096:127.0.0.1:4096 <user>@<vps>`).
+  - **Username:** `opencode` (or `MCODE_HTTP_USERNAME`).
+  - **Password:** the `MCODE_HTTP_PASSWORD` value stored in `/etc/mcode/mcode-http.env` (mode `0600`).
+- **OpenCode TUI / CLI (`opencode 2.6.0` verified):**
+  - With password auth: `OPENCODE_SERVER_PASSWORD=<pass> opencode --server http://127.0.0.1:4096` or `opencode --server http://opencode:<pass>@127.0.0.1:4096` (OpenCode `2.6.0` reads `OPENCODE_SERVER_PASSWORD` or URL userinfo rather than a `--password` CLI flag).
+  - Loopback without password: `opencode --server http://127.0.0.1:4096`.
+- **Security & compatibility limits:**
+  - Plain HTTP is only acceptable on loopback, Tailscale (`tailscale0`), or inside an SSH tunnel; `mcode-http` refuses non-loopback binds without `MCODE_HTTP_PASSWORD`/`MCODE_HTTP_PASSWORD_FILE`. For public internet access, keep `127.0.0.1:4096` and terminate TLS in a local reverse proxy (`caddy`/`nginx`).
+  - **Rune Web UI (WASM bundle)** is **not supported**: `mcode-http` does not serve static WASM/JS frontend assets in order to keep the adapter minimal and well under its idle memory budget.
+  - **Official QR pairing (`opencode pair` / OpenTunnel)** is **not supported**; use manual server configuration in `alvarolorentedev/opencode-mobile`.
+  - **Intermediate `ToolStatus` progress:** `mcode-daemon` currently streams `Reasoning` and `Text` blocks on `turn.delta` (not intermediate `ToolStatus`); tool calls surface live during `permissions.prompt` (`ask`) and in persisted WAL message history (`GET */session/:id/message`).
 
 ## Firewall (nftables)
 

@@ -18,9 +18,10 @@ RestartSec=2
 TimeoutStopSec=5
 UMask=0077
 
-# Memory ceiling for the adapter process; mcode-http self-confines with
-# Landlock (read-only sessions/ only, never auth) + seccomp right after bind.
-MemoryMax=8M
+# Runtime cgroup ceiling for burst WAL/SSE buffers (`http_idle` stays <= 8 MiB
+# in `measure_mem.sh`); mcode-http self-confines with Landlock (read-only sessions/
+# only, never auth) + seccomp right after bind.
+MemoryMax=64M
 MemorySwapMax=0
 TasksMax=32
 

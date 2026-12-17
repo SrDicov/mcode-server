@@ -195,3 +195,28 @@ User chose to implement all four serious reservations instead of only documentin
 - Veredictos independientes Fase A:
   - `mcode-http-verifier` (re-review tras fix `auth.rs` + seguimientos): **APROBADO** (`108 passed / 0 failed / 3 ignored`, 3 fuzzers, `TEAR_MBT_PASS`, 0 bloqueantes).
   - `mcode-http-mem-auditor` (`MCODE_SKIP_BUILD=1 ./scripts/measure_mem.sh`, 2 corridas deterministas `0 KiB` dispersión): **APROBADO** (`MEMORY_GATES_PASS`; `http_elf_bytes=415,880 B`, `http_idle: uss_kb=416 rss_kb=424 pss_kb=416 dirty_kb=32 shared_clean_kb=8` vs límite `8,192 KiB`; `daemon_elf_bytes=1,456,440 B`, `cold_idle uss_kb=940`, `warm_idle_real_tls rss_kb=1,368`, `active_delta_uss_kb=80`). Discrepancia investigada: la corrida inmediata tras `cargo build` dio `cold_idle=816 KiB` / `http_idle dirty_kb=416` por writeback reciente de página en caché, convergiendo en estado estacionario (`MCODE_SKIP_BUILD=1`) a `940` / `32 KiB` dirty con dispersión `0 KiB`.
+
+## Merge a `main` (`Fase C`)
+
+- `1873fae Merge branch 'feat/mcode-http'` + `b36ddf3 Merge branch 'hardening/media-locks'` sobre `main` (`SECURITY.md` y `docs/walkthrough.md` unificados conservando las 4 reservas + `Remote HTTP TLS`, `Cargo.lock` regenerado vía `cargo check --workspace`).
+- Gates completos ejecutados en `main` (`b36ddf3`):
+  - `cargo fmt --check` + `tear-mbt` fmt → exit `0`
+  - `cargo clippy --workspace --all-targets -- -D warnings` + `tear-mbt` clippy → exit `0`
+  - `cargo test --workspace` → **112 passed, 0 failed, 3 ignored** (`1` cli, `26` core + 3 ignored, `49` daemon, `11+2` http, `0+5` shot, `17+1` tg)
+  - `cargo test --release -p mcode-core -- --ignored` → **3 passed, 0 failed** (`0.69s`)
+  - `cargo check --lib -p mcode-core` (`host`, `x86_64-unknown-none`, `aarch64-unknown-linux-musl`) → exit `0`
+  - `cargo run --manifest-path tear-mbt/Cargo.toml` → `TEAR_MBT_PASS: Phase 1 + Phase 2 + Phase 3 + HTTP invariants verified`
+  - `shellcheck scripts/*.sh && bash -n scripts/*.sh` → exit `0`
+  - `./scripts/measure_mem.sh` → `MEMORY_GATES_PASS` (`daemon_elf_bytes=1460536`, `http_elf_bytes=415880`, `cold_idle uss_kb=912`, `http_idle uss_kb=416`, `warm_idle rss_kb=1348`, `warm_idle_real_tls rss_kb=1432`, `active_delta_uss_kb=80`)
+  - `./scripts/measure_shot.sh` → `MEMORY_SHOT_PASS` (`shot_elf_bytes=145624`, `shot_peak_vmhwm_kb=708`, `shot_no_display_exit=3`)
+  - `smoke_aarch64.sh` en `main`: **no ejecutado en el host** (CI exige `zig 0.13.0` con sha256 pin; el host tiene `zig 0.17.1`).
+
+## OpenCode Mobile compat (`Fase D`) y Deploy (`Fase E`)
+
+- Probado `mcode-daemon --standalone --base-url http://127.0.0.1:<mock> --yolo` + `MCODE_HTTP_PASSWORD=testpass mcode-http` con `curl` y `opencode 2.6.0`:
+  - Negativa: `GET /api/info` sin credenciales → `HTTP/1.1 401 Unauthorized` + `WWW-Authenticate: Basic realm="Secure Area"`.
+  - Positiva (`-u opencode:testpass`): `GET /api/info`, `GET /api/health`, `GET /global/health` (v1), `GET /api/session` (`[]`), `POST /api/session` (`ses_mobile-test`), `GET /api/session/ses_mobile-test`, `POST /api/session/ses_mobile-test/prompt`, `GET /api/session/ses_mobile-test/message` (`content:[{"type":"text","text":"pong-from-mcode"}]`), `GET /session/ses_mobile-test/message` (`info` + `parts`), `GET /api/provider`, `GET /api/location` → todos `HTTP 200`.
+  - SSE `GET /api/event`: capturados `server.connected`, `session.execution.started`, `session.status`, `session.step.started`, `session.text.started`, `session.text.delta` (`"pong-from-mcode"`), `session.text.ended`, `session.step.ended` (`tokens: {input:10, output:3}`), `session.execution.succeeded`, `session.idle` en formato `data: {"id":...,"type":...,"location":...,"data":...}\n\n`.
+  - OpenCode CLI `2.6.0`: `OPENCODE_SERVER_PASSWORD=testpass opencode --server http://127.0.0.1:<port> models` y `http://opencode:testpass@...` listaron `mcode/deepseek-chat` y `mcode/deepseek-reasoner`; `opencode --server http://127.0.0.1:<port> .` abrió la TUI en PTY contra `mcode-http` (`BYTES_READ=11551` + prompt renderizado). Nota: `opencode 2.6.0` no tiene flag `--password`; autentica vía `OPENCODE_SERVER_PASSWORD` o userinfo en URL.
+- Limitaciones conocidas / faltantes documentadas en `docs/opencode-compat.md` y `deploy/README.md`: sin assets Rune Web UI, sin QR `opencode pair` / OpenTunnel, sin progreso intermedio de tools auto-aprobadas (`BlockKind::ToolStatus` no emitido aún por `mcode-daemon`), prueba con teléfono físico `alvarolorentedev/opencode-mobile` pendiente fuera del sandbox local.
+- Deploy actualizado: `deploy/systemd/mcode-http.service` con `MemoryMax=64M` y hardening completo, `deploy/nftables/mcode.nft` documenta acceso únicamente local / `tailscale0`, `deploy/README.md` añade sección `## OpenCode Mobile`.

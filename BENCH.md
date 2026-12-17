@@ -86,12 +86,12 @@ Linux maps file-backed `.text`/`r-xp` and `.rodata`/`r--p` ELF pages speculative
 
 - **`MAX_SESSIONS = 32` concurrency limit**: `mcode-core::SessionSlab` stays generic (`1024`), while `SessionManager` in `mcode-daemon` sizes its slab to `MAX_SESSIONS = 32` (`32 × 128 B = 4 KiB`) to keep cold USS low. Exceeding 32 concurrent open sessions fails closed with `E_BUSY` (`maximum concurrent open sessions reached`); closed sessions on disk remain unlimited, and expanding RAM concurrency later is a compile-time constant bump (multi-tenant deferred post-MVP).
 
-## 6. `mcode-http` Out-of-Process OpenCode Adapter (`feat/mcode-http`)
+## 6. `mcode-http` Out-of-Process OpenCode Adapter & Merged `main`
 
-Measured on `x86_64-unknown-linux-musl` (`nightly`, `-Z build-std=std,panic_abort`, `-Cpanic=immediate-abort`, `setarch x86_64 -R`, `MCODE_HTTP_PASSWORD=testmem`, self-confined with Landlock RO on `sessions/` + seccomp no-exec) via `./scripts/measure_mem.sh`:
+Measured on `x86_64-unknown-linux-musl` (`nightly`, `-Z build-std=std,panic_abort`, `-Cpanic=immediate-abort`, `setarch x86_64 -R`, `MCODE_HTTP_PASSWORD=testmem`, self-confined with Landlock RO on `sessions/` + seccomp no-exec) via `./scripts/measure_mem.sh` after merging `feat/mcode-http` and `hardening/media-locks` onto `main`:
 
 | Metric | Measured | Gate | Notes |
 |---|---:|---:|---|
 | **`mcode-http` ELF size** | **415,880 B** (~406 KiB) | — | Static musl PIE stripped binary (`poll(2)` reactor, zero `tokio`/`hyper`) |
 | **`http_idle` USS / PSS / RSS** | **416 / 416 / 424 KiB** | **<= 8,192 KiB USS** (`MCODE_GATE_HTTP_USS_KB`) | `Private_Clean = 384 KiB`, `Private_Dirty = 32 KiB`, `Shared_Clean = 8 KiB` (20x under 8 MiB ceiling) |
-| **`mcode-daemon` cold / warm real-TLS** | **940 KiB USS** / **1,368 KiB RSS** | `1,228` / `1,689 KiB` | Steady-state `MCODE_SKIP_BUILD=1` (`0 KiB` spread; immediately post-compile writeback measured `816 KiB` cold USS / `416 KiB` dirty on `http_idle`); `1,456,440 B` ELF; `MEMORY_GATES_PASS` |
+| **`mcode-daemon` cold / warm real-TLS** | **912 KiB USS** / **1,432 KiB RSS** | `1,228` / `1,689 KiB` | Merged `main` (`1,460,536 B` ELF including `ring` SHA-256/quota/locks); steady-state `0 KiB` spread (`active_delta_uss_kb = 80`); `MEMORY_GATES_PASS` |

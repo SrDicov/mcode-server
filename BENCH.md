@@ -104,9 +104,9 @@ with `smaps_rollup`; idle/mock values are enforced by `scripts/measure_mem.sh`.
 
 | Binary | ELF bytes | Idle measurement (mock/loopback) | Gate (USS) |
 |---|---:|---|---:|
-| `mcode-wa` (`wa-rs` 0.2 + tokio + diesel/libsqlite) | 7,588,712 B | `wa_idle` mock = 2,148 KiB (final script); real `--stdio` QR bootstrap = 6,436 KiB RSS/VmHWM, QR emitted | `<= 32,768 KiB` |
-| `mcode-wa-cloud` (webhook + HMAC-SHA256 via `ring` + rustls Graph) | 1,190,168 B | `wa_cloud_idle` = 716 KiB | `<= 8,192 KiB` |
-| `mcode-tg-user` (`grammers` 0.12 + libsql) | 2,821,000 B | `tg_user_idle` mock = 1,272 KiB | `<= 16,384 KiB` |
+| `mcode-wa` (`wa-rs` 0.2 + tokio + diesel/libsqlite) | 7,625,576 B | `wa_idle` mock = 2,344 KiB (final script); real `--stdio` QR bootstrap = 6,436 KiB RSS/VmHWM, QR emitted | `<= 32,768 KiB` |
+| `mcode-wa-cloud` (webhook + HMAC-SHA256 via `ring` + rustls Graph) | 1,218,840 B | `wa_cloud_idle` = 872 KiB | `<= 8,192 KiB` |
+| `mcode-tg-user` (`grammers` 0.12 + libsql) | 2,821,000 B | `tg_user_idle` mock = 1,208 KiB | `<= 16,384 KiB` |
 
 - `mcode-wa` paired-session expectation remains 15–30 MiB RSS (R-Chat
   WhatsCom reference 20–23 MiB with 3 platforms; R-Chat sidecar idle QR

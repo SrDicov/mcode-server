@@ -1801,10 +1801,12 @@ dependencies = [
  "chrono",
  "libc",
  "libsqlite3-sys",
+ "mcode-core",
  "qrcode",
  "serde",
  "serde_json",
  "tokio",
+ "ureq",
  "wa-rs",
  "wa-rs-core",
  "wa-rs-proto",
@@ -1818,6 +1820,7 @@ name = "mcode-wa-cloud"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "mcode-core",
  "ring",
  "rustls",
  "serde",

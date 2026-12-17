@@ -290,3 +290,20 @@ User chose to implement all four serious reservations instead of only documentin
   entidad `_..._` (antes `_a__b_` hacía que Telegram interpretara `__`/entidad
   italic inválida y rechazara `sendMessage`/`editMessageText` en producción);
   test `adjacent_reasoning_spans_render_one_italic_entity`.
+- `mcode-wa` y `mcode-wa-cloud`: ASR/OCR DeepSeek equivalentes (voz/audio →
+  `POST /v1/tools/asr`; imágenes con modelo solo texto → visión
+  `deepseek-flash` vía `model.get` + `model_caps`), key desde env/`~/.mcode/auth`
+  (`0600`), tests unitarios de request/parseo. `http_request` de `mcode-tg` y
+  `mcode-wa-cloud` ahora prueba todas las direcciones DNS resueltas (evita
+  timeouts de Telegram cuando IPv6 no tiene salida).
+- `mcode-tg` presentación: parser Markdown propio (`render_markdown_chunks`)
+  convierte encabezados, negrita/cursiva, código, enlaces, listas, citas y
+  tablas a MarkdownV2 (antes se veían `##`, `**`, `|...|` en crudo); probado
+  contra la Bot API real y con tests unitarios.
+- `mcode-daemon`: al reanudar un turno tras tool-calls separa iteraciones con
+  línea en blanco en el stream y persiste en WAL solo el contenido de la
+  iteración actual (`TurnDriver::content_start`); antes el mensaje final
+  duplicaba todo el texto de progreso concatenado sin separador.
+- `mcode-tg`/`mcode-wa-cloud`: `connect_any` itera todas las IPs DNS con
+  timeout de 5 s; el log real de Telegram mostró timeout al conectar con la IP
+  IPv6 sin ruta.

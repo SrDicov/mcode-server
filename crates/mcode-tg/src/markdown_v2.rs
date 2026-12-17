@@ -464,6 +464,440 @@ pub fn render_chunks(blocks: &[Block], max_units: usize) -> Vec<String> {
     chunks
 }
 
+fn flush_plain(plain: &mut String, out: &mut Vec<Span>) {
+    if !plain.is_empty() {
+        out.push(Span {
+            style: SpanStyle::Plain,
+            text: std::mem::take(plain),
+        });
+    }
+}
+
+/// Drops inline markdown delimiters for text that is already inside a styled span.
+fn clean_inline(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '`' => {}
+            _ => out.push(ch),
+        }
+    }
+    out.trim().to_string()
+}
+
+fn parse_link(s: &str) -> Option<(&str, &str, usize)> {
+    let rest = s.strip_prefix('[')?;
+    let close = rest.find("](")?;
+    let label = &rest[..close];
+    let after = &rest[close + 2..];
+    let end = after.find(')')?;
+    let url = after[..end].trim();
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some((label, url, 1 + close + 2 + end + 1))
+    } else {
+        None
+    }
+}
+
+fn parse_inline_into(text: &str, out: &mut Vec<Span>) {
+    let mut plain = String::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().expect("in bounds");
+        if ch == '\\' {
+            let next = text[i + 1..].chars().next();
+            if let Some(next_ch) = next.filter(|c| c.is_ascii_punctuation()) {
+                plain.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+            } else {
+                plain.push('\\');
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '`' {
+            if let Some(rel) = text[i + 1..].find('`') {
+                let inner = &text[i + 1..i + 1 + rel];
+                if !inner.is_empty() && !inner.contains('\n') {
+                    flush_plain(&mut plain, out);
+                    out.push(Span {
+                        style: SpanStyle::CodeInline,
+                        text: inner.to_string(),
+                    });
+                    i += rel + 2;
+                    continue;
+                }
+            }
+            plain.push('`');
+            i += 1;
+            continue;
+        }
+        if ch == '*' || ch == '_' {
+            let marker_len = if text[i..].starts_with("**") || text[i..].starts_with("__") {
+                2
+            } else {
+                1
+            };
+            let marker = &text[i..i + marker_len];
+            let inner_start = i + marker_len;
+            if let Some(rel) = text[inner_start..].find(marker) {
+                let inner = &text[inner_start..inner_start + rel];
+                let clean = clean_inline(inner);
+                if !inner.is_empty()
+                    && !inner.contains('\n')
+                    && !inner.starts_with(char::is_whitespace)
+                    && !inner.ends_with(char::is_whitespace)
+                    && !clean.is_empty()
+                {
+                    flush_plain(&mut plain, out);
+                    out.push(Span {
+                        style: if marker_len == 2 {
+                            SpanStyle::Bold
+                        } else {
+                            SpanStyle::Italic
+                        },
+                        text: clean,
+                    });
+                    i = inner_start + rel + marker_len;
+                    continue;
+                }
+            }
+            plain.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '['
+            && let Some((label, url, consumed)) = parse_link(&text[i..])
+        {
+            let clean = clean_inline(label);
+            if !clean.is_empty() {
+                flush_plain(&mut plain, out);
+                out.push(Span {
+                    style: SpanStyle::Link {
+                        url: url.to_string(),
+                    },
+                    text: clean,
+                });
+                i += consumed;
+                continue;
+            }
+        }
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+    flush_plain(&mut plain, out);
+}
+
+fn fence_marker(line: &str) -> Option<(char, usize, String)> {
+    let t = line.trim_start();
+    let ch = t.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = t.chars().take_while(|c| *c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    Some((ch, count, t[count..].trim().to_string()))
+}
+
+fn is_fence_close(line: &str, ch: char, count: usize) -> bool {
+    let t = line.trim();
+    t.chars().take_while(|c| *c == ch).count() >= count
+        && t.chars().all(|c| c == ch || c.is_whitespace())
+}
+
+fn heading_text(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    let hashes = t.bytes().take_while(|b| *b == b'#').count();
+    if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+        Some(t[hashes..].trim())
+    } else {
+        None
+    }
+}
+
+fn is_hr(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.len() >= 3
+        && compact.chars().all(|c| matches!(c, '-' | '*' | '_'))
+        && compact
+            .chars()
+            .all(|c| c == compact.chars().next().unwrap())
+}
+
+fn table_separator(line: &str) -> bool {
+    let t = line.trim();
+    t.contains('|')
+        && t.contains('-')
+        && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn split_table_row(line: &str) -> Vec<&str> {
+    line.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .collect()
+}
+
+fn list_item_text(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = t.strip_prefix(marker)
+            && !rest.trim().is_empty()
+        {
+            return Some(rest.trim());
+        }
+    }
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && digits <= 3 {
+        let rest = &t[digits..];
+        if let Some(body) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))
+            && !body.trim().is_empty()
+        {
+            return Some(body.trim());
+        }
+    }
+    None
+}
+
+fn push_text_line(spans: &mut Vec<Span>, line: &str, newline: bool) {
+    if newline && !spans.is_empty() {
+        spans.push(Span {
+            style: SpanStyle::Plain,
+            text: "\n".into(),
+        });
+    }
+    parse_inline_into(line, spans);
+}
+
+fn parse_markdown(text: &str) -> Vec<Block> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<Block> = Vec::new();
+    let mut spans: Vec<Span> = Vec::new();
+    let flush = |out: &mut Vec<Block>, spans: &mut Vec<Span>| {
+        if !spans.is_empty() {
+            out.push(Block {
+                kind: Kind::Text,
+                spans: std::mem::take(spans),
+            });
+        }
+    };
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if let Some((fence_ch, fence_count, lang)) = fence_marker(line) {
+            flush(&mut out, &mut spans);
+            let mut code = Vec::new();
+            i += 1;
+            while i < lines.len() {
+                if is_fence_close(lines[i], fence_ch, fence_count) {
+                    i += 1;
+                    break;
+                }
+                code.push(lines[i]);
+                i += 1;
+            }
+            out.push(Block {
+                kind: Kind::Code {
+                    lang: (!lang.is_empty()).then_some(lang),
+                },
+                spans: vec![Span {
+                    style: SpanStyle::Plain,
+                    text: code.join("\n"),
+                }],
+            });
+            continue;
+        }
+        if trimmed.contains('|')
+            && i + 1 < lines.len()
+            && table_separator(lines[i + 1])
+            && !trimmed.is_empty()
+        {
+            flush(&mut out, &mut spans);
+            let header = split_table_row(line);
+            let mut rows = Vec::new();
+            i += 2;
+            while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
+                rows.push(split_table_row(lines[i]));
+                i += 1;
+            }
+            let mut tspans: Vec<Span> = Vec::new();
+            for (ci, cell) in header.iter().enumerate() {
+                if ci > 0 {
+                    tspans.push(Span {
+                        style: SpanStyle::Plain,
+                        text: " · ".into(),
+                    });
+                }
+                let clean = clean_inline(cell);
+                if !clean.is_empty() {
+                    tspans.push(Span {
+                        style: SpanStyle::Bold,
+                        text: clean,
+                    });
+                }
+            }
+            for row in rows {
+                if !tspans.is_empty() {
+                    tspans.push(Span {
+                        style: SpanStyle::Plain,
+                        text: "\n".into(),
+                    });
+                }
+                tspans.push(Span {
+                    style: SpanStyle::Plain,
+                    text: "• ".into(),
+                });
+                for (ci, cell) in row.iter().enumerate() {
+                    if ci > 0 {
+                        tspans.push(Span {
+                            style: SpanStyle::Plain,
+                            text: " — ".into(),
+                        });
+                    }
+                    parse_inline_into(cell, &mut tspans);
+                }
+            }
+            if !tspans.is_empty() {
+                out.push(Block {
+                    kind: Kind::Text,
+                    spans: tspans,
+                });
+            }
+            continue;
+        }
+        if let Some(heading) = heading_text(line) {
+            flush(&mut out, &mut spans);
+            let clean = clean_inline(heading);
+            if !clean.is_empty() {
+                out.push(Block {
+                    kind: Kind::Text,
+                    spans: vec![Span {
+                        style: SpanStyle::Bold,
+                        text: clean,
+                    }],
+                });
+            }
+            i += 1;
+            continue;
+        }
+        if is_hr(trimmed) {
+            flush(&mut out, &mut spans);
+            out.push(Block {
+                kind: Kind::Text,
+                spans: vec![Span {
+                    style: SpanStyle::Plain,
+                    text: "──────────".into(),
+                }],
+            });
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with('>') {
+            flush(&mut out, &mut spans);
+            let mut quote: Vec<Span> = Vec::new();
+            while i < lines.len() && lines[i].trim_start().starts_with('>') {
+                let body = lines[i]
+                    .trim_start()
+                    .strip_prefix('>')
+                    .unwrap_or("")
+                    .strip_prefix(' ')
+                    .unwrap_or_else(|| lines[i].trim_start().strip_prefix('>').unwrap_or(""));
+                if !quote.is_empty() {
+                    quote.push(Span {
+                        style: SpanStyle::Plain,
+                        text: "\n".into(),
+                    });
+                }
+                quote.push(Span {
+                    style: SpanStyle::Plain,
+                    text: "│ ".into(),
+                });
+                parse_inline_into(body.trim_end(), &mut quote);
+                i += 1;
+            }
+            out.push(Block {
+                kind: Kind::Text,
+                spans: quote,
+            });
+            continue;
+        }
+        if let Some(item) = list_item_text(line) {
+            flush(&mut out, &mut spans);
+            let mut list: Vec<Span> = Vec::new();
+            let mut first = true;
+            while i < lines.len() {
+                if let Some(item) = list_item_text(lines[i]) {
+                    if !first {
+                        list.push(Span {
+                            style: SpanStyle::Plain,
+                            text: "\n".into(),
+                        });
+                    }
+                    first = false;
+                    list.push(Span {
+                        style: SpanStyle::Plain,
+                        text: "• ".into(),
+                    });
+                    parse_inline_into(item, &mut list);
+                    i += 1;
+                } else if lines[i].starts_with("  ") && !lines[i].trim().is_empty() && !first {
+                    list.push(Span {
+                        style: SpanStyle::Plain,
+                        text: "\n  ".into(),
+                    });
+                    parse_inline_into(lines[i].trim(), &mut list);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if !list.is_empty() {
+                out.push(Block {
+                    kind: Kind::Text,
+                    spans: list,
+                });
+            }
+            let _ = item;
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush(&mut out, &mut spans);
+            i += 1;
+            continue;
+        }
+        let newline = !spans.is_empty();
+        push_text_line(&mut spans, line, newline);
+        i += 1;
+    }
+    flush(&mut out, &mut spans);
+    out
+}
+
+/// Parses model Markdown in `Text` blocks into Telegram MarkdownV2 chunks.
+#[must_use]
+pub fn render_markdown_chunks(blocks: &[Block], max_units: usize) -> Vec<String> {
+    let mut parsed: Vec<Block> = Vec::new();
+    for block in blocks {
+        if block.kind == Kind::Text {
+            let joined: String = block.spans.iter().map(|s| s.text.as_str()).collect();
+            parsed.extend(parse_markdown(&joined));
+        } else {
+            parsed.push(block.clone());
+        }
+    }
+    render_chunks(&parsed, max_units)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,6 +936,40 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn markdown_rendercore_formats_bold_code_headings_and_tables() {
+        let src = "# Título\n\nTexto con **negrita**, `code` y [link](https://e.test).\n\n| Métrica | Valor |\n|---|---|\n| CPU | **12%** |\n| RAM | 6 GiB |\n\n> Nota importante\n\n- uno\n- dos\n\n```rust\nlet x = **no parse**;\n```";
+        let chunks = render_markdown_chunks(&[Block::plain(src)], TELEGRAM_MAX_UTF16);
+        assert_eq!(chunks.len(), 1);
+        let out = &chunks[0];
+        assert!(out.contains("*Título*"), "{out}");
+        assert!(out.contains("*negrita*"), "{out}");
+        assert!(out.contains("`code`"), "{out}");
+        assert!(out.contains("[link](https://e.test)"), "{out}");
+        assert!(out.contains("*Métrica* · *Valor*"), "{out}");
+        assert!(out.contains("• CPU — *12%*"), "{out}");
+        assert!(out.contains("│ Nota importante"), "{out}");
+        assert!(out.contains("• uno\n• dos"), "{out}");
+        assert!(out.contains("```rust\nlet x = **no parse**;\n```"), "{out}");
+        assert!(!out.contains("##"), "{out}");
+        assert!(!out.contains("|---"), "{out}");
+    }
+
+    #[test]
+    fn markdown_unclosed_fence_and_markers_stay_balanced_and_bounded() {
+        let src = "```python\nprint(1)\n".to_string() + &"a".repeat(5000);
+        let chunks = render_markdown_chunks(&[Block::plain(src)], 1000);
+        assert!(chunks.len() >= 2);
+        for c in &chunks {
+            assert!(utf16_len(c) <= 1000, "chunk too big");
+            if c.contains("```") {
+                assert_eq!(c.matches("```").count(), 2, "unbalanced fence: {c}");
+            }
+        }
+        let chunks = render_markdown_chunks(&[Block::plain("**sin cerrar")], 4096);
+        assert_eq!(chunks, vec!["\\*\\*sin cerrar"]);
     }
 
     #[test]

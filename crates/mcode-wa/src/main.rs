@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mcode_core::model_caps::supports_mime;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -130,10 +131,96 @@ fn default_state_dir() -> PathBuf {
     PathBuf::from(home).join(".mcode")
 }
 
+#[derive(Clone)]
+struct DeepSeekConfig {
+    base: String,
+    api_key: String,
+    ocr_model: String,
+}
+
 struct Config {
     sock: PathBuf,
     db_path: PathBuf,
     allowed: AllowedJids,
+    deepseek: Option<DeepSeekConfig>,
+}
+
+fn read_auth_key(path: &Path) -> Result<Option<String>, String> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{} has group/other permissions ({mode:#o}); chmod 600 required",
+                path.display()
+            ));
+        }
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let key = trimmed
+            .split_once('=')
+            .map_or(trimmed, |(_, value)| value.trim());
+        if !key.is_empty() {
+            return Ok(Some(key.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn load_deepseek_config() -> Result<Option<DeepSeekConfig>, String> {
+    let mut key = None;
+    for var in ["MCODE_OFFICIAL_API_KEY", "DEEPSEEK_API_KEY"] {
+        if let Ok(v) = std::env::var(var) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                key = Some(trimmed.to_string());
+                break;
+            }
+        }
+    }
+    if key.is_none() {
+        let state = default_state_dir();
+        if let Some(k) = read_auth_key(&state.join("auth.deepseek"))? {
+            key = Some(k);
+        } else if let Some(k) = read_auth_key(&state.join("auth"))? {
+            key = Some(k);
+        }
+    }
+    let Some(api_key) = key else {
+        return Ok(None);
+    };
+    let base = std::env::var("MCODE_OFFICIAL_BASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DEEPSEEK_BASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| "https://api.deepseek.com".to_string());
+    let base = base.trim().trim_end_matches('/').to_string();
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return Err("DEEPSEEK_BASE_URL must start with http:// or https://".into());
+    }
+    let ocr_model = std::env::var("DEEPSEEK_OCR_MODEL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "deepseek-flash".to_string());
+    Ok(Some(DeepSeekConfig {
+        base,
+        api_key,
+        ocr_model,
+    }))
 }
 
 fn load_config() -> Result<Config, String> {
@@ -142,11 +229,173 @@ fn load_config() -> Result<Config, String> {
         Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
         _ => default_state_dir().join("wa").join("session.db"),
     };
+    let deepseek = load_deepseek_config()?;
     Ok(Config {
         sock: default_sock_path(),
         db_path,
         allowed,
+        deepseek,
     })
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn combine_prompt(primary: &str, caption: &str) -> String {
+    let mut out = primary.trim().to_string();
+    let extra = caption.trim();
+    if !extra.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(extra);
+    }
+    out
+}
+
+impl DeepSeekConfig {
+    fn join_v1(&self, tail: &str) -> String {
+        let prefix = self.base.trim_end_matches('/');
+        let tail = tail.trim_start_matches('/');
+        if prefix.ends_with("/v1") {
+            format!("{prefix}/{tail}")
+        } else {
+            format!("{prefix}/v1/{tail}")
+        }
+    }
+
+    fn post(&self, path: &str, content_type: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        let auth = format!("Bearer {}", self.api_key);
+        let resp = ureq::post(&self.join_v1(path))
+            .header("Authorization", &auth)
+            .header("Content-Type", content_type)
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .send(body)
+            .map_err(|e| format!("DeepSeek HTTP: {e}"))?;
+        let status = resp.status().as_u16();
+        let mut resp = resp;
+        let raw = resp
+            .body_mut()
+            .read_to_vec()
+            .map_err(|e| format!("DeepSeek body: {e}"))?;
+        Ok((status, raw))
+    }
+
+    fn asr(&self, audio: &[u8], mime: &str, filename: &str) -> Result<String, String> {
+        let boundary = "----mcodeWaBoundary7MA4YWxkTrZu0gW";
+        let clean_name: String = filename
+            .chars()
+            .filter(|c| *c != '"' && *c != '\r' && *c != '\n')
+            .collect();
+        let mut body = Vec::with_capacity(audio.len() + 256);
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"file\"; filename=\"{clean_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(audio);
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let (status, raw) = self.post("tools/asr", &content_type, &body)?;
+        if !(200..300).contains(&status) {
+            let detail = String::from_utf8_lossy(&raw);
+            let short: String = detail.chars().take(200).collect();
+            return Err(format!("ASR DeepSeek HTTP {status}: {short}"));
+        }
+        #[derive(Deserialize)]
+        struct AsrResp {
+            text: Option<String>,
+        }
+        let parsed: AsrResp = serde_json::from_slice(&raw)
+            .map_err(|_| "respuesta ASR DeepSeek inválida".to_string())?;
+        parsed
+            .text
+            .ok_or_else(|| "respuesta ASR DeepSeek sin text".to_string())
+    }
+
+    fn ocr(&self, image: &[u8], mime: &str, caption: &str) -> Result<String, String> {
+        let data_url = format!("data:{mime};base64,{}", base64_encode(image));
+        let prompt = if caption.trim().is_empty() {
+            "Extrae literalmente todo el texto visible en esta imagen. Si no contiene texto, describe brevemente la imagen. Responde solo con el resultado.".to_string()
+        } else {
+            format!(
+                "Extrae literalmente todo el texto visible en esta imagen y responde a la pregunta del usuario. Responde en el idioma de la pregunta.\n\nPregunta: {}",
+                caption.trim()
+            )
+        };
+        let payload = json!({
+            "model": self.ocr_model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                ]
+            }],
+            "stream": false
+        });
+        let body = serde_json::to_vec(&payload).map_err(|e| format!("OCR encode: {e}"))?;
+        let (status, raw) = self.post("chat/completions", "application/json", &body)?;
+        if !(200..300).contains(&status) {
+            let detail = String::from_utf8_lossy(&raw);
+            let short: String = detail.chars().take(200).collect();
+            return Err(format!("OCR DeepSeek HTTP {status}: {short}"));
+        }
+        #[derive(Deserialize)]
+        struct ChatResp {
+            #[serde(default)]
+            choices: Vec<Choice>,
+        }
+        #[derive(Deserialize)]
+        struct Choice {
+            message: ChoiceMessage,
+        }
+        #[derive(Deserialize)]
+        struct ChoiceMessage {
+            #[serde(default)]
+            content: Option<String>,
+        }
+        let parsed: ChatResp =
+            serde_json::from_slice(&raw).map_err(|_| "respuesta OCR inválida".to_string())?;
+        let text = parsed
+            .choices
+            .first()
+            .and_then(|c| c.message.content.as_deref())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return Err("OCR DeepSeek devolvió texto vacío".into());
+        }
+        Ok(text)
+    }
 }
 
 fn ensure_private_parent(path: &Path) -> Result<(), String> {
@@ -164,6 +413,7 @@ fn ensure_private_parent(path: &Path) -> Result<(), String> {
 #[derive(Debug, Clone)]
 struct WaMedia {
     name: String,
+    mime: String,
     bytes: Vec<u8>,
 }
 
@@ -708,6 +958,21 @@ struct TurnCancelRes {
     cancelled: bool,
 }
 
+#[derive(Deserialize)]
+struct ModelGetRes {
+    model: String,
+}
+
+fn model_supports_mime(conn: &mut Daemon, session: &str, mime: &str) -> Result<bool, ConnError> {
+    match conn.call("model.get", &json!({"session": session}), RPC_TIMEOUT) {
+        Ok(raw) => Ok(parse_daemon_result::<ModelGetRes>(&raw)
+            .map(|m| supports_mime(&m.model, mime))
+            .unwrap_or(true)),
+        Err(ConnError::Disconnected) => Err(ConnError::Disconnected),
+        Err(_) => Ok(true),
+    }
+}
+
 fn ensure_session(conn: &mut Daemon, jid: &str) -> Result<(String, u64), ConnError> {
     let name = session_name_for_jid(jid);
     let opened = match conn.call("session.open", &json!({"name": name}), RPC_TIMEOUT) {
@@ -727,16 +992,24 @@ fn send_out(out_tx: &mpsc::UnboundedSender<Outbound>, to: &str, body: impl Into<
     });
 }
 
+struct InboundCtx<'a> {
+    out_tx: &'a mpsc::UnboundedSender<Outbound>,
+    deepseek: Option<&'a DeepSeekConfig>,
+}
+
 fn handle_daemon_cmd(
     conn: &mut Daemon,
     cmd: DaemonCmd,
-    out_tx: &mpsc::UnboundedSender<Outbound>,
+    ctx: &InboundCtx<'_>,
     turn_owner: &mut HashMap<u64, String>,
     session_owner: &mut HashMap<u64, String>,
     permission_owner: &mut HashMap<u64, String>,
     active_turn: &mut HashMap<String, u64>,
 ) -> Result<(), ConnError> {
+    let out_tx = ctx.out_tx;
+    let deepseek = ctx.deepseek;
     let DaemonCmd::Inbound { from, text, media } = cmd;
+    let mut text = text;
     let trimmed = text.trim();
     if media.is_none() && trimmed.starts_with('/') {
         let mut parts = trimmed.splitn(2, char::is_whitespace);
@@ -826,6 +1099,45 @@ fn handle_daemon_cmd(
     let (session_name, session_id) = ensure_session(conn, &from)?;
     session_owner.insert(session_id, from.clone());
 
+    let mut media = media;
+    if let Some(ds) = deepseek {
+        if media
+            .as_ref()
+            .is_some_and(|m| m.mime.to_ascii_lowercase().starts_with("audio/"))
+        {
+            let m = media.take().expect("checked audio media");
+            match ds.asr(&m.bytes, &m.mime, &m.name) {
+                Ok(transcript) if !transcript.trim().is_empty() => {
+                    text = combine_prompt(&transcript, &text);
+                }
+                Ok(_) => {
+                    send_out(out_tx, &from, "❌ La transcripción quedó vacía.");
+                    return Ok(());
+                }
+                Err(error) => {
+                    send_out(out_tx, &from, format!("❌ Error de transcripción: {error}"));
+                    return Ok(());
+                }
+            }
+        }
+        let is_image = media
+            .as_ref()
+            .is_some_and(|m| m.mime.to_ascii_lowercase().starts_with("image/"));
+        if is_image {
+            let mime = media.as_ref().map(|m| m.mime.clone()).unwrap_or_default();
+            if !model_supports_mime(conn, &session_name, &mime)? {
+                let m = media.take().expect("checked image media");
+                match ds.ocr(&m.bytes, &m.mime, &text) {
+                    Ok(extracted) => text = combine_prompt(&extracted, &text),
+                    Err(error) => {
+                        send_out(out_tx, &from, format!("❌ Error de OCR: {error}"));
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    let trimmed = text.trim();
     let mut media_ids: Vec<u64> = Vec::new();
     if let Some(media) = media {
         if media.bytes.len() > MAX_MEDIA_BYTES {
@@ -1009,6 +1321,7 @@ fn spawn_daemon_thread(
     sock: PathBuf,
     cmd_rx: std_mpsc::Receiver<DaemonCmd>,
     out_tx: mpsc::UnboundedSender<Outbound>,
+    deepseek: Option<DeepSeekConfig>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut daemon: Option<Daemon> = None;
@@ -1040,10 +1353,14 @@ fn spawn_daemon_thread(
                     DaemonCmd::Inbound { from, .. } => from.clone(),
                 };
                 let conn = daemon.as_mut().unwrap();
+                let ctx = InboundCtx {
+                    out_tx: &out_tx,
+                    deepseek: deepseek.as_ref(),
+                };
                 match handle_daemon_cmd(
                     conn,
                     cmd,
-                    &out_tx,
+                    &ctx,
                     &mut turn_owner,
                     &mut session_owner,
                     &mut permission_owner,
@@ -1185,10 +1502,12 @@ async fn download_media(
         && m.file_length.unwrap_or(0) <= MAX
         && let Some(bytes) = download_capped(client, &**m).await
     {
+        let mime = "image/jpeg".to_string();
         return Some((
-            Some("image/jpeg".into()),
+            Some(mime.clone()),
             WaMedia {
                 name: "image.jpg".into(),
+                mime,
                 bytes,
             },
         ));
@@ -1207,6 +1526,7 @@ async fn download_media(
                 } else {
                     "audio.ogg".into()
                 },
+                mime,
                 bytes,
             },
         ));
@@ -1220,7 +1540,7 @@ async fn download_media(
             .clone()
             .unwrap_or_else(|| "application/octet-stream".into());
         let name = m.file_name.clone().unwrap_or_else(|| "document.bin".into());
-        return Some((Some(mime), WaMedia { name, bytes }));
+        return Some((Some(mime.clone()), WaMedia { name, mime, bytes }));
     }
     None
 }
@@ -1266,7 +1586,12 @@ async fn run_wa(cfg: Config) -> Result<(), String> {
     let (wa_tx, mut wa_rx) = mpsc::unbounded_channel::<WaInbound>();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
     let (cmd_tx, cmd_rx) = std_mpsc::channel::<DaemonCmd>();
-    let _daemon_thread = spawn_daemon_thread(cfg.sock.clone(), cmd_rx, out_tx.clone());
+    let _daemon_thread = spawn_daemon_thread(
+        cfg.sock.clone(),
+        cmd_rx,
+        out_tx.clone(),
+        cfg.deepseek.clone(),
+    );
     drop(out_tx);
     let allowed = cfg.allowed.clone();
     let handler_slot = Arc::clone(&client_slot);
@@ -1425,7 +1750,7 @@ async fn run_wa(cfg: Config) -> Result<(), String> {
 async fn run_mock_stdio(cfg: Config) -> Result<(), String> {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
     let (cmd_tx, cmd_rx) = std_mpsc::channel::<DaemonCmd>();
-    let _daemon_thread = spawn_daemon_thread(cfg.sock, cmd_rx, out_tx);
+    let _daemon_thread = spawn_daemon_thread(cfg.sock, cmd_rx, out_tx, cfg.deepseek);
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<DaemonCmd>();
     std::thread::spawn(move || {
         let stdin = io::stdin();
@@ -1445,7 +1770,31 @@ async fn run_mock_stdio(cfg: Config) -> Result<(), String> {
                     .and_then(|n| n.to_str())
                     .unwrap_or("attachment.bin")
                     .to_string();
-                Some(WaMedia { name, bytes })
+                let mime = match Path::new(p)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    "gif" => "image/gif",
+                    "ogg" | "oga" | "opus" => "audio/ogg",
+                    "wav" => "audio/wav",
+                    "mp3" => "audio/mpeg",
+                    "m4a" => "audio/mp4",
+                    "flac" => "audio/flac",
+                    "pdf" => "application/pdf",
+                    "txt" | "md" => "text/plain",
+                    _ => "application/octet-stream",
+                };
+                Some(WaMedia {
+                    name,
+                    mime: mime.to_string(),
+                    bytes,
+                })
             });
             if in_tx
                 .send(DaemonCmd::Inbound {
@@ -1592,5 +1941,89 @@ mod tests {
         assert!(is_text_file("application/octet-stream", "notes.md"));
         assert!(!is_text_file("application/pdf", "doc.pdf"));
         assert!(!is_text_file("image/png", "pic.png"));
+    }
+
+    #[test]
+    fn deepseek_asr_and_ocr_requests_and_parsing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut head_end = None;
+                while head_end.is_none() {
+                    let n = sock.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    head_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                }
+                let head_end = head_end.unwrap();
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let content_length = head
+                    .lines()
+                    .find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + 4 + content_length {
+                    let n = sock.read(&mut tmp).unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = &buf[head_end + 4..head_end + 4 + content_length];
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("authorization: bearer ds-key"),
+                    "{head}"
+                );
+                if head.starts_with("POST /v1/tools/asr HTTP/1.1") {
+                    assert!(head.contains("multipart/form-data; boundary="));
+                    assert!(body.windows(4).any(|w| w == b"OggS"));
+                    let resp_body = r#"{"text":"nota transcrita"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1"));
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(req["model"], "deepseek-flash");
+                    let content = &req["messages"][0]["content"];
+                    assert_eq!(content[0]["type"], "text");
+                    assert_eq!(content[1]["type"], "image_url");
+                    assert!(
+                        content[1]["image_url"]["url"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("data:image/png;base64,")
+                    );
+                    let resp_body = r#"{"choices":[{"message":{"content":"texto de la imagen"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+        let ds = DeepSeekConfig {
+            base: format!("http://127.0.0.1:{port}"),
+            api_key: "ds-key".into(),
+            ocr_model: "deepseek-flash".into(),
+        };
+        let text = ds.asr(b"OggS-voice", "audio/ogg", "voice.ogg").unwrap();
+        assert_eq!(text, "nota transcrita");
+        let extracted = ds.ocr(b"\x89PNG\r\n\x1a\n", "image/png", "").unwrap();
+        assert_eq!(extracted, "texto de la imagen");
+        handle.join().unwrap();
     }
 }

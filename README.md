@@ -99,10 +99,10 @@ OCR/described via `deepseek-flash` (`DEEPSEEK_OCR_MODEL` override) and injected
 as prompt text; image-capable models receive the media natively.
 Commands: `/sessions`, `/session`, `/new`, `/abort`, `/rename`,
 `/model`, `/plan`, `/build`, `/effort`, `/undo`, `/compact`, `/status`, `/help`;
-photos/PDF/audio use `media.ingest` and
-voice notes use the configured Whisper-compatible STT. The adapter reads its
-config, then self-confines (Landlock read-only + seccomp no-exec) before
-polling. It never sees the provider API key.
+photos/PDF/audio use `media.ingest` and voice/audio notes are transcribed with
+DeepSeek ASR (or the Whisper-compatible override). The adapter reads its config
+(including provider keys), then self-confines (Landlock read-only + seccomp
+no-exec) before polling.
 
 ## WhatsApp Web adapter (`mcode-wa`)
 
@@ -114,9 +114,13 @@ cargo run -p mcode-wa
 
 First run prints a terminal QR on stderr (`qrencode` not required); scan it with
 WhatsApp > Linked devices. Session persists in `MCODE_WA_DB`; text, image, PDF,
-audio/media attachments use `media.ingest` over `SCM_RIGHTS`. Incoming messages
-from groups or non-allowed senders are ignored. Text commands `/allow <id>`,
-`/always <id>`, `/deny <id>`, `/cancel` handle permissions/cancel.
+audio/media attachments use `media.ingest` over `SCM_RIGHTS`. With
+`MCODE_OFFICIAL_API_KEY`/`DEEPSEEK_API_KEY` or `~/.mcode/auth(.deepseek)`
+(`0600`, `DEEPSEEK_BASE_URL`/`DEEPSEEK_OCR_MODEL` overridable), voice/audio
+notes use DeepSeek ASR and images use DeepSeek vision OCR when the active model
+is text-only. Incoming messages from groups or non-allowed senders are ignored.
+Text commands `/allow <id>`, `/always <id>`, `/deny <id>`, `/cancel` handle
+permissions/cancel.
 
 ## WhatsApp Cloud API adapter (`mcode-wa-cloud`)
 
@@ -140,7 +144,8 @@ through Graph API `/{phone_number_id}/messages` (v20.0 by default,
 `META_GRAPH_BASE`/`META_API_VERSION` overridable). Cloud text is split at 4000
 chars (under the 4096 limit); attachments are downloaded via Graph media
 endpoints and bridged with `media.ingest`, with prompts capped below the 64 KiB
-`mcd/1` line limit.
+`mcd/1` line limit. Voice/audio notes use DeepSeek ASR and text-only models get
+DeepSeek vision OCR for images, using the same key resolution as `mcode-tg`.
 
 ## Telegram userbot (`mcode-tg-user`)
 

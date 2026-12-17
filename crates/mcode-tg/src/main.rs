@@ -27,11 +27,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use debounce::{MIN_BOT_INTERVAL, Pacer, fnv1a64};
-use markdown_v2::{Block, Kind, Span, SpanStyle, TELEGRAM_MAX_UTF16, render_chunks};
+use markdown_v2::{
+    Block, Kind, Span, SpanStyle, TELEGRAM_MAX_UTF16, render_chunks, render_markdown_chunks,
+};
 
 const DEFAULT_API_BASE: &str = "https://api.telegram.org";
 const DEFAULT_POLL_TIMEOUT_S: u32 = 25;
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONNECT_BASE: Duration = Duration::from_millis(200);
@@ -397,16 +399,30 @@ struct RawHttpResponse {
     body: Vec<u8>,
 }
 
-fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+fn resolve_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let mut addrs = (host, port)
+    let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
-        .map_err(|e| format!("resolve failed: {e}"))?;
-    addrs
-        .next()
-        .ok_or_else(|| "resolve returned no addresses".to_string())
+        .map_err(|e| format!("resolve failed: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("resolve returned no addresses".to_string());
+    }
+    Ok(addrs)
+}
+
+fn connect_any(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addrs = resolve_addrs(host, port)?;
+    let mut last = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, HTTP_CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = format!("{addr}: {e}"),
+        }
+    }
+    Err(format!("connect failed: {last}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -421,9 +437,7 @@ fn http_request(
     timeout: Duration,
     max_body: usize,
 ) -> Result<RawHttpResponse, String> {
-    let addr = resolve_addr(&api.host, api.port)?;
-    let mut tcp = TcpStream::connect_timeout(&addr, HTTP_CONNECT_TIMEOUT)
-        .map_err(|e| format!("connect failed: {e}"))?;
+    let mut tcp = connect_any(&api.host, api.port)?;
     tcp.set_read_timeout(Some(timeout))
         .map_err(|e| format!("read timeout setup failed: {e}"))?;
     tcp.set_write_timeout(Some(timeout))
@@ -3960,7 +3974,7 @@ impl App {
         if !turn.dirty {
             return None;
         }
-        let chunks = render_chunks(&turn.blocks, TELEGRAM_MAX_UTF16);
+        let chunks = render_markdown_chunks(&turn.blocks, TELEGRAM_MAX_UTF16);
         if chunks.is_empty() {
             return Some(if turn.done {
                 BotPlan::FinishTurn
@@ -4489,7 +4503,7 @@ mod tests {
     fn identical_rendered_hash_suppresses_edit_but_changed_text_edits() {
         let mut app = test_app();
         let block = Block::plain("hola _mundo_");
-        let rendered = render_chunks(std::slice::from_ref(&block), TELEGRAM_MAX_UTF16);
+        let rendered = render_markdown_chunks(std::slice::from_ref(&block), TELEGRAM_MAX_UTF16);
         let hash = fnv1a64(rendered[0].as_bytes());
         let chat = app.chat_mut(1);
         let mut turn = TurnState::new(5);

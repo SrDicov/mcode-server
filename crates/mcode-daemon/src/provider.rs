@@ -367,6 +367,8 @@ pub struct TurnDriver {
     scanner: SseScanner,
     pub reasoning_buf: Vec<u8>,
     pub content_buf: Vec<u8>,
+    /// Offset in `content_buf` where this upstream request's content starts.
+    pub content_start: usize,
     tool_calls: Vec<ToolCallAcc>,
     pub seq: u64,
     pub usage: Usage,
@@ -400,6 +402,7 @@ impl TurnDriver {
             scanner: SseScanner::new(),
             reasoning_buf: Vec::new(),
             content_buf: Vec::new(),
+            content_start: 0,
             tool_calls: Vec::new(),
             seq: 0,
             usage: Usage::default(),
@@ -831,9 +834,10 @@ impl TurnDriver {
                 },
             });
         }
+        let start = self.content_start.min(self.content_buf.len());
         TurnStep::ToolCalls {
             calls,
-            content: String::from_utf8_lossy(&self.content_buf).into_owned(),
+            content: String::from_utf8_lossy(&self.content_buf[start..]).into_owned(),
             finish_reason: Some("tool_calls".into()),
             usage: self.usage,
         }
@@ -1059,6 +1063,26 @@ mod tests {
                 assert_eq!(calls[0].name, "bash");
                 assert_eq!(calls[0].arguments, r#"{"cmd":"id"}"#);
             }
+            other => panic!("expected ToolCalls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_calls_content_uses_current_request_start() {
+        let base = BaseUrl::parse("http://127.0.0.1:8080").unwrap();
+        let slot = IoSlot::alloc().unwrap();
+        let mut drv = TurnDriver::new(1, 1, base, Vec::new(), slot);
+        drv.content_buf.extend_from_slice(b"previo\n\nsiguiente");
+        drv.content_start = b"previo\n\n".len();
+        let mut stage = [0u8; 4096];
+        let step = drv
+            .handle_sse_event(
+                br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"bash","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+                &mut stage,
+            )
+            .expect("tool calls step");
+        match step {
+            TurnStep::ToolCalls { content, .. } => assert_eq!(content, "siguiente"),
             other => panic!("expected ToolCalls, got {other:?}"),
         }
     }

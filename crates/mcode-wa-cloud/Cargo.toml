@@ -7,6 +7,7 @@ description = "Out-of-process WhatsApp Cloud API webhook adapter for mcd/1"
 
 [dependencies]
 libc = "0.2.191"
+mcode-core = { path = "../mcode-core" }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.12"

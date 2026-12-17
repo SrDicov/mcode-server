@@ -1460,7 +1460,7 @@ impl DaemonReactor {
         }
     }
 
-    fn resume_parked_turn(&mut self, pt: ParkedTurn) {
+    fn resume_parked_turn(&mut self, mut pt: ParkedTurn) {
         let Some(sidx) = self
             .sessions
             .sessions
@@ -1501,9 +1501,13 @@ impl DaemonReactor {
         if let Some(slot) = self.sessions.slab.slots.get_mut(slot_idx as usize) {
             slot.state = SessionState::Connect;
         }
+        separate_iteration(&mut pt.reasoning_buf);
+        separate_iteration(&mut pt.content_buf);
+        let content_start = pt.content_buf.len();
         let mut drv = TurnDriver::new(pt.turn_id, pt.session_id, base_url, req_bytes, io_slot);
         drv.reasoning_buf = pt.reasoning_buf;
         drv.content_buf = pt.content_buf;
+        drv.content_start = content_start;
         drv.seq = pt.seq;
         drv.usage = pt.usage;
         let step = drv.start_connect(&mut self.tls);
@@ -2229,7 +2233,9 @@ impl DaemonReactor {
                     .position(|s| s.session_id == drv.session_id)
                 {
                     let wal_max = self.sessions.wal_max_bytes;
-                    let content_str = String::from_utf8_lossy(&drv.content_buf).into_owned();
+                    let start = drv.content_start.min(drv.content_buf.len());
+                    let content_str =
+                        String::from_utf8_lossy(&drv.content_buf[start..]).into_owned();
                     let _ = self.sessions.sessions[sidx].commit_assistant_turn(
                         content_str,
                         &usage,
@@ -2570,6 +2576,18 @@ impl DaemonReactor {
                 generation,
             );
         }
+    }
+}
+
+/// Ensures a blank line separates streamed content across tool-call iterations.
+fn separate_iteration(buf: &mut Vec<u8>) {
+    if buf.is_empty() {
+        return;
+    }
+    if !buf.ends_with(b"\n") {
+        buf.extend_from_slice(b"\n\n");
+    } else if !buf.ends_with(b"\n\n") {
+        buf.push(b'\n');
     }
 }
 
@@ -3086,6 +3104,24 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(p.join(".mcode")).unwrap();
         p
+    }
+
+    #[test]
+    fn separate_iteration_adds_blank_line_once() {
+        let mut empty = Vec::new();
+        separate_iteration(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut plain = b"hola".to_vec();
+        separate_iteration(&mut plain);
+        assert_eq!(plain, b"hola\n\n");
+        let once = plain.clone();
+        separate_iteration(&mut plain);
+        assert_eq!(plain, once);
+
+        let mut single = b"linea\n".to_vec();
+        separate_iteration(&mut single);
+        assert_eq!(single, b"linea\n\n");
     }
 
     #[test]

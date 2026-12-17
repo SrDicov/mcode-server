@@ -17,12 +17,13 @@ use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mcode_core::model_caps::supports_mime;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HTTP_HEAD: usize = 16 * 1024;
 const MAX_HTTP_BODY: usize = 1024 * 1024;
@@ -93,6 +94,13 @@ fn default_sock_path() -> PathBuf {
 }
 
 #[derive(Clone)]
+struct DeepSeekConfig {
+    base: String,
+    api_key: String,
+    ocr_model: String,
+}
+
+#[derive(Clone)]
 struct Config {
     sock: PathBuf,
     bind: SocketAddr,
@@ -104,6 +112,266 @@ struct Config {
     api_version: String,
     allowed: AllowedNumbers,
     tls: Arc<rustls::ClientConfig>,
+    deepseek: Option<DeepSeekConfig>,
+}
+
+fn default_state_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("MCODE_STATE_DIR")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".mcode")
+}
+
+fn read_auth_key(path: &Path) -> Result<Option<String>, String> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{} has group/other permissions ({mode:#o}); chmod 600 required",
+                path.display()
+            ));
+        }
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let key = trimmed
+            .split_once('=')
+            .map_or(trimmed, |(_, value)| value.trim());
+        if !key.is_empty() {
+            return Ok(Some(key.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn load_deepseek_config() -> Result<Option<DeepSeekConfig>, String> {
+    let mut key = None;
+    for var in ["MCODE_OFFICIAL_API_KEY", "DEEPSEEK_API_KEY"] {
+        if let Ok(v) = std::env::var(var) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                key = Some(trimmed.to_string());
+                break;
+            }
+        }
+    }
+    if key.is_none() {
+        let state = default_state_dir();
+        if let Some(k) = read_auth_key(&state.join("auth.deepseek"))? {
+            key = Some(k);
+        } else if let Some(k) = read_auth_key(&state.join("auth"))? {
+            key = Some(k);
+        }
+    }
+    let Some(api_key) = key else {
+        return Ok(None);
+    };
+    let base = std::env::var("MCODE_OFFICIAL_BASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DEEPSEEK_BASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| "https://api.deepseek.com".to_string());
+    let base = base.trim().trim_end_matches('/').to_string();
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return Err("DEEPSEEK_BASE_URL must start with http:// or https://".into());
+    }
+    let ocr_model = std::env::var("DEEPSEEK_OCR_MODEL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "deepseek-flash".to_string());
+    Ok(Some(DeepSeekConfig {
+        base,
+        api_key,
+        ocr_model,
+    }))
+}
+
+fn join_v1_path(base: &str, tail: &str) -> String {
+    let prefix = base.trim_end_matches('/');
+    let tail = tail.trim_start_matches('/');
+    if prefix.ends_with("/v1") {
+        format!("{prefix}/{tail}")
+    } else {
+        format!("{prefix}/v1/{tail}")
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn combine_prompt(primary: &str, caption: &str) -> String {
+    let mut out = primary.trim().to_string();
+    let extra = caption.trim();
+    if !extra.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(extra);
+    }
+    out
+}
+
+fn deepseek_asr(
+    tls: &rustls::ClientConfig,
+    ds: &DeepSeekConfig,
+    audio: &[u8],
+    mime: &str,
+    filename: &str,
+) -> Result<String, String> {
+    let boundary = "----mcodeWaCloudBoundary7MA4YWxkTrZu0gW";
+    let clean_name: String = filename
+        .chars()
+        .filter(|c| *c != '"' && *c != '\r' && *c != '\n')
+        .collect();
+    let mut body = Vec::with_capacity(audio.len() + 256);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{clean_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(audio);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let auth = format!("Bearer {}", ds.api_key);
+    let url = join_v1_path(&ds.base, "tools/asr");
+    let (status, raw) = http_request(
+        tls,
+        &url,
+        "POST",
+        &[("Authorization", &auth), ("Content-Type", &content_type)],
+        &body,
+        MAX_HTTP_BODY,
+    )?;
+    if !(200..300).contains(&status) {
+        let detail = String::from_utf8_lossy(&raw);
+        let short: String = detail.chars().take(200).collect();
+        return Err(format!("ASR DeepSeek HTTP {status}: {short}"));
+    }
+    #[derive(Deserialize)]
+    struct AsrResp {
+        text: Option<String>,
+    }
+    let parsed: AsrResp =
+        serde_json::from_slice(&raw).map_err(|_| "respuesta ASR DeepSeek inválida".to_string())?;
+    parsed
+        .text
+        .ok_or_else(|| "respuesta ASR DeepSeek sin text".to_string())
+}
+
+fn deepseek_ocr(
+    tls: &rustls::ClientConfig,
+    ds: &DeepSeekConfig,
+    image: &[u8],
+    mime: &str,
+    caption: &str,
+) -> Result<String, String> {
+    let data_url = format!("data:{mime};base64,{}", base64_encode(image));
+    let prompt = if caption.trim().is_empty() {
+        "Extrae literalmente todo el texto visible en esta imagen. Si no contiene texto, describe brevemente la imagen. Responde solo con el resultado.".to_string()
+    } else {
+        format!(
+            "Extrae literalmente todo el texto visible en esta imagen y responde a la pregunta del usuario. Responde en el idioma de la pregunta.\n\nPregunta: {}",
+            caption.trim()
+        )
+    };
+    let payload = json!({
+        "model": ds.ocr_model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": data_url}}
+            ]
+        }],
+        "stream": false
+    });
+    let body = serde_json::to_vec(&payload).map_err(|e| format!("OCR encode: {e}"))?;
+    let auth = format!("Bearer {}", ds.api_key);
+    let url = join_v1_path(&ds.base, "chat/completions");
+    let (status, raw) = http_request(
+        tls,
+        &url,
+        "POST",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        &body,
+        MAX_HTTP_BODY,
+    )?;
+    if !(200..300).contains(&status) {
+        let detail = String::from_utf8_lossy(&raw);
+        let short: String = detail.chars().take(200).collect();
+        return Err(format!("OCR DeepSeek HTTP {status}: {short}"));
+    }
+    #[derive(Deserialize)]
+    struct ChatResp {
+        #[serde(default)]
+        choices: Vec<Choice>,
+    }
+    #[derive(Deserialize)]
+    struct Choice {
+        message: ChoiceMessage,
+    }
+    #[derive(Deserialize)]
+    struct ChoiceMessage {
+        #[serde(default)]
+        content: Option<String>,
+    }
+    let parsed: ChatResp =
+        serde_json::from_slice(&raw).map_err(|_| "respuesta OCR inválida".to_string())?;
+    let text = parsed
+        .choices
+        .first()
+        .and_then(|c| c.message.content.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return Err("OCR DeepSeek devolvió texto vacío".into());
+    }
+    Ok(text)
 }
 
 fn load_config() -> Result<Config, String> {
@@ -147,6 +415,7 @@ fn load_config() -> Result<Config, String> {
         .map_err(|_| "MCODE_WA_CLOUD_BIND must be host:port".to_string())?;
     let allowed = AllowedNumbers::parse(std::env::var("WA_CLOUD_ALLOWED_NUMBERS").ok().as_deref())?;
     let tls = Arc::new(build_tls()?);
+    let deepseek = load_deepseek_config()?;
     Ok(Config {
         sock: default_sock_path(),
         bind,
@@ -158,6 +427,7 @@ fn load_config() -> Result<Config, String> {
         api_version,
         allowed,
         tls,
+        deepseek,
     })
 }
 
@@ -228,16 +498,30 @@ fn verify_signature(secret: &str, body: &[u8], header: Option<&str>) -> bool {
 
 // --- generic outbound HTTPS client ---
 
-fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+fn resolve_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let mut addrs = (host, port)
+    let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
-        .map_err(|e| format!("resolve failed: {e}"))?;
-    addrs
-        .next()
-        .ok_or_else(|| "resolve returned no addresses".to_string())
+        .map_err(|e| format!("resolve failed: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("resolve returned no addresses".to_string());
+    }
+    Ok(addrs)
+}
+
+fn connect_any(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addrs = resolve_addrs(host, port)?;
+    let mut last = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, HTTP_CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = format!("{addr}: {e}"),
+        }
+    }
+    Err(format!("connect failed: {last}"))
 }
 
 struct ParsedUrl {
@@ -293,9 +577,7 @@ fn http_request(
     max_body: usize,
 ) -> Result<(u16, Vec<u8>), String> {
     let parsed = parse_url(url)?;
-    let addr = resolve_addr(&parsed.host, parsed.port)?;
-    let mut tcp = TcpStream::connect_timeout(&addr, HTTP_CONNECT_TIMEOUT)
-        .map_err(|e| format!("connect failed: {e}"))?;
+    let mut tcp = connect_any(&parsed.host, parsed.port)?;
     tcp.set_read_timeout(Some(HTTP_TIMEOUT))
         .map_err(|e| format!("read timeout setup failed: {e}"))?;
     tcp.set_write_timeout(Some(HTTP_TIMEOUT))
@@ -1151,8 +1433,23 @@ struct TurnCancelRes {
     cancelled: bool,
 }
 
+#[derive(Deserialize)]
+struct ModelGetRes {
+    model: String,
+}
+
 fn parse_result<T: serde::de::DeserializeOwned>(raw: &RawValue) -> Result<T, ConnError> {
     serde_json::from_str(raw.get()).map_err(|e| ConnError::Protocol(format!("invalid result: {e}")))
+}
+
+fn model_supports_mime(conn: &mut Daemon, session: &str, mime: &str) -> Result<bool, ConnError> {
+    match conn.call("model.get", &json!({"session": session}), RPC_TIMEOUT) {
+        Ok(raw) => Ok(parse_result::<ModelGetRes>(&raw)
+            .map(|m| supports_mime(&m.model, mime))
+            .unwrap_or(true)),
+        Err(ConnError::Disconnected) => Err(ConnError::Disconnected),
+        Err(_) => Ok(true),
+    }
 }
 
 fn ensure_session(conn: &mut Daemon, number: &str) -> Result<(String, u64), ConnError> {
@@ -1333,6 +1630,37 @@ fn handle_inbound(
                 } else if bytes.len() > MAX_MEDIA_BYTES {
                     send_cloud_text(cfg, &from, "❌ El adjunto supera el límite de 16 MiB.");
                     return Ok(());
+                } else if mime.to_ascii_lowercase().starts_with("audio/")
+                    && let Some(ds) = cfg.deepseek.as_ref()
+                {
+                    match deepseek_asr(&cfg.tls, ds, &bytes, &mime, &filename) {
+                        Ok(transcript) if !transcript.trim().is_empty() => {
+                            text = combine_prompt(&transcript, &text);
+                        }
+                        Ok(_) => {
+                            send_cloud_text(cfg, &from, "❌ La transcripción quedó vacía.");
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            send_cloud_text(
+                                cfg,
+                                &from,
+                                &format!("❌ Error de transcripción: {error}"),
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else if mime.to_ascii_lowercase().starts_with("image/")
+                    && let Some(ds) = cfg.deepseek.as_ref()
+                    && !model_supports_mime(conn, &session_name, &mime)?
+                {
+                    match deepseek_ocr(&cfg.tls, ds, &bytes, &mime, &text) {
+                        Ok(extracted) => text = combine_prompt(&extracted, &text),
+                        Err(error) => {
+                            send_cloud_text(cfg, &from, &format!("❌ Error de OCR: {error}"));
+                            return Ok(());
+                        }
+                    }
                 } else {
                     let fd = match create_sealed_memfd("mcode-wa-cloud-media", &bytes) {
                         Ok(fd) => fd,
@@ -1916,5 +2244,80 @@ mod tests {
         let text = "x".repeat(MAX_MESSAGE_CHARS + 3);
         let chunks = split_text(&text, MAX_MESSAGE_CHARS);
         assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn deepseek_asr_and_ocr_requests_and_parsing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut head_end = None;
+                while head_end.is_none() {
+                    let n = sock.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    head_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                }
+                let head_end = head_end.unwrap();
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let content_length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + 4 + content_length {
+                    let n = sock.read(&mut tmp).unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = &buf[head_end + 4..head_end + 4 + content_length];
+                assert!(head.contains("Authorization: Bearer ds-key"));
+                if head.starts_with("POST /v1/tools/asr HTTP/1.1") {
+                    assert!(head.contains("multipart/form-data; boundary="));
+                    assert!(body.windows(4).any(|w| w == b"OggS"));
+                    let resp_body = r#"{"text":"nota transcrita"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1"));
+                    let req: Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(req["model"], "deepseek-flash");
+                    let content = &req["messages"][0]["content"];
+                    assert_eq!(content[0]["type"], "text");
+                    assert_eq!(content[1]["type"], "image_url");
+                    assert!(
+                        content[1]["image_url"]["url"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("data:image/png;base64,")
+                    );
+                    let resp_body = r#"{"choices":[{"message":{"content":"texto de la imagen"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+        let tls = build_tls().unwrap();
+        let ds = DeepSeekConfig {
+            base: format!("http://127.0.0.1:{port}"),
+            api_key: "ds-key".into(),
+            ocr_model: "deepseek-flash".into(),
+        };
+        let text = deepseek_asr(&tls, &ds, b"OggS-voice", "audio/ogg", "voice.ogg").unwrap();
+        assert_eq!(text, "nota transcrita");
+        let extracted = deepseek_ocr(&tls, &ds, b"\x89PNG\r\n\x1a\n", "image/png", "").unwrap();
+        assert_eq!(extracted, "texto de la imagen");
+        handle.join().unwrap();
     }
 }

@@ -1,0 +1,52 @@
+[Unit]
+Description=M-Code HTTP/SSE adapter (OpenCode API over mcd/1)
+After=network-online.target mcode-daemon.service
+Wants=network-online.target mcode-daemon.service
+
+[Service]
+Type=simple
+User=mcode
+Group=mcode
+EnvironmentFile=-/etc/mcode/mcode-http.env
+Environment=MCODE_SOCK=/run/mcode/control.sock
+Environment=MCODE_STATE_DIR=/var/lib/mcode
+# Loopback by default (use Tailscale/SSH tunnel or reverse proxy with TLS;
+# non-loopback binds fail closed unless MCODE_HTTP_PASSWORD is set).
+ExecStart=/usr/local/bin/mcode-http --bind 127.0.0.1:4096 --sock /run/mcode/control.sock --state-dir /var/lib/mcode --workdir /var/lib/mcode
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+UMask=0077
+
+# Memory ceiling for the adapter process; mcode-http self-confines with
+# Landlock (read-only sessions/ only, never auth) + seccomp right after bind.
+MemoryMax=8M
+MemorySwapMax=0
+TasksMax=32
+
+# Hardening (defense in depth; process still self-confines).
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+StateDirectory=mcode
+StateDirectoryMode=0700
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

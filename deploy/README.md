@@ -8,7 +8,7 @@ Build static musl binaries (x86_64 host shown):
 RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort" \
   cargo +nightly -Zunstable-options -Z build-std=std,panic_abort \
   build --release --target x86_64-unknown-linux-musl \
-  -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot
+  -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot -p mcode-http
 ```
 
 For aarch64 use the bundled `scripts/zigcc-aarch64.sh` linker wrapper (see
@@ -32,6 +32,8 @@ MCODE_API_KEY=...
 # /etc/mcode/mcode-tg.env
 TELEGRAM_BOT_TOKEN=...
 TELEGRAM_ALLOWED_USERS=123456789
+# /etc/mcode/mcode-http.env (optional on loopback; required if binding non-loopback)
+MCODE_HTTP_PASSWORD=...
 ```
 
 ## systemd units
@@ -39,14 +41,19 @@ TELEGRAM_ALLOWED_USERS=123456789
 ```sh
 sudo install -m 0644 deploy/systemd/mcode-daemon.service /etc/systemd/system/
 sudo install -m 0644 deploy/systemd/mcode-tg.service /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/mcode-http.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now mcode-daemon mcode-tg
+sudo systemctl enable --now mcode-daemon mcode-tg mcode-http
 ```
 
 `mcode-daemon.service` uses `MemoryMax=512M` (the daemon cgroup includes its tool
-children), `mcode-tg.service` `MemoryMax=8M`,
-both `Restart=always`, `NoNewPrivileges=yes`, strict filesystem protection and
-an `AF_UNIX/AF_INET/AF_INET6`-only socket family filter. Runtime state lives in
+children), `mcode-tg.service` and `mcode-http.service` use `MemoryMax=8M`,
+all use `Restart=always`, `NoNewPrivileges=yes`, strict filesystem protection and
+an `AF_UNIX/AF_INET/AF_INET6`-only socket family filter. `mcode-http` binds
+`127.0.0.1:4096` by default; expose remotely via Tailscale / SSH tunnel or a TLS
+reverse proxy (`caddy`/`nginx`) in front of `127.0.0.1:4096` (`mcode-http` refuses
+non-loopback binds without `MCODE_HTTP_PASSWORD`). Connect `opencode-mobile`
+manually with URL + `opencode` + `MCODE_HTTP_PASSWORD`, or `opencode --server http://...`. Runtime state lives in
 `/var/lib/mcode`; the control socket is `/run/mcode/control.sock` (`mcd/1` NDJSON).
 
 ## Firewall (nftables)
@@ -66,10 +73,11 @@ including it from `nftables.conf`.
 
 ## Remotes
 
-Use Tailscale (or SSH) for operator access; M-Code itself opens no listening
-port (only the Unix control socket). The sample nftables table allows SSH/22 and
-`tailscale0` input for management; scope them to your policy. `mcode-cli --sock
-/run/mcode/control.sock ...` is a local client.
+Use Tailscale (or SSH) for operator access; `mcode-daemon` opens no listening
+TCP port (only `/run/mcode/control.sock`), and `mcode-http` binds
+`127.0.0.1:4096` unless configured otherwise. The sample nftables table allows
+SSH/22 and `tailscale0` input for management (or proxied HTTP); scope them to
+your policy. `mcode-cli --sock /run/mcode/control.sock ...` is a local client.
 
 ## Verification
 
@@ -80,7 +88,7 @@ cargo test --workspace
 cargo test --release -p mcode-core -- --ignored
 cargo check --lib -p mcode-core --target x86_64-unknown-none
 cargo check --lib -p mcode-core --target aarch64-unknown-linux-musl
-cargo build -p mcode-daemon -p mcode-cli -p mcode-tg
+cargo build -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http
 cargo run --manifest-path tear-mbt/Cargo.toml
 ./scripts/measure_mem.sh
 ./scripts/measure_shot.sh

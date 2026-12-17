@@ -1,0 +1,2989 @@
+//! `mcode-http`: out-of-process HTTP/SSE adapter exposing the OpenCode API (`v1` + `v2`)
+//! over `mcd/1` Unix sockets and read-only WAL inspection.
+
+mod auth;
+mod daemon;
+mod sse;
+mod types;
+mod wal_read;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use auth::{AuthConfig, should_send_www_authenticate};
+use daemon::{DaemonEvent, DaemonPool, DaemonResponse};
+use sse::{EncodedEvent, SseFormat, SseTranslator, now_ms};
+use types::{
+    CreateSessionReq, DEFAULT_AGENT_ID, DEFAULT_PROVIDER_ID, LocationProjectRef, LocationPublicRef,
+    McdHealthResult, McdModelListResult, McdPermissionsGetResult, McdSessionListResult,
+    McdSessionRemovedResult, McdSessionSummary, McdTurnAcceptedResult, ModelRefOut, MsgTimeCreated,
+    PROJECT_ID, PatchSessionReq, TokenUsageOut, V1HealthResp, V1PathResp, V1PermissionReplyReq,
+    V1ProjectInfo, V1PromptReq, V1ProvidersResp, V1SessionInfo, V1SessionTime, V2ConfigEntry,
+    V2Cursor, V2DataResp, V2ListResp, V2LocationInfo, V2ModelInfo, V2ModelLimit,
+    V2PermissionReplyReq, V2PermissionReqView, V2ProjectInfo, V2ProjectTime, V2PromptReq,
+    V2ProviderInfo, V2ServerCaps, V2ServerInfoResp, V2ServerPaths, V2SessionInfo, V2SessionTime,
+    build_v1_messages, build_v2_messages, live_user_msg_id, map_reply_decision, parse_perm_id,
+    perm_request_id, session_id_to_name, session_name_to_id, slugify_title, split_model_ref,
+};
+use wal_read::{WalCache, WalMessage, WalRole};
+
+const DEFAULT_BIND: &str = "127.0.0.1:4096";
+const MAX_HTTP_HEAD: usize = 16 * 1024;
+const MAX_HTTP_BODY: usize = 1024 * 1024;
+const MAX_TCP_CLIENTS: usize = 64;
+const MAX_SSE_TX_BYTES: usize = 2 * 1024 * 1024;
+const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_term_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+fn install_signal_handlers() {
+    // SAFETY: `SIG_IGN` on `SIGPIPE` prevents socket write disconnects from terminating the process.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::signal(
+            libc::SIGTERM,
+            handle_term_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_term_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+struct Config {
+    bind: SocketAddr,
+    sock: PathBuf,
+    sessions_dir: PathBuf,
+    workdir: String,
+    auth: AuthConfig,
+}
+
+fn default_sock_path() -> PathBuf {
+    if let Ok(v) = std::env::var("MCODE_SOCK")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    let run_sock = PathBuf::from("/run/mcode/control.sock");
+    if run_sock.exists() {
+        return run_sock;
+    }
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR")
+        && !rt.trim().is_empty()
+    {
+        return PathBuf::from(rt.trim()).join("mcode/control.sock");
+    }
+    // SAFETY: `getuid` has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!("/tmp/mcode-{uid}/control.sock"))
+}
+
+fn default_state_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("MCODE_STATE_DIR")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".mcode")
+}
+
+fn load_config() -> Result<Config, String> {
+    let mut bind_raw =
+        std::env::var("MCODE_HTTP_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
+    let mut sock_override: Option<PathBuf> = None;
+    let mut state_override: Option<PathBuf> = None;
+    let mut workdir_override: Option<PathBuf> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bind" => {
+                bind_raw = args
+                    .next()
+                    .ok_or_else(|| "--bind requires host:port".to_string())?;
+            }
+            "--sock" => {
+                sock_override = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--sock requires a path".to_string())?,
+                ));
+            }
+            "--state-dir" => {
+                state_override = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--state-dir requires a path".to_string())?,
+                ));
+            }
+            "--workdir" => {
+                workdir_override = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--workdir requires a path".to_string())?,
+                ));
+            }
+            "--version" | "-V" => {
+                println!("mcode-http {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "--help" | "-h" => {
+                println!(
+                    "mcode-http {}\nFlags: --bind HOST:PORT --sock PATH --state-dir PATH --workdir PATH",
+                    env!("CARGO_PKG_VERSION")
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    let bind: SocketAddr = bind_raw
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid bind address {bind_raw:?}: {e}"))?;
+    let auth = AuthConfig::load(bind)?;
+    let sock = sock_override.unwrap_or_else(default_sock_path);
+    let state_dir = state_override.unwrap_or_else(default_state_dir);
+    let sessions_dir = state_dir.join("sessions");
+
+    let workdir_path = workdir_override
+        .or_else(|| {
+            std::env::var("MCODE_WORKDIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+    let workdir = fs::canonicalize(&workdir_path)
+        .unwrap_or(workdir_path)
+        .to_string_lossy()
+        .into_owned();
+
+    Ok(Config {
+        bind,
+        sock,
+        sessions_dir,
+        workdir,
+        auth,
+    })
+}
+
+fn ensure_sessions_dir(sessions_dir: &Path) {
+    if let Some(parent) = sessions_dir.parent()
+        && !parent.exists()
+    {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    if !sessions_dir.exists() {
+        let _ = fs::create_dir_all(sessions_dir);
+        let _ = fs::set_permissions(sessions_dir, fs::Permissions::from_mode(0o700));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Landlock + Seccomp self-confinement (read-only sessions/ only, never auth)
+// ---------------------------------------------------------------------------
+
+const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+const LL_EXECUTE: u64 = 1 << 0;
+const LL_READ_FILE: u64 = 1 << 2;
+const LL_READ_DIR: u64 = 1 << 3;
+const LL_V1_ALL: u64 = 0x1fff;
+const LL_REFER: u64 = 1 << 13;
+const LL_TRUNCATE: u64 = 1 << 14;
+
+const RO_EXEC_DIRS: &[&str] = &["/lib", "/lib64", "/usr"];
+const RO_PATHS: &[&str] = &[
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/gai.conf",
+    "/etc/ld.so.cache",
+    "/dev/urandom",
+    "/dev/random",
+];
+
+#[repr(C)]
+struct RulesetAttr {
+    handled_access_fs: u64,
+}
+
+#[repr(C, packed)]
+struct PathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+fn query_landlock_abi() -> u8 {
+    // SAFETY: documented ABI query with null attr pointer.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if rc > 0 { rc.min(255) as u8 } else { 0 }
+}
+
+fn add_landlock_path(rs_fd: RawFd, path: &Path, access: u64) -> Result<(), String> {
+    let raw = path.to_str().ok_or_else(|| "non-UTF-8 path".to_string())?;
+    let c_path = CString::new(raw).map_err(|_| format!("invalid Landlock path {raw}"))?;
+    // SAFETY: NUL-terminated path passed to `open(O_PATH | O_CLOEXEC)`.
+    let pfd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if pfd < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
+            return Ok(());
+        }
+        return Err(format!("open {raw}: {err}"));
+    }
+    // SAFETY: zeroed stat struct populated by `fstat`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `pfd` is open.
+    if unsafe { libc::fstat(pfd, &raw mut st) } != 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: close once.
+        unsafe { libc::close(pfd) };
+        return Err(format!("fstat {raw}: {err}"));
+    }
+    let is_dir = (st.st_mode as u32) & libc::S_IFMT == libc::S_IFDIR;
+    let allowed = if is_dir {
+        access
+    } else {
+        access & (LL_EXECUTE | LL_READ_FILE)
+    };
+    let rule = PathBeneathAttr {
+        allowed_access: allowed,
+        parent_fd: pfd,
+    };
+    // SAFETY: valid ruleset fd and `PathBeneathAttr`.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            rs_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &raw const rule,
+            0u32,
+        )
+    };
+    // SAFETY: close once.
+    unsafe { libc::close(pfd) };
+    if rc != 0 {
+        return Err(format!(
+            "landlock add_rule {raw}: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn apply_self_landlock(sessions_dir: &Path) -> Result<(), String> {
+    let abi = query_landlock_abi();
+    if abi == 0 {
+        return Err("Landlock is unavailable on this kernel".into());
+    }
+    let mut handled = LL_V1_ALL;
+    if abi >= 2 {
+        handled |= LL_REFER;
+    }
+    if abi >= 3 {
+        handled |= LL_TRUNCATE;
+    }
+    let attr = RulesetAttr {
+        handled_access_fs: handled,
+    };
+    // SAFETY: valid `RulesetAttr` pointer.
+    let rs = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &raw const attr,
+            std::mem::size_of::<RulesetAttr>(),
+            0u32,
+        )
+    };
+    if rs < 0 {
+        return Err(format!(
+            "landlock create_ruleset: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let rs_fd = rs as RawFd;
+    let mut failure = None;
+    for path in RO_EXEC_DIRS {
+        if let Err(e) = add_landlock_path(
+            rs_fd,
+            Path::new(path),
+            LL_EXECUTE | LL_READ_FILE | LL_READ_DIR,
+        ) {
+            failure = Some(e);
+            break;
+        }
+    }
+    if failure.is_none() {
+        for path in RO_PATHS {
+            if let Err(e) = add_landlock_path(rs_fd, Path::new(path), LL_READ_FILE | LL_READ_DIR) {
+                failure = Some(e);
+                break;
+            }
+        }
+    }
+    // Grant read-only access ONLY to `sessions/` (never parent `state_dir` or `auth`).
+    if failure.is_none()
+        && let Err(e) = add_landlock_path(rs_fd, sessions_dir, LL_READ_FILE | LL_READ_DIR)
+    {
+        failure = Some(e);
+    }
+    if failure.is_none() {
+        // SAFETY: ruleset fd is valid and `PR_SET_NO_NEW_PRIVS` is already set.
+        if unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, rs_fd, 0u32) } != 0 {
+            failure = Some(format!(
+                "landlock restrict_self: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    // SAFETY: close ruleset fd once.
+    unsafe { libc::close(rs_fd) };
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn apply_self_seccomp() -> Result<(), String> {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+    const SECCOMP_RET_ERRNO_EACCES: u32 = 0x0005_0000 | (libc::EACCES as u32);
+    const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+
+    #[cfg(target_arch = "x86_64")]
+    const EXPECTED_ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const EXPECTED_ARCH: u32 = 0xC000_00B7;
+
+    const DENIED: &[libc::c_long] = &[
+        libc::SYS_execve,
+        libc::SYS_execveat,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_pivot_root,
+        libc::SYS_chroot,
+        libc::SYS_setns,
+        libc::SYS_unshare,
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_kexec_load,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_kexec_file_load,
+        libc::SYS_reboot,
+        libc::SYS_swapon,
+        libc::SYS_swapoff,
+        libc::SYS_init_module,
+        libc::SYS_finit_module,
+        libc::SYS_delete_module,
+        libc::SYS_bpf,
+        libc::SYS_perf_event_open,
+        libc::SYS_userfaultfd,
+        libc::SYS_keyctl,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+    ];
+
+    let mut prog = Vec::with_capacity(5 + 2 * DENIED.len());
+    prog.push(libc::sock_filter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: 4,
+    });
+    prog.push(libc::sock_filter {
+        code: BPF_JMP_JEQ_K,
+        jt: 1,
+        jf: 0,
+        k: EXPECTED_ARCH,
+    });
+    prog.push(libc::sock_filter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_KILL_PROCESS,
+    });
+    prog.push(libc::sock_filter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    });
+    for &nr in DENIED {
+        prog.push(libc::sock_filter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 1,
+            k: nr as u32,
+        });
+        prog.push(libc::sock_filter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO_EACCES,
+        });
+    }
+    prog.push(libc::sock_filter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    });
+    let fprog = libc::sock_fprog {
+        len: prog.len() as u16,
+        filter: prog.as_mut_ptr(),
+    };
+    // SAFETY: `fprog` points at a fixed BPF filter verified by the kernel.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &raw const fprog,
+            0,
+            0,
+        )
+    } != 0
+    {
+        return Err(format!("seccomp filter: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn self_confine(sessions_dir: &Path) -> Result<(), String> {
+    // SAFETY: `PR_SET_NO_NEW_PRIVS` has no preconditions.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(format!(
+            "PR_SET_NO_NEW_PRIVS: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    apply_self_landlock(sessions_dir)?;
+    apply_self_seccomp()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Request Parsing & Reactor
+// ---------------------------------------------------------------------------
+
+struct ParsedHttpReq {
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+    keep_alive: bool,
+    consumed_len: usize,
+}
+
+enum ParseState {
+    Incomplete,
+    Complete(ParsedHttpReq),
+    Error(u16, &'static str),
+}
+
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let limit = buf.len().min(MAX_HTTP_HEAD);
+    let win = &buf[..limit];
+    for i in 0..limit {
+        if i + 4 <= limit && &win[i..i + 4] == b"\r\n\r\n" {
+            return Some((i, i + 4));
+        }
+        if i + 2 <= limit && &win[i..i + 2] == b"\n\n" {
+            return Some((i, i + 2));
+        }
+    }
+    None
+}
+
+fn try_parse_http(buf: &[u8]) -> ParseState {
+    let Some((head_end, body_start)) = find_header_end(buf) else {
+        if buf.len() >= MAX_HTTP_HEAD {
+            return ParseState::Error(431, "request headers too large");
+        }
+        return ParseState::Incomplete;
+    };
+    let Ok(head_str) = std::str::from_utf8(&buf[..head_end]) else {
+        return ParseState::Error(400, "non-UTF-8 HTTP headers");
+    };
+    let mut lines = head_str.split('\n');
+    let Some(req_line) = lines.next().map(|l| l.trim_end_matches('\r')) else {
+        return ParseState::Error(400, "empty request line");
+    };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(target), Some(proto)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return ParseState::Error(400, "malformed HTTP request line");
+    };
+    if parts.next().is_some() || (!proto.eq("HTTP/1.1") && !proto.eq("HTTP/1.0")) {
+        return ParseState::Error(400, "unsupported HTTP version");
+    }
+
+    let mut headers = HashMap::new();
+    let mut content_length: Option<usize> = None;
+    for raw_line in lines {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return ParseState::Error(400, "malformed header");
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+            return ParseState::Error(501, "chunked request body not supported");
+        }
+        if key == "content-length" {
+            let Ok(len) = val.parse::<usize>() else {
+                return ParseState::Error(400, "invalid Content-Length");
+            };
+            if let Some(prev) = content_length
+                && prev != len
+            {
+                return ParseState::Error(400, "conflicting Content-Length headers");
+            }
+            if len > MAX_HTTP_BODY {
+                return ParseState::Error(413, "request body too large");
+            }
+            content_length = Some(len);
+        }
+        headers.insert(key, val);
+    }
+
+    let body_len = content_length.unwrap_or(0);
+    if buf.len() < body_start + body_len {
+        return ParseState::Incomplete;
+    }
+
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+    let path = normalize_path(raw_path);
+    let query = parse_query(raw_query);
+
+    let conn_hdr = headers
+        .get("connection")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let keep_alive = if proto == "HTTP/1.1" {
+        !conn_hdr.contains("close")
+    } else {
+        conn_hdr.contains("keep-alive")
+    };
+
+    ParseState::Complete(ParsedHttpReq {
+        method: method.to_ascii_uppercase(),
+        path,
+        query,
+        headers,
+        body: buf[body_start..body_start + body_len].to_vec(),
+        keep_alive,
+        consumed_len: body_start + body_len,
+    })
+}
+
+fn normalize_path(raw: &str) -> String {
+    let p = raw.trim();
+    if p.len() > 1 {
+        p.trim_end_matches('/').to_string()
+    } else if p.is_empty() {
+        "/".to_string()
+    } else {
+        p.to_string()
+    }
+}
+
+fn parse_query(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.push((percent_decode(k), percent_decode(v)));
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+struct SseSub {
+    format: SseFormat,
+    types_filter: Option<HashSet<String>>,
+    last_heartbeat: Instant,
+}
+
+struct TcpClient {
+    id: u64,
+    stream: TcpStream,
+    rx_buf: Vec<u8>,
+    tx_buf: Vec<u8>,
+    tx_off: usize,
+    sse: Option<SseSub>,
+    waiting_response: bool,
+    keep_alive: bool,
+    close_after_tx: bool,
+    peer_eof: bool,
+    closed: bool,
+}
+
+impl TcpClient {
+    fn new(id: u64, stream: TcpStream) -> Self {
+        Self {
+            id,
+            stream,
+            rx_buf: Vec::new(),
+            tx_buf: Vec::new(),
+            tx_off: 0,
+            sse: None,
+            waiting_response: false,
+            keep_alive: true,
+            close_after_tx: false,
+            peer_eof: false,
+            closed: false,
+        }
+    }
+
+    fn queue_http(&mut self, bytes: &[u8], keep_alive: bool) {
+        self.tx_buf.extend_from_slice(bytes);
+        self.waiting_response = false;
+        self.keep_alive = keep_alive;
+        if !keep_alive {
+            self.close_after_tx = true;
+        }
+    }
+
+    fn queue_sse(&mut self, frame: &str) {
+        if self.closed {
+            return;
+        }
+        if self.tx_buf.len().saturating_sub(self.tx_off) + frame.len() > MAX_SSE_TX_BYTES {
+            // Volatile SSE contract: drop overflowing slow consumers cleanly.
+            self.closed = true;
+            return;
+        }
+        self.tx_buf.extend_from_slice(frame.as_bytes());
+    }
+
+    fn has_pending_tx(&self) -> bool {
+        self.tx_off < self.tx_buf.len()
+    }
+
+    fn flush_tx(&mut self) {
+        while self.tx_off < self.tx_buf.len() {
+            // SAFETY: non-blocking write to our own connected `TcpStream`.
+            let n = unsafe {
+                libc::send(
+                    self.stream.as_raw_fd(),
+                    self.tx_buf[self.tx_off..].as_ptr().cast(),
+                    self.tx_buf.len() - self.tx_off,
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if n > 0 {
+                self.tx_off += n as usize;
+            } else if n < 0 {
+                let err = io::Error::last_os_error();
+                match err.kind() {
+                    io::ErrorKind::WouldBlock => break,
+                    io::ErrorKind::Interrupted => continue,
+                    _ => {
+                        self.closed = true;
+                        break;
+                    }
+                }
+            } else {
+                self.closed = true;
+                break;
+            }
+        }
+        if self.tx_off == self.tx_buf.len() {
+            self.tx_buf.clear();
+            self.tx_off = 0;
+            if self.close_after_tx {
+                self.closed = true;
+            }
+        }
+    }
+
+    fn pump_rx(&mut self) {
+        let mut tmp = [0u8; 8192];
+        loop {
+            // SAFETY: non-blocking read from our own connected `TcpStream`.
+            let n = unsafe {
+                libc::recv(
+                    self.stream.as_raw_fd(),
+                    tmp.as_mut_ptr().cast(),
+                    tmp.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n > 0 {
+                self.rx_buf.extend_from_slice(&tmp[..n as usize]);
+                if self.rx_buf.len() > MAX_HTTP_HEAD + MAX_HTTP_BODY + 4096 {
+                    self.closed = true;
+                    break;
+                }
+            } else if n == 0 {
+                self.peer_eof = true;
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                match err.kind() {
+                    io::ErrorKind::WouldBlock => break,
+                    io::ErrorKind::Interrupted => continue,
+                    _ => {
+                        self.closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ApiVer {
+    V1,
+    V2,
+}
+
+enum PendingOpKind {
+    Health,
+    ServerInfo,
+    Providers {
+        ver: ApiVer,
+        filter_id: Option<String>,
+        models_only: bool,
+        model_default: bool,
+    },
+    SessionList {
+        ver: ApiVer,
+    },
+    SessionCreate {
+        ver: ApiVer,
+        name: String,
+        title_override: Option<String>,
+        requested_model: Option<String>,
+    },
+    SessionSetModelAfterCreate {
+        ver: ApiVer,
+        summary: McdSessionSummary,
+    },
+    SessionGet {
+        ver: ApiVer,
+        name: String,
+    },
+    SessionDelete {
+        ver: ApiVer,
+        name: String,
+    },
+    SessionMessages {
+        ver: ApiVer,
+        name: String,
+        target_msg_id: Option<String>,
+    },
+    TurnSendAsync {
+        ver: ApiVer,
+        name: String,
+        prompt: String,
+        model: String,
+        req_msg_id: Option<String>,
+    },
+    TurnSendSync {
+        name: String,
+        prompt: String,
+        model: String,
+    },
+    TurnCancel {
+        ver: ApiVer,
+    },
+    PermissionsGet {
+        ver: ApiVer,
+        name: String,
+    },
+    PermissionReply {
+        ver: ApiVer,
+        name: String,
+        req_id: String,
+        reply_verb: String,
+    },
+}
+
+struct PendingRpc {
+    conn_id: u64,
+    req_id: u64,
+    client_id: u64,
+    keep_alive: bool,
+    deadline: Instant,
+    kind: PendingOpKind,
+}
+
+struct SyncMessageWaiter {
+    conn_id: u64,
+    client_id: u64,
+    keep_alive: bool,
+    session_name: String,
+    turn_id: u64,
+}
+
+struct HttpServer {
+    cfg: Config,
+    listener: TcpListener,
+    pool: DaemonPool,
+    wal: WalCache,
+    sse: SseTranslator,
+    clients: Vec<TcpClient>,
+    next_client_id: u64,
+    pending_rpcs: Vec<PendingRpc>,
+    sync_waiters: Vec<SyncMessageWaiter>,
+    titles: HashMap<String, String>,
+    sid_to_name: HashMap<u64, String>,
+    cached_default_model: String,
+    cached_default_effort: String,
+    start_instant: Instant,
+}
+
+impl HttpServer {
+    fn new(cfg: Config, listener: TcpListener) -> Self {
+        let pool = DaemonPool::new(cfg.sock.clone());
+        let sse = SseTranslator::new(cfg.workdir.clone());
+        Self {
+            cfg,
+            listener,
+            pool,
+            wal: WalCache::default(),
+            sse,
+            clients: Vec::new(),
+            next_client_id: 1,
+            pending_rpcs: Vec::new(),
+            sync_waiters: Vec::new(),
+            titles: HashMap::new(),
+            sid_to_name: HashMap::new(),
+            cached_default_model: "deepseek-chat".into(),
+            cached_default_effort: "medium".into(),
+            start_instant: Instant::now(),
+        }
+    }
+
+    fn run(&mut self) {
+        self.pool.ensure_control_if_due();
+        while !STOP_REQUESTED.load(Ordering::Relaxed) {
+            self.pool.ensure_control_if_due();
+            self.accept_clients();
+            self.poll_step();
+        }
+    }
+
+    fn accept_clients(&mut self) {
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if self.clients.len() >= MAX_TCP_CLIENTS {
+                        drop(stream);
+                        continue;
+                    }
+                    let _ = stream.set_nonblocking(true);
+                    let id = self.next_client_id;
+                    self.next_client_id += 1;
+                    self.clients.push(TcpClient::new(id, stream));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn poll_step(&mut self) {
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(1 + 9 + self.clients.len());
+        fds.push(libc::pollfd {
+            fd: self.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+
+        let mut daemon_conns_idx: Vec<(usize, u64)> = Vec::new();
+        for conn in self.pool.all_conns_mut() {
+            let mut events = libc::POLLIN;
+            if conn.has_pending_tx() {
+                events |= libc::POLLOUT;
+            }
+            let pos = fds.len();
+            fds.push(libc::pollfd {
+                fd: conn.raw_fd(),
+                events,
+                revents: 0,
+            });
+            daemon_conns_idx.push((pos, conn.conn_id));
+        }
+
+        let mut client_idx_map: Vec<(usize, u64)> = Vec::new();
+        for c in &self.clients {
+            if c.closed {
+                continue;
+            }
+            let mut events = if c.peer_eof { 0 } else { libc::POLLIN };
+            if c.has_pending_tx() {
+                events |= libc::POLLOUT;
+            }
+            let pos = fds.len();
+            fds.push(libc::pollfd {
+                fd: c.stream.as_raw_fd(),
+                events,
+                revents: 0,
+            });
+            client_idx_map.push((pos, c.id));
+        }
+
+        let timeout_ms = self.next_poll_timeout_ms();
+        // SAFETY: `fds` holds valid open descriptors matching `fds.len()`.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return;
+            }
+            return;
+        }
+
+        if (fds[0].revents & libc::POLLIN) != 0 {
+            self.accept_clients();
+        }
+
+        // 1. Pump daemon sockets (mark HUP/ERR closed only after events settle)
+        let mut daemon_resps = Vec::new();
+        let mut daemon_events = VecDeque::new();
+        let mut hup_conns = Vec::new();
+        for (pos, cid) in daemon_conns_idx {
+            let rev = fds[pos].revents;
+            if rev == 0 {
+                continue;
+            }
+            if let Some(conn) = self.pool.all_conns_mut().find(|c| c.conn_id == cid) {
+                if (rev & (libc::POLLHUP | libc::POLLERR)) != 0 {
+                    conn.pump_rx(&mut daemon_resps, &mut daemon_events);
+                    hup_conns.push(cid);
+                } else {
+                    if (rev & libc::POLLOUT) != 0 {
+                        conn.flush_tx();
+                    }
+                    if (rev & libc::POLLIN) != 0 {
+                        conn.pump_rx(&mut daemon_resps, &mut daemon_events);
+                    }
+                }
+            }
+        }
+
+        for resp in daemon_resps {
+            self.handle_daemon_response(resp);
+        }
+        while let Some(ev) = daemon_events.pop_front() {
+            self.handle_daemon_event(ev);
+        }
+        for cid in hup_conns {
+            if let Some(conn) = self.pool.all_conns_mut().find(|c| c.conn_id == cid) {
+                conn.closed = true;
+            }
+        }
+
+        let dead_conns = self.pool.prune_closed();
+        if !dead_conns.is_empty() {
+            self.fail_dead_conn_rpcs(&dead_conns);
+        }
+
+        // 2. Pump TCP clients
+        for (pos, cid) in client_idx_map {
+            let rev = fds[pos].revents;
+            if rev == 0 {
+                continue;
+            }
+            if let Some(c) = self.clients.iter_mut().find(|c| c.id == cid) {
+                if (rev & libc::POLLOUT) != 0 {
+                    c.flush_tx();
+                }
+                if (rev & libc::POLLIN) != 0 {
+                    c.pump_rx();
+                }
+                if (rev & libc::POLLERR) != 0 {
+                    c.closed = true;
+                } else if (rev & libc::POLLHUP) != 0 {
+                    c.peer_eof = true;
+                }
+            }
+        }
+
+        // 3. Process completed HTTP requests from client rx_buf
+        self.process_client_requests();
+
+        // 4. Expire RPC timeouts & emit SSE heartbeats
+        self.process_timeouts_and_heartbeats();
+
+        // 5. Flush daemon & client writes immediately
+        for conn in self.pool.all_conns_mut() {
+            if conn.has_pending_tx() {
+                conn.flush_tx();
+            }
+        }
+        for c in &mut self.clients {
+            if !c.closed && c.has_pending_tx() {
+                c.flush_tx();
+            }
+            if !c.closed
+                && c.peer_eof
+                && c.sse.is_none()
+                && !c.waiting_response
+                && !c.has_pending_tx()
+                && (c.rx_buf.is_empty()
+                    || matches!(try_parse_http(&c.rx_buf), ParseState::Incomplete))
+            {
+                c.closed = true;
+            }
+        }
+
+        // 6. Clean up closed TCP clients and orphaned waiters
+        let mut closed_ids = Vec::new();
+        self.clients.retain(|c| {
+            if c.closed {
+                closed_ids.push(c.id);
+                false
+            } else {
+                true
+            }
+        });
+        if !closed_ids.is_empty() {
+            self.pending_rpcs
+                .retain(|r| !closed_ids.contains(&r.client_id));
+            self.sync_waiters
+                .retain(|w| !closed_ids.contains(&w.client_id));
+        }
+    }
+
+    fn next_poll_timeout_ms(&self) -> i32 {
+        let now = Instant::now();
+        let mut ms = 500i64;
+        for r in &self.pending_rpcs {
+            let rem = r.deadline.saturating_duration_since(now).as_millis() as i64;
+            ms = ms.min(rem);
+        }
+        for c in &self.clients {
+            if let Some(sub) = &c.sse {
+                let due = sub.last_heartbeat + SSE_HEARTBEAT_INTERVAL;
+                let rem = due.saturating_duration_since(now).as_millis() as i64;
+                ms = ms.min(rem);
+            }
+        }
+        ms.clamp(10, 1000) as i32
+    }
+
+    fn process_timeouts_and_heartbeats(&mut self) {
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        let mut i = 0;
+        while i < self.pending_rpcs.len() {
+            if self.pending_rpcs[i].deadline <= now {
+                expired.push(self.pending_rpcs.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        for r in expired {
+            self.send_client_error(r.client_id, r.keep_alive, 504, "Daemon RPC timeout");
+        }
+        for c in &mut self.clients {
+            if c.closed {
+                continue;
+            }
+            if let Some(sub) = c.sse.as_mut()
+                && now.duration_since(sub.last_heartbeat) >= SSE_HEARTBEAT_INTERVAL
+            {
+                sub.last_heartbeat = now;
+                c.queue_sse(": heartbeat\n\n");
+            }
+        }
+    }
+
+    fn fail_dead_conn_rpcs(&mut self, dead: &[u64]) {
+        let mut failed = Vec::new();
+        let mut i = 0;
+        while i < self.pending_rpcs.len() {
+            if dead.contains(&self.pending_rpcs[i].conn_id) {
+                failed.push(self.pending_rpcs.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        for r in failed {
+            self.send_client_error(
+                r.client_id,
+                r.keep_alive,
+                503,
+                "Disconnected from mcode-daemon",
+            );
+        }
+        let mut failed_sync = Vec::new();
+        let mut j = 0;
+        while j < self.sync_waiters.len() {
+            if dead.contains(&self.sync_waiters[j].conn_id) {
+                failed_sync.push(self.sync_waiters.remove(j));
+            } else {
+                j += 1;
+            }
+        }
+        for w in failed_sync {
+            self.send_client_error(
+                w.client_id,
+                w.keep_alive,
+                503,
+                "Disconnected from mcode-daemon",
+            );
+        }
+    }
+
+    fn process_client_requests(&mut self) {
+        let ids: Vec<u64> = self
+            .clients
+            .iter()
+            .filter(|c| !c.closed && c.sse.is_none() && !c.waiting_response && !c.rx_buf.is_empty())
+            .map(|c| c.id)
+            .collect();
+        for cid in ids {
+            while let Some(idx) = self.clients.iter().position(|c| c.id == cid) {
+                if self.clients[idx].closed
+                    || self.clients[idx].sse.is_some()
+                    || self.clients[idx].waiting_response
+                    || self.clients[idx].rx_buf.is_empty()
+                {
+                    break;
+                }
+                match try_parse_http(&self.clients[idx].rx_buf) {
+                    ParseState::Incomplete => break,
+                    ParseState::Error(code, msg) => {
+                        self.send_client_error(cid, false, code, msg);
+                        if let Some(c) = self.clients.iter_mut().find(|c| c.id == cid) {
+                            c.rx_buf.clear();
+                        }
+                        break;
+                    }
+                    ParseState::Complete(req) => {
+                        let consumed = req.consumed_len;
+                        if let Some(c) = self.clients.iter_mut().find(|c| c.id == cid) {
+                            c.rx_buf.drain(..consumed);
+                        }
+                        self.dispatch_http(cid, req);
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispatch_http(&mut self, client_id: u64, req: ParsedHttpReq) {
+        let query_token = req
+            .query
+            .iter()
+            .find(|(k, _)| k == "auth_token")
+            .map(|(_, v)| v.as_str());
+        let auth_hdr = req.headers.get("authorization").map(String::as_str);
+        if !self.cfg.auth.authorize(auth_hdr, query_token) {
+            let sfm = req.headers.get("sec-fetch-mode").map(String::as_str);
+            let resp = http_unauthorized(should_send_www_authenticate(sfm), req.keep_alive);
+            self.send_raw_http(client_id, &resp, req.keep_alive);
+            return;
+        }
+
+        let m = req.method.as_str();
+        let p = req.path.as_str();
+        let ka = req.keep_alive;
+
+        // Route matching: v1 & v2
+        match (m, p) {
+            ("GET", "/global/health") | ("GET", "/api/health") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "health",
+                    &EmptyJson {},
+                    PendingOpKind::Health,
+                );
+            }
+            ("GET", "/api/info") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "health",
+                    &EmptyJson {},
+                    PendingOpKind::ServerInfo,
+                );
+            }
+            ("GET", "/event") => self.upgrade_sse(client_id, SseFormat::V1, None),
+            ("GET", "/global/event") => self.upgrade_sse(client_id, SseFormat::V1Global, None),
+            ("GET", "/api/event") => {
+                let mut filter: Option<HashSet<String>> = None;
+                for (k, v) in &req.query {
+                    if k == "types" && !v.trim().is_empty() {
+                        let set = filter.get_or_insert_with(HashSet::new);
+                        for part in v.split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                set.insert(t.to_string());
+                            }
+                        }
+                    }
+                }
+                self.upgrade_sse(client_id, SseFormat::V2, filter);
+            }
+            ("GET", "/project") => {
+                let list = [v1_project(&self.cfg.workdir)];
+                let raw = encode_json_http(200, &list, ka);
+                self.send_raw_http(client_id, &raw, ka);
+            }
+            ("GET", "/project/current") => {
+                let proj = v1_project(&self.cfg.workdir);
+                let raw = encode_json_http(200, &proj, ka);
+                self.send_raw_http(client_id, &raw, ka);
+            }
+            ("GET", "/api/project") => {
+                let now = now_ms();
+                let list = [V2ProjectInfo {
+                    id: PROJECT_ID,
+                    canonical: &self.cfg.workdir,
+                    name: project_display_name(&self.cfg.workdir),
+                    time: V2ProjectTime {
+                        created: now,
+                        updated: now,
+                        active: now,
+                    },
+                    sandboxes: &[],
+                }];
+                let raw = encode_json_http(200, &list, ka);
+                self.send_raw_http(client_id, &raw, ka);
+            }
+            ("GET", "/path") => {
+                let sdir = self.cfg.sessions_dir.to_string_lossy().into_owned();
+                let resp = V1PathResp {
+                    state: &sdir,
+                    config: &sdir,
+                    worktree: &self.cfg.workdir,
+                    directory: &self.cfg.workdir,
+                };
+                let raw = encode_json_http(200, &resp, ka);
+                self.send_raw_http(client_id, &raw, ka);
+            }
+            ("GET", "/api/location") => {
+                let loc = V2LocationInfo {
+                    directory: &self.cfg.workdir,
+                    project: LocationProjectRef {
+                        id: PROJECT_ID,
+                        directory: &self.cfg.workdir,
+                        canonical: &self.cfg.workdir,
+                    },
+                };
+                let raw = encode_json_http(200, &loc, ka);
+                self.send_raw_http(client_id, &raw, ka);
+            }
+            ("GET", "/api/config") => {
+                let empty: [V2ConfigEntry<'_>; 0] = [];
+                self.send_json(client_id, 200, &empty, ka);
+            }
+            ("GET", "/config") => {
+                self.send_json(client_id, 200, &EmptyJson {}, ka);
+            }
+            ("GET", "/provider") | ("GET", "/config/providers") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "model.list",
+                    &EmptyJson {},
+                    PendingOpKind::Providers {
+                        ver: ApiVer::V1,
+                        filter_id: None,
+                        models_only: false,
+                        model_default: false,
+                    },
+                );
+            }
+            ("GET", "/api/provider") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "model.list",
+                    &EmptyJson {},
+                    PendingOpKind::Providers {
+                        ver: ApiVer::V2,
+                        filter_id: None,
+                        models_only: false,
+                        model_default: false,
+                    },
+                );
+            }
+            ("GET", "/api/model") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "model.list",
+                    &EmptyJson {},
+                    PendingOpKind::Providers {
+                        ver: ApiVer::V2,
+                        filter_id: None,
+                        models_only: true,
+                        model_default: false,
+                    },
+                );
+            }
+            ("GET", "/api/model/default") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "model.list",
+                    &EmptyJson {},
+                    PendingOpKind::Providers {
+                        ver: ApiVer::V2,
+                        filter_id: None,
+                        models_only: false,
+                        model_default: true,
+                    },
+                );
+            }
+            ("GET", "/session") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.list",
+                    &EmptyJson {},
+                    PendingOpKind::SessionList { ver: ApiVer::V1 },
+                );
+            }
+            ("GET", "/api/session") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.list",
+                    &EmptyJson {},
+                    PendingOpKind::SessionList { ver: ApiVer::V2 },
+                );
+            }
+            ("GET", "/api/session/active") => {
+                #[derive(Serialize)]
+                struct Running {
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                }
+                let mut active_map: HashMap<String, Running> = HashMap::new();
+                if let Ok(rd) = fs::read_dir(&self.cfg.sessions_dir) {
+                    for ent in rd.flatten() {
+                        if let Some(name) = ent.file_name().to_str()
+                            && self.sse.is_session_busy(name)
+                        {
+                            active_map
+                                .insert(session_name_to_id(name), Running { kind: "running" });
+                        }
+                    }
+                }
+                self.send_json(client_id, 200, &V2DataResp { data: active_map }, ka);
+            }
+            ("GET", "/session/status") => {
+                #[derive(Serialize)]
+                struct Status {
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                }
+                let mut map: HashMap<String, Status> = HashMap::new();
+                for name in self.titles.keys() {
+                    let kind = if self.sse.is_session_busy(name) {
+                        "busy"
+                    } else {
+                        "idle"
+                    };
+                    map.insert(session_name_to_id(name), Status { kind });
+                }
+                self.send_json(client_id, 200, &map, ka);
+            }
+            ("POST", "/session") => {
+                self.handle_create_session(client_id, ka, ApiVer::V1, &req.body)
+            }
+            ("POST", "/api/session") => {
+                self.handle_create_session(client_id, ka, ApiVer::V2, &req.body)
+            }
+            ("GET", "/permission") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "permissions.get",
+                    &EmptyJson {},
+                    PendingOpKind::PermissionsGet {
+                        ver: ApiVer::V1,
+                        name: String::new(),
+                    },
+                );
+            }
+            ("GET", "/api/permission/request") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "permissions.get",
+                    &EmptyJson {},
+                    PendingOpKind::PermissionsGet {
+                        ver: ApiVer::V2,
+                        name: String::new(),
+                    },
+                );
+            }
+            _ => {
+                if let Some(pid) = p.strip_prefix("/api/provider/") {
+                    if m == "GET" && !pid.is_empty() && !pid.contains('/') {
+                        self.start_control_rpc(
+                            client_id,
+                            ka,
+                            "model.list",
+                            &EmptyJson {},
+                            PendingOpKind::Providers {
+                                ver: ApiVer::V2,
+                                filter_id: Some(pid.to_string()),
+                                models_only: false,
+                                model_default: false,
+                            },
+                        );
+                        return;
+                    }
+                } else if let Some(rest) = p.strip_prefix("/api/session/") {
+                    self.dispatch_session_subpath(client_id, ka, ApiVer::V2, m, rest, &req.body);
+                    return;
+                } else if let Some(rest) = p.strip_prefix("/session/") {
+                    self.dispatch_session_subpath(client_id, ka, ApiVer::V1, m, rest, &req.body);
+                    return;
+                }
+                self.send_client_error(client_id, ka, 404, "Not found");
+            }
+        }
+    }
+
+    fn dispatch_session_subpath(
+        &mut self,
+        client_id: u64,
+        ka: bool,
+        ver: ApiVer,
+        method: &str,
+        rest: &str,
+        body: &[u8],
+    ) {
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            self.send_client_error(client_id, ka, 404, "Missing session id");
+            return;
+        }
+        let Some(name) = session_id_to_name(segs[0]).map(str::to_string) else {
+            self.send_client_error(client_id, ka, 400, "Invalid session id");
+            return;
+        };
+
+        #[derive(Serialize)]
+        struct NameParam<'a> {
+            name: &'a str,
+        }
+
+        match (method, segs.as_slice()) {
+            ("GET", [_]) => {
+                let _ = self.pool.ensure_session_stream(&name);
+                let name_param = name.clone();
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.open",
+                    &NameParam { name: &name_param },
+                    PendingOpKind::SessionGet { ver, name },
+                );
+            }
+            ("PATCH", [_]) => {
+                let parsed: PatchSessionReq = if body.is_empty() {
+                    PatchSessionReq::default()
+                } else if let Ok(v) = serde_json::from_slice(body) {
+                    v
+                } else {
+                    self.send_client_error(client_id, ka, 400, "Invalid PATCH body");
+                    return;
+                };
+                if let Some(title) = parsed.title.filter(|t| !t.trim().is_empty()) {
+                    self.titles.insert(name.clone(), title);
+                }
+                match ver {
+                    ApiVer::V2 => self.send_no_content(client_id, ka),
+                    ApiVer::V1 => {
+                        let name_param = name.clone();
+                        self.start_control_rpc(
+                            client_id,
+                            ka,
+                            "session.open",
+                            &NameParam { name: &name_param },
+                            PendingOpKind::SessionGet { ver, name },
+                        );
+                    }
+                }
+            }
+            ("DELETE", [_]) => {
+                let name_param = name.clone();
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.remove",
+                    &NameParam { name: &name_param },
+                    PendingOpKind::SessionDelete { ver, name },
+                );
+            }
+            ("GET", [_, "message"]) => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.list",
+                    &EmptyJson {},
+                    PendingOpKind::SessionMessages {
+                        ver,
+                        name,
+                        target_msg_id: None,
+                    },
+                );
+            }
+            ("GET", [_, "message", msg_id_str]) => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.list",
+                    &EmptyJson {},
+                    PendingOpKind::SessionMessages {
+                        ver,
+                        name,
+                        target_msg_id: Some((*msg_id_str).to_string()),
+                    },
+                );
+            }
+            ("POST", [_, "message"]) if ver == ApiVer::V1 => {
+                let Ok(req) = serde_json::from_slice::<V1PromptReq>(body) else {
+                    self.send_client_error(client_id, ka, 400, "Invalid message JSON");
+                    return;
+                };
+                let prompt = req.extract_text();
+                if prompt.trim().is_empty() {
+                    self.send_client_error(client_id, ka, 400, "Prompt text is empty");
+                    return;
+                }
+                let model = req
+                    .model
+                    .as_ref()
+                    .map(|m| m.model_id().to_string())
+                    .unwrap_or_else(|| self.cached_default_model.clone());
+                self.start_turn_send_sync(client_id, ka, name, prompt, model);
+            }
+            ("POST", [_, "prompt_async"]) if ver == ApiVer::V1 => {
+                let Ok(req) = serde_json::from_slice::<V1PromptReq>(body) else {
+                    self.send_client_error(client_id, ka, 400, "Invalid prompt_async JSON");
+                    return;
+                };
+                let prompt = req.extract_text();
+                if prompt.trim().is_empty() {
+                    self.send_client_error(client_id, ka, 400, "Prompt text is empty");
+                    return;
+                }
+                let model = req
+                    .model
+                    .as_ref()
+                    .map(|m| m.model_id().to_string())
+                    .unwrap_or_else(|| self.cached_default_model.clone());
+                self.start_turn_send_async(client_id, ka, ApiVer::V1, name, prompt, model, None);
+            }
+            ("POST", [_, "prompt"]) if ver == ApiVer::V2 => {
+                let Ok(req) = serde_json::from_slice::<V2PromptReq>(body) else {
+                    self.send_client_error(client_id, ka, 400, "Invalid prompt JSON");
+                    return;
+                };
+                if req.text.trim().is_empty() {
+                    self.send_client_error(client_id, ka, 400, "Prompt text is empty");
+                    return;
+                }
+                let model = self.cached_default_model.clone();
+                self.start_turn_send_async(
+                    client_id,
+                    ka,
+                    ApiVer::V2,
+                    name,
+                    req.text,
+                    model,
+                    req.id,
+                );
+            }
+            ("POST", [_, "abort"]) | ("POST", [_, "interrupt"]) => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "turn.cancel",
+                    &NameParam { name: &name },
+                    PendingOpKind::TurnCancel { ver },
+                );
+            }
+            ("GET", [_, "permission"]) => {
+                if let Ok(conn) = self.pool.ensure_session_stream(&name)
+                    && let Some(sid) = conn.daemon_sid
+                {
+                    self.sid_to_name.insert(sid, name.clone());
+                }
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "permissions.get",
+                    &EmptyJson {},
+                    PendingOpKind::PermissionsGet { ver, name },
+                );
+            }
+            ("POST", [_, "permissions", pid_str]) => {
+                self.handle_permission_reply_req(client_id, ka, ApiVer::V1, name, pid_str, body);
+            }
+            ("POST", [_, "permission", pid_str, "reply"]) => {
+                self.handle_permission_reply_req(client_id, ka, ApiVer::V2, name, pid_str, body);
+            }
+            _ => self.send_client_error(client_id, ka, 404, "Not found"),
+        }
+    }
+
+    fn handle_create_session(&mut self, client_id: u64, ka: bool, ver: ApiVer, body: &[u8]) {
+        let req: CreateSessionReq = if body.is_empty() {
+            CreateSessionReq::default()
+        } else if let Ok(v) = serde_json::from_slice(body) {
+            v
+        } else {
+            self.send_client_error(client_id, ka, 400, "Invalid create session JSON");
+            return;
+        };
+
+        let name = if let Some(explicit_id) = req.id.as_deref() {
+            let Some(n) = session_id_to_name(explicit_id) else {
+                self.send_client_error(client_id, ka, 400, "Invalid session id");
+                return;
+            };
+            n.to_string()
+        } else if let Some(title) = req.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            let base = slugify_title(title, now_ms());
+            if self.cfg.sessions_dir.join(&base).exists() {
+                format!("{}-{}", &base[..base.len().min(48)], (now_ms() % 1_000_000))
+            } else {
+                base
+            }
+        } else {
+            format!("ses-{}", now_ms())
+        };
+
+        let requested_model = req.model.as_ref().map(|m| m.model_id().to_string());
+        let title_override = req.title.filter(|t| !t.trim().is_empty() && t != &name);
+        #[derive(Serialize)]
+        struct CreateParams<'a> {
+            name: &'a str,
+        }
+        let name_param = name.clone();
+        self.start_control_rpc(
+            client_id,
+            ka,
+            "session.create",
+            &CreateParams { name: &name_param },
+            PendingOpKind::SessionCreate {
+                ver,
+                name,
+                title_override,
+                requested_model,
+            },
+        );
+    }
+
+    fn handle_permission_reply_req(
+        &mut self,
+        client_id: u64,
+        ka: bool,
+        ver: ApiVer,
+        name: String,
+        pid_str: &str,
+        body: &[u8],
+    ) {
+        let Some(perm_id) = parse_perm_id(pid_str) else {
+            self.send_client_error(client_id, ka, 400, "Invalid permission id");
+            return;
+        };
+        let decision_raw = if ver == ApiVer::V2 {
+            match serde_json::from_slice::<V2PermissionReplyReq>(body) {
+                Ok(p) => p.decision,
+                Err(_) => {
+                    self.send_client_error(client_id, ka, 400, "Invalid permission reply JSON");
+                    return;
+                }
+            }
+        } else {
+            match serde_json::from_slice::<V1PermissionReplyReq>(body) {
+                Ok(p) => p.response,
+                Err(_) => {
+                    self.send_client_error(client_id, ka, 400, "Invalid permission reply JSON");
+                    return;
+                }
+            }
+        };
+        let Some(mcd_decision) = map_reply_decision(&decision_raw) else {
+            self.send_client_error(client_id, ka, 400, "Invalid permission decision");
+            return;
+        };
+
+        #[derive(Serialize)]
+        struct ReplyParams<'a> {
+            permission_id: u64,
+            decision: &'a str,
+        }
+        self.start_control_rpc(
+            client_id,
+            ka,
+            "permissions.reply",
+            &ReplyParams {
+                permission_id: perm_id,
+                decision: mcd_decision,
+            },
+            PendingOpKind::PermissionReply {
+                ver,
+                name,
+                req_id: perm_request_id(perm_id),
+                reply_verb: decision_raw,
+            },
+        );
+    }
+
+    fn start_control_rpc<P: Serialize>(
+        &mut self,
+        client_id: u64,
+        keep_alive: bool,
+        method: &str,
+        params: &P,
+        kind: PendingOpKind,
+    ) {
+        let conn = match self.pool.try_connect_control() {
+            Ok(c) => c,
+            Err(e) => {
+                self.send_client_error(client_id, keep_alive, 503, &e);
+                return;
+            }
+        };
+        let conn_id = conn.conn_id;
+        let req_id = match conn.queue_request(method, params) {
+            Ok(id) => id,
+            Err(e) => {
+                self.send_client_error(client_id, keep_alive, 500, &e);
+                return;
+            }
+        };
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
+            c.waiting_response = true;
+        }
+        self.pending_rpcs.push(PendingRpc {
+            conn_id,
+            req_id,
+            client_id,
+            keep_alive,
+            deadline: Instant::now() + RPC_TIMEOUT,
+            kind,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_turn_send_async(
+        &mut self,
+        client_id: u64,
+        keep_alive: bool,
+        ver: ApiVer,
+        name: String,
+        prompt: String,
+        model: String,
+        req_msg_id: Option<String>,
+    ) {
+        let conn = match self.pool.ensure_session_stream(&name) {
+            Ok(c) => c,
+            Err(e) => {
+                let status = if e.contains("E_NOT_FOUND") { 404 } else { 503 };
+                self.send_client_error(client_id, keep_alive, status, &e);
+                return;
+            }
+        };
+        let conn_id = conn.conn_id;
+        if let Some(sid) = conn.daemon_sid {
+            self.sid_to_name.insert(sid, name.clone());
+        }
+        #[derive(Serialize)]
+        struct SendParams<'a> {
+            session: &'a str,
+            prompt: &'a str,
+        }
+        let req_id = match conn.queue_request(
+            "turn.send",
+            &SendParams {
+                session: &name,
+                prompt: &prompt,
+            },
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                self.send_client_error(client_id, keep_alive, 500, &e);
+                return;
+            }
+        };
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
+            c.waiting_response = true;
+        }
+        self.pending_rpcs.push(PendingRpc {
+            conn_id,
+            req_id,
+            client_id,
+            keep_alive,
+            deadline: Instant::now() + RPC_TIMEOUT,
+            kind: PendingOpKind::TurnSendAsync {
+                ver,
+                name,
+                prompt,
+                model,
+                req_msg_id,
+            },
+        });
+    }
+
+    fn start_turn_send_sync(
+        &mut self,
+        client_id: u64,
+        keep_alive: bool,
+        name: String,
+        prompt: String,
+        model: String,
+    ) {
+        let conn = match self.pool.ensure_session_stream(&name) {
+            Ok(c) => c,
+            Err(e) => {
+                let status = if e.contains("E_NOT_FOUND") { 404 } else { 503 };
+                self.send_client_error(client_id, keep_alive, status, &e);
+                return;
+            }
+        };
+        let conn_id = conn.conn_id;
+        if let Some(sid) = conn.daemon_sid {
+            self.sid_to_name.insert(sid, name.clone());
+        }
+        #[derive(Serialize)]
+        struct SendParams<'a> {
+            session: &'a str,
+            prompt: &'a str,
+        }
+        let req_id = match conn.queue_request(
+            "turn.send",
+            &SendParams {
+                session: &name,
+                prompt: &prompt,
+            },
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                self.send_client_error(client_id, keep_alive, 500, &e);
+                return;
+            }
+        };
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
+            c.waiting_response = true;
+        }
+        self.pending_rpcs.push(PendingRpc {
+            conn_id,
+            req_id,
+            client_id,
+            keep_alive,
+            deadline: Instant::now() + RPC_TIMEOUT,
+            kind: PendingOpKind::TurnSendSync {
+                name,
+                prompt,
+                model,
+            },
+        });
+    }
+
+    fn handle_daemon_response(&mut self, resp: DaemonResponse) {
+        let Some(pos) = self
+            .pending_rpcs
+            .iter()
+            .position(|r| r.conn_id == resp.conn_id && r.req_id == resp.req_id)
+        else {
+            return;
+        };
+        let op = self.pending_rpcs.remove(pos);
+        let op_conn_id = op.conn_id;
+        let cid = op.client_id;
+        let ka = op.keep_alive;
+
+        let raw = match resp.result {
+            Ok(r) => r,
+            Err(err) => {
+                let status = map_mcd_error_status(&err.code);
+                self.send_client_error(cid, ka, status, &err.message);
+                return;
+            }
+        };
+
+        match op.kind {
+            PendingOpKind::Health => {
+                let Ok(h) = serde_json::from_str::<McdHealthResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad health result");
+                    return;
+                };
+                self.send_json(
+                    cid,
+                    200,
+                    &V1HealthResp {
+                        healthy: true,
+                        version: &h.daemon_version,
+                    },
+                    ka,
+                );
+            }
+            PendingOpKind::ServerInfo => {
+                let Ok(h) = serde_json::from_str::<McdHealthResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad health result");
+                    return;
+                };
+                let url = format!("http://{}", self.cfg.bind);
+                let urls = [url.as_str()];
+                self.send_json(
+                    cid,
+                    200,
+                    &V2ServerInfoResp {
+                        version: &h.daemon_version,
+                        pid: std::process::id(),
+                        urls: &urls,
+                        paths: V2ServerPaths { tmp: "/tmp" },
+                        capabilities: V2ServerCaps {
+                            persistent_pty: false,
+                        },
+                    },
+                    ka,
+                );
+            }
+            PendingOpKind::Providers {
+                ver,
+                filter_id,
+                models_only,
+                model_default,
+            } => {
+                let Ok(ml) = serde_json::from_str::<McdModelListResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad model.list result");
+                    return;
+                };
+                if let Some(first) = ml.models.first() {
+                    self.cached_default_model = first.id.clone();
+                }
+                if model_default {
+                    let mid = self.cached_default_model.clone();
+                    #[derive(Serialize)]
+                    struct DefResp<'a> {
+                        location: LocationPublicRef<'a>,
+                        data: ModelRefOut<'a>,
+                    }
+                    let bytes = encode_json_http(
+                        200,
+                        &DefResp {
+                            location: LocationPublicRef {
+                                directory: &self.cfg.workdir,
+                            },
+                            data: ModelRefOut {
+                                id: &mid,
+                                provider_id: DEFAULT_PROVIDER_ID,
+                            },
+                        },
+                        ka,
+                    );
+                    self.send_raw_http(cid, &bytes, ka);
+                    return;
+                }
+                if models_only {
+                    let models: Vec<V2ModelInfo<'_>> = ml
+                        .models
+                        .iter()
+                        .map(|m| V2ModelInfo {
+                            id: &m.id,
+                            provider_id: DEFAULT_PROVIDER_ID,
+                            name: &m.id,
+                            limit: V2ModelLimit {
+                                context: m.context_window,
+                                output: m.max_output,
+                            },
+                        })
+                        .collect();
+                    #[derive(Serialize)]
+                    struct ModsResp<'a> {
+                        location: LocationPublicRef<'a>,
+                        data: Vec<V2ModelInfo<'a>>,
+                    }
+                    let bytes = encode_json_http(
+                        200,
+                        &ModsResp {
+                            location: LocationPublicRef {
+                                directory: &self.cfg.workdir,
+                            },
+                            data: models,
+                        },
+                        ka,
+                    );
+                    self.send_raw_http(cid, &bytes, ka);
+                    return;
+                }
+                let mut model_map: HashMap<&str, V2ModelInfo<'_>> = HashMap::new();
+                for m in &ml.models {
+                    model_map.insert(
+                        m.id.as_str(),
+                        V2ModelInfo {
+                            id: &m.id,
+                            provider_id: DEFAULT_PROVIDER_ID,
+                            name: &m.id,
+                            limit: V2ModelLimit {
+                                context: m.context_window,
+                                output: m.max_output,
+                            },
+                        },
+                    );
+                }
+                let prov = V2ProviderInfo {
+                    id: DEFAULT_PROVIDER_ID,
+                    name: "M-Code",
+                    models: model_map,
+                };
+                match ver {
+                    ApiVer::V1 => {
+                        let mut def = HashMap::new();
+                        def.insert(DEFAULT_PROVIDER_ID, self.cached_default_model.as_str());
+                        let bytes = encode_json_http(
+                            200,
+                            &V1ProvidersResp {
+                                all: vec![prov],
+                                default: def,
+                                connected: [DEFAULT_PROVIDER_ID],
+                            },
+                            ka,
+                        );
+                        self.send_raw_http(cid, &bytes, ka);
+                    }
+                    ApiVer::V2 => {
+                        if let Some(pid) = filter_id {
+                            if pid != DEFAULT_PROVIDER_ID {
+                                self.send_client_error(cid, ka, 404, "Provider not found");
+                                return;
+                            }
+                            #[derive(Serialize)]
+                            struct OneProv<'a> {
+                                location: LocationPublicRef<'a>,
+                                data: V2ProviderInfo<'a>,
+                            }
+                            let bytes = encode_json_http(
+                                200,
+                                &OneProv {
+                                    location: LocationPublicRef {
+                                        directory: &self.cfg.workdir,
+                                    },
+                                    data: prov,
+                                },
+                                ka,
+                            );
+                            self.send_raw_http(cid, &bytes, ka);
+                        } else {
+                            #[derive(Serialize)]
+                            struct ListProv<'a> {
+                                location: LocationPublicRef<'a>,
+                                data: Vec<V2ProviderInfo<'a>>,
+                            }
+                            let bytes = encode_json_http(
+                                200,
+                                &ListProv {
+                                    location: LocationPublicRef {
+                                        directory: &self.cfg.workdir,
+                                    },
+                                    data: vec![prov],
+                                },
+                                ka,
+                            );
+                            self.send_raw_http(cid, &bytes, ka);
+                        }
+                    }
+                }
+            }
+            PendingOpKind::SessionList { ver } => {
+                let Ok(sl) = serde_json::from_str::<McdSessionListResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad session.list result");
+                    return;
+                };
+                for s in &sl.sessions {
+                    if s.session_id > 0 {
+                        self.sid_to_name.insert(s.session_id, s.name.clone());
+                    }
+                }
+                let bytes = match ver {
+                    ApiVer::V1 => {
+                        let items: Vec<V1SessionInfo<'_>> = sl
+                            .sessions
+                            .iter()
+                            .map(|s| {
+                                build_v1_session_info(
+                                    &mut self.wal,
+                                    &self.cfg.sessions_dir,
+                                    &self.cfg.workdir,
+                                    &self.titles,
+                                    s,
+                                )
+                            })
+                            .collect();
+                        encode_json_http(200, &items, ka)
+                    }
+                    ApiVer::V2 => {
+                        let items: Vec<V2SessionInfo<'_>> = sl
+                            .sessions
+                            .iter()
+                            .map(|s| {
+                                build_v2_session_info(
+                                    &mut self.wal,
+                                    &self.cfg.sessions_dir,
+                                    &self.cfg.workdir,
+                                    &self.titles,
+                                    &self.sse,
+                                    s,
+                                )
+                            })
+                            .collect();
+                        encode_json_http(
+                            200,
+                            &V2ListResp {
+                                data: items,
+                                cursor: V2Cursor {},
+                            },
+                            ka,
+                        )
+                    }
+                };
+                self.send_raw_http(cid, &bytes, ka);
+            }
+            PendingOpKind::SessionCreate {
+                ver,
+                name,
+                title_override,
+                requested_model,
+            } => {
+                let Ok(summary) = serde_json::from_str::<McdSessionSummary>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad session.create result");
+                    return;
+                };
+                if summary.session_id > 0 {
+                    self.sid_to_name
+                        .insert(summary.session_id, summary.name.clone());
+                }
+                if let Some(title) = title_override {
+                    self.titles.insert(name.clone(), title);
+                }
+                let _ = self.pool.ensure_session_stream(&name);
+                if let Some(model) = requested_model.filter(|m| m != &summary.model) {
+                    #[derive(Serialize)]
+                    struct SetModel<'a> {
+                        session: &'a str,
+                        model: &'a str,
+                    }
+                    self.start_control_rpc(
+                        cid,
+                        ka,
+                        "model.set",
+                        &SetModel {
+                            session: &name,
+                            model: &model,
+                        },
+                        PendingOpKind::SessionSetModelAfterCreate { ver, summary },
+                    );
+                    return;
+                }
+                let ev = self
+                    .sse
+                    .session_created(&summary.name, &summary.model, now_ms());
+                self.broadcast_sse(&ev);
+                self.reply_session_info(cid, ka, ver, &summary);
+            }
+            PendingOpKind::SessionSetModelAfterCreate { ver, mut summary } => {
+                #[derive(serde::Deserialize)]
+                struct ModelState {
+                    model: String,
+                    effort: String,
+                }
+                if let Ok(ms) = serde_json::from_str::<ModelState>(&raw) {
+                    summary.model = ms.model;
+                    summary.effort = ms.effort;
+                }
+                let ev = self
+                    .sse
+                    .session_created(&summary.name, &summary.model, now_ms());
+                self.broadcast_sse(&ev);
+                self.reply_session_info(cid, ka, ver, &summary);
+            }
+            PendingOpKind::SessionGet { ver, name } => {
+                let Ok(summary) = serde_json::from_str::<McdSessionSummary>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad session.open result");
+                    return;
+                };
+                if summary.session_id > 0 {
+                    self.sid_to_name
+                        .insert(summary.session_id, summary.name.clone());
+                }
+                self.cached_default_model = summary.model.clone();
+                self.cached_default_effort = summary.effort.clone();
+                let _ = name;
+                self.reply_session_info(cid, ka, ver, &summary);
+            }
+            PendingOpKind::SessionDelete { ver, name } => {
+                let Ok(rem) = serde_json::from_str::<McdSessionRemovedResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad session.remove result");
+                    return;
+                };
+                if !rem.removed {
+                    self.send_client_error(cid, ka, 404, "Session not found");
+                    return;
+                }
+                self.pool.drop_session_stream(&name);
+                self.wal.invalidate(&name);
+                self.titles.remove(&name);
+                let ev = self.sse.session_deleted(&name);
+                self.broadcast_sse(&ev);
+                match ver {
+                    ApiVer::V1 => self.send_json(cid, 200, &true, ka),
+                    ApiVer::V2 => self.send_no_content(cid, ka),
+                }
+            }
+            PendingOpKind::SessionMessages {
+                ver,
+                name,
+                target_msg_id,
+            } => {
+                let Ok(sl) = serde_json::from_str::<McdSessionListResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad session.list result");
+                    return;
+                };
+                let Some(summary) = sl.sessions.iter().find(|s| s.name == name) else {
+                    self.send_client_error(cid, ka, 404, "Session not found");
+                    return;
+                };
+                let mut loaded = self.wal.load(
+                    &self.cfg.sessions_dir,
+                    &name,
+                    &summary.model,
+                    &summary.effort,
+                );
+                if let Some(active) = self.sse.active_turn_for_session(&name) {
+                    let next_seq = loaded.messages.last().map_or(1, |m| m.seq + 1);
+                    let need_user = loaded
+                        .messages
+                        .last()
+                        .is_none_or(|m| !(m.role == WalRole::User && m.content == active.prompt));
+                    let mut seq = next_seq;
+                    if need_user && !active.prompt.is_empty() {
+                        loaded.messages.push(WalMessage {
+                            seq,
+                            role: WalRole::User,
+                            ts_ms: active.started_ms,
+                            content: active.prompt.clone(),
+                            reasoning: String::new(),
+                            tool_calls: Vec::new(),
+                            model: active.model.clone(),
+                        });
+                        seq += 1;
+                    }
+                    if !active.content_text.is_empty() || !active.reasoning_text.is_empty() {
+                        loaded.messages.push(WalMessage {
+                            seq,
+                            role: WalRole::Assistant,
+                            ts_ms: active.started_ms,
+                            content: active.content_text.clone(),
+                            reasoning: active.reasoning_text.clone(),
+                            tool_calls: Vec::new(),
+                            model: active.model.clone(),
+                        });
+                    }
+                }
+
+                match ver {
+                    ApiVer::V1 => {
+                        let msgs = build_v1_messages(&name, &self.cfg.workdir, &loaded.messages);
+                        if let Some(tid) = target_msg_id {
+                            if let Some(one) = msgs.into_iter().find(|m| match &m.info {
+                                types::V1MessageInfo::User { id, .. }
+                                | types::V1MessageInfo::Assistant { id, .. } => id == &tid,
+                            }) {
+                                self.send_json(cid, 200, &one, ka);
+                            } else {
+                                self.send_client_error(cid, ka, 404, "Message not found");
+                            }
+                        } else {
+                            self.send_json(cid, 200, &msgs, ka);
+                        }
+                    }
+                    ApiVer::V2 => {
+                        let msgs = build_v2_messages(&name, &loaded.messages);
+                        if let Some(tid) = target_msg_id {
+                            if let Some(one) = msgs.into_iter().find(|m| match m {
+                                types::V2Message::User { id, .. }
+                                | types::V2Message::Assistant { id, .. } => id == &tid,
+                            }) {
+                                self.send_json(cid, 200, &V2DataResp { data: one }, ka);
+                            } else {
+                                self.send_client_error(cid, ka, 404, "Message not found");
+                            }
+                        } else {
+                            self.send_json(
+                                cid,
+                                200,
+                                &V2ListResp {
+                                    data: msgs,
+                                    cursor: V2Cursor {},
+                                },
+                                ka,
+                            );
+                        }
+                    }
+                }
+            }
+            PendingOpKind::TurnSendAsync {
+                ver,
+                name,
+                prompt,
+                model,
+                req_msg_id,
+            } => {
+                let Ok(acc) = serde_json::from_str::<McdTurnAcceptedResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad turn.send result");
+                    return;
+                };
+                self.sid_to_name.insert(acc.session_id, name.clone());
+                let evs = self.sse.turn_started(&name, acc.turn_id, &prompt, &model);
+                for ev in evs {
+                    self.broadcast_sse(&ev);
+                }
+                match ver {
+                    ApiVer::V1 => self.send_no_content(cid, ka),
+                    ApiVer::V2 => {
+                        let inbox = types::V2InboxUser {
+                            id: req_msg_id.unwrap_or_else(|| live_user_msg_id(acc.turn_id)),
+                            session_id: session_name_to_id(&name),
+                            time: MsgTimeCreated {
+                                created: now_ms(),
+                                completed: None,
+                            },
+                            kind: "user",
+                            payload: types::V2InboxPayload { text: prompt },
+                            delivery: "queue",
+                        };
+                        self.send_json(cid, 200, &V2DataResp { data: inbox }, ka);
+                    }
+                }
+            }
+            PendingOpKind::TurnSendSync {
+                name,
+                prompt,
+                model,
+            } => {
+                let Ok(acc) = serde_json::from_str::<McdTurnAcceptedResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad turn.send result");
+                    return;
+                };
+                self.sid_to_name.insert(acc.session_id, name.clone());
+                let evs = self.sse.turn_started(&name, acc.turn_id, &prompt, &model);
+                for ev in evs {
+                    self.broadcast_sse(&ev);
+                }
+                // Keep client `waiting_response = true` until `turn.done` arrives.
+                self.sync_waiters.push(SyncMessageWaiter {
+                    conn_id: op_conn_id,
+                    client_id: cid,
+                    keep_alive: ka,
+                    session_name: name,
+                    turn_id: acc.turn_id,
+                });
+            }
+            PendingOpKind::TurnCancel { ver } => match ver {
+                ApiVer::V1 => self.send_json(cid, 200, &true, ka),
+                ApiVer::V2 => self.send_no_content(cid, ka),
+            },
+            PendingOpKind::PermissionsGet { ver, name } => {
+                let Ok(pg) = serde_json::from_str::<McdPermissionsGetResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad permissions.get result");
+                    return;
+                };
+                let mut views = Vec::new();
+                for entry in pg.pending {
+                    let sname = self
+                        .sid_to_name
+                        .get(&entry.session_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !name.is_empty() && !sname.is_empty() && sname != name {
+                        continue;
+                    }
+                    let sid_str = if sname.is_empty() {
+                        format!("ses_s{}", entry.session_id)
+                    } else {
+                        session_name_to_id(&sname)
+                    };
+                    views.push(V2PermissionReqView {
+                        id: perm_request_id(entry.permission_id),
+                        session_id: sid_str,
+                        action: entry.tool.clone(),
+                        resources: vec![entry.subject.clone()],
+                        message: Some(format!("{}: {}", entry.tool, entry.subject)),
+                    });
+                }
+                match ver {
+                    ApiVer::V1 => self.send_json(cid, 200, &views, ka),
+                    ApiVer::V2 => self.send_json(cid, 200, &V2DataResp { data: views }, ka),
+                }
+            }
+            PendingOpKind::PermissionReply {
+                ver,
+                name,
+                req_id,
+                reply_verb,
+            } => {
+                let ev = self.sse.permissions_replied(&name, &req_id, &reply_verb);
+                self.broadcast_sse(&ev);
+                match ver {
+                    ApiVer::V1 => self.send_json(cid, 200, &true, ka),
+                    ApiVer::V2 => self.send_no_content(cid, ka),
+                }
+            }
+        }
+    }
+
+    fn handle_daemon_event(&mut self, ev: DaemonEvent) {
+        match ev {
+            DaemonEvent::TurnDelta {
+                session_name,
+                params,
+            } => {
+                if session_name.is_empty() {
+                    return;
+                }
+                let encoded = self
+                    .sse
+                    .turn_delta(&session_name, params.turn_id, &params.block);
+                for item in encoded {
+                    self.broadcast_sse(&item);
+                }
+            }
+            DaemonEvent::TurnDone {
+                session_name,
+                params,
+            } => {
+                // `control` gets subscribed by `session.create` and can receive
+                // `turn.done` ahead of the dedicated session stream that owns `turn.delta`.
+                if session_name.is_empty() && self.pool.has_session_stream(params.session_id) {
+                    return;
+                }
+                let sname = if session_name.is_empty() {
+                    self.sid_to_name
+                        .get(&params.session_id)
+                        .cloned()
+                        .unwrap_or_else(|| self.pool.resolve_session_name(params.session_id, ""))
+                } else {
+                    session_name
+                };
+                if sname.is_empty() {
+                    return;
+                }
+                self.wal.invalidate(&sname);
+                let (evs, msg_with_parts) = self.sse.turn_done(&sname, &params);
+                for item in evs {
+                    self.broadcast_sse(&item);
+                }
+                let mut completed_waiters = Vec::new();
+                let mut i = 0;
+                while i < self.sync_waiters.len() {
+                    if self.sync_waiters[i].session_name == sname
+                        && self.sync_waiters[i].turn_id == params.turn_id
+                    {
+                        completed_waiters.push(self.sync_waiters.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                for w in completed_waiters {
+                    if params.status == "error"
+                        && msg_with_parts.parts.is_empty()
+                        && let Some(msg) = &params.message
+                    {
+                        self.send_client_error(w.client_id, w.keep_alive, 502, msg);
+                    } else {
+                        self.send_json(w.client_id, 200, &msg_with_parts, w.keep_alive);
+                    }
+                }
+            }
+            DaemonEvent::PermissionsPrompt {
+                session_name,
+                params,
+            } => {
+                if session_name.is_empty() && self.pool.has_session_stream(params.session_id) {
+                    return;
+                }
+                let sname = self
+                    .sid_to_name
+                    .get(&params.session_id)
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        self.pool
+                            .resolve_session_name(params.session_id, &session_name)
+                    });
+                if sname.is_empty() {
+                    return;
+                }
+                self.sid_to_name.insert(params.session_id, sname.clone());
+                let ev = self.sse.permissions_prompt(&sname, &params);
+                self.broadcast_sse(&ev);
+            }
+        }
+    }
+
+    fn reply_session_info(
+        &mut self,
+        client_id: u64,
+        ka: bool,
+        ver: ApiVer,
+        summary: &McdSessionSummary,
+    ) {
+        let bytes = match ver {
+            ApiVer::V1 => {
+                let info = build_v1_session_info(
+                    &mut self.wal,
+                    &self.cfg.sessions_dir,
+                    &self.cfg.workdir,
+                    &self.titles,
+                    summary,
+                );
+                encode_json_http(200, &info, ka)
+            }
+            ApiVer::V2 => {
+                let info = build_v2_session_info(
+                    &mut self.wal,
+                    &self.cfg.sessions_dir,
+                    &self.cfg.workdir,
+                    &self.titles,
+                    &self.sse,
+                    summary,
+                );
+                encode_json_http(200, &V2DataResp { data: info }, ka)
+            }
+        };
+        self.send_raw_http(client_id, &bytes, ka);
+    }
+
+    fn upgrade_sse(
+        &mut self,
+        client_id: u64,
+        format: SseFormat,
+        types_filter: Option<HashSet<String>>,
+    ) {
+        let stream_id = format!("s_{client_id}_{}", self.start_instant.elapsed().as_millis());
+        let first_frame = self.sse.connect_frame(format, &stream_id);
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n";
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
+            c.sse = Some(SseSub {
+                format,
+                types_filter,
+                last_heartbeat: Instant::now(),
+            });
+            c.tx_buf.extend_from_slice(hdr.as_bytes());
+            c.queue_sse(&first_frame);
+            c.flush_tx();
+        }
+    }
+
+    fn broadcast_sse(&mut self, ev: &EncodedEvent) {
+        let ev_type = extract_event_type(&ev.v2);
+        for c in &mut self.clients {
+            if c.closed {
+                continue;
+            }
+            if let Some(sub) = &c.sse {
+                if let Some(filter) = &sub.types_filter
+                    && !ev_type.is_empty()
+                    && !filter.contains(ev_type)
+                {
+                    continue;
+                }
+                c.queue_sse(ev.frame_for(sub.format));
+            }
+        }
+    }
+
+    fn send_json<T: Serialize>(&mut self, client_id: u64, status: u16, body: &T, keep_alive: bool) {
+        let json = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+        let resp = build_http_response(status, "application/json", &json, keep_alive);
+        self.send_raw_http(client_id, &resp, keep_alive);
+    }
+
+    fn send_no_content(&mut self, client_id: u64, keep_alive: bool) {
+        let conn = if keep_alive { "keep-alive" } else { "close" };
+        let resp = format!("HTTP/1.1 204 No Content\r\nConnection: {conn}\r\n\r\n");
+        self.send_raw_http(client_id, resp.as_bytes(), keep_alive);
+    }
+
+    fn send_client_error(&mut self, client_id: u64, keep_alive: bool, status: u16, msg: &str) {
+        #[derive(Serialize)]
+        struct ErrBody<'a> {
+            error: &'a str,
+            message: &'a str,
+        }
+        let json = serde_json::to_vec(&ErrBody {
+            error: reason_phrase(status),
+            message: msg,
+        })
+        .unwrap_or_else(|_| b"{}".to_vec());
+        let resp = build_http_response(status, "application/json", &json, keep_alive);
+        self.send_raw_http(client_id, &resp, keep_alive);
+    }
+
+    fn send_raw_http(&mut self, client_id: u64, bytes: &[u8], keep_alive: bool) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
+            c.queue_http(bytes, keep_alive);
+            c.flush_tx();
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct EmptyJson {}
+
+fn encode_json_http<T: Serialize>(status: u16, body: &T, keep_alive: bool) -> Vec<u8> {
+    let json = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    build_http_response(status, "application/json", &json, keep_alive)
+}
+
+fn v1_project<'a>(workdir: &'a str) -> V1ProjectInfo<'a> {
+    V1ProjectInfo {
+        id: PROJECT_ID,
+        worktree: workdir,
+        directory: workdir,
+        name: project_display_name(workdir),
+        sandboxes: &[],
+    }
+}
+
+fn build_v1_session_info<'a>(
+    wal: &mut WalCache,
+    sessions_dir: &Path,
+    workdir: &'a str,
+    titles: &HashMap<String, String>,
+    s: &McdSessionSummary,
+) -> V1SessionInfo<'a> {
+    let loaded = wal.load(sessions_dir, &s.name, &s.model, &s.effort);
+    let now = now_ms();
+    let created = if loaded.created_ms > 0 {
+        loaded.created_ms
+    } else {
+        now
+    };
+    let updated = if loaded.updated_ms > 0 {
+        loaded.updated_ms
+    } else {
+        created
+    };
+    let title = titles
+        .get(&s.name)
+        .cloned()
+        .unwrap_or_else(|| s.name.clone());
+    V1SessionInfo {
+        id: session_name_to_id(&s.name),
+        slug: s.name.clone(),
+        project_id: PROJECT_ID,
+        directory: workdir,
+        title,
+        version: env!("CARGO_PKG_VERSION"),
+        time: V1SessionTime { created, updated },
+    }
+}
+
+fn build_v2_session_info<'a>(
+    wal: &mut WalCache,
+    sessions_dir: &Path,
+    workdir: &'a str,
+    titles: &HashMap<String, String>,
+    sse: &SseTranslator,
+    s: &'a McdSessionSummary,
+) -> V2SessionInfo<'a> {
+    let loaded = wal.load(sessions_dir, &s.name, &s.model, &s.effort);
+    let now = now_ms();
+    let created = if loaded.created_ms > 0 {
+        loaded.created_ms
+    } else {
+        now
+    };
+    let updated = if loaded.updated_ms > 0 {
+        loaded.updated_ms
+    } else {
+        created
+    };
+    let (provider_id, model_id) = split_model_ref(&s.model);
+    let title = titles
+        .get(&s.name)
+        .cloned()
+        .unwrap_or_else(|| s.name.clone());
+    let busy = sse.is_session_busy(&s.name) || s.active;
+    V2SessionInfo {
+        id: session_name_to_id(&s.name),
+        project_id: PROJECT_ID,
+        agent: DEFAULT_AGENT_ID,
+        model: ModelRefOut {
+            id: model_id,
+            provider_id,
+        },
+        cost: 0.0,
+        tokens: TokenUsageOut::default(),
+        time: V2SessionTime {
+            created,
+            updated,
+            busy: busy.then_some(now),
+            idle: (!busy).then_some(updated),
+        },
+        title,
+        location: LocationPublicRef { directory: workdir },
+    }
+}
+
+fn extract_event_type(sse_line: &str) -> &str {
+    let key = "\"type\":\"";
+    if let Some(pos) = sse_line.find(key) {
+        let rest = &sse_line[pos + key.len()..];
+        if let Some(end) = rest.find('"') {
+            return &rest[..end];
+        }
+    }
+    ""
+}
+
+fn project_display_name(workdir: &str) -> &str {
+    Path::new(workdir)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mcode")
+}
+
+fn map_mcd_error_status(code: &str) -> u16 {
+    match code {
+        "E_NOT_FOUND" => 404,
+        "E_BAD_REQUEST" => 400,
+        "E_PERMISSION_DENIED" => 403,
+        "E_BUSY" => 409,
+        "E_TIMEOUT" => 504,
+        "E_UNSUPPORTED" => 501,
+        _ => 500,
+    }
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    }
+}
+
+fn build_http_response(status: u16, content_type: &str, body: &[u8], keep_alive: bool) -> Vec<u8> {
+    let reason = reason_phrase(status);
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn}\r\n\r\n",
+        body.len()
+    );
+    let mut out = Vec::with_capacity(head.len() + body.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn http_unauthorized(send_challenge: bool, keep_alive: bool) -> Vec<u8> {
+    let body = br#"{"_tag":"UnauthorizedError","message":"Authentication required"}"#;
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let www = if send_challenge {
+        "WWW-Authenticate: Basic realm=\"Secure Area\"\r\n"
+    } else {
+        ""
+    };
+    let head = format!(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{www}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn}\r\n\r\n",
+        body.len()
+    );
+    let mut out = Vec::with_capacity(head.len() + body.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn run_main() -> Result<(), String> {
+    install_signal_handlers();
+    let mut cfg = load_config()?;
+    ensure_sessions_dir(&cfg.sessions_dir);
+    let listener = TcpListener::bind(cfg.bind).map_err(|e| format!("bind {}: {e}", cfg.bind))?;
+    if let Ok(actual) = listener.local_addr() {
+        cfg.bind = actual;
+    }
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking listener: {e}"))?;
+    self_confine(&cfg.sessions_dir)?;
+    let mut server = HttpServer::new(cfg, listener);
+    server.run();
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run_main() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("mcode-http: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_parser_handles_query_headers_and_body() {
+        let raw = b"POST /api/session/ses_demo/prompt?auth_token=abc%3D%3D HTTP/1.1\r\nHost: 127.0.0.1:4096\r\nContent-Length: 14\r\n\r\n{\"text\":\"hi!\"}";
+        match try_parse_http(raw) {
+            ParseState::Complete(req) => {
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "/api/session/ses_demo/prompt");
+                assert_eq!(req.query, vec![("auth_token".into(), "abc==".into())]);
+                assert_eq!(req.body, br#"{"text":"hi!"}"#);
+                assert!(req.keep_alive);
+            }
+            _ => panic!("expected complete request"),
+        }
+    }
+
+    #[test]
+    fn self_confine_allows_sessions_wal_and_blocks_auth_file() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!("mcode-http-confine-{now_ns}"));
+        let sessions_dir = state_dir.join("sessions");
+        let sdir = sessions_dir.join("demo");
+        fs::create_dir_all(&sdir).unwrap();
+        let auth_file = state_dir.join("auth");
+        let wal_file = sdir.join("events.wal");
+        fs::write(&auth_file, b"secret-key").unwrap();
+        fs::write(&wal_file, b"wal-bytes").unwrap();
+
+        let sock_path = state_dir.join("ctl.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Run confinement in a forked child so parent test runner threads remain unconfined.
+        // SAFETY: `fork` in single-process test child verifying kernel confinement before exiting.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            if self_confine(&sessions_dir).is_err() {
+                unsafe { libc::_exit(2) };
+            }
+            if fs::read(&wal_file).ok().as_deref() != Some(b"wal-bytes".as_slice()) {
+                unsafe { libc::_exit(3) };
+            }
+            if fs::read(&auth_file).is_ok() {
+                unsafe { libc::_exit(4) };
+            }
+            if std::os::unix::net::UnixStream::connect(&sock_path).is_err() {
+                unsafe { libc::_exit(5) };
+            }
+            let exec_res = std::process::Command::new("/bin/true").status();
+            if exec_res.is_ok() {
+                unsafe { libc::_exit(6) };
+            }
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0i32;
+        // SAFETY: wait on child pid created above.
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        let _ = fs::remove_dir_all(&state_dir);
+        assert!(libc::WIFEXITED(status), "child terminated abnormally");
+        assert_eq!(libc::WEXITSTATUS(status), 0, "confinement assertion failed");
+    }
+}

@@ -7,6 +7,7 @@ cd "$ROOT"
 DAEMON="target/x86_64-unknown-linux-musl/release/mcode-daemon"
 CLI="target/x86_64-unknown-linux-musl/release/mcode-cli"
 TG="target/x86_64-unknown-linux-musl/release/mcode-tg"
+HTTP="target/x86_64-unknown-linux-musl/release/mcode-http"
 
 if [ "${MCODE_SKIP_BUILD:-0}" != "1" ]; then
   echo "=== Building release musl binaries (nightly build-std, immediate abort) ==="
@@ -14,15 +15,17 @@ if [ "${MCODE_SKIP_BUILD:-0}" != "1" ]; then
   # ELF / ~360 KiB USS); switch back to stable once stable exposes panic=immediate-abort.
   RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort" \
     cargo +nightly -Zunstable-options -Z build-std=std,panic_abort \
-    build --release --target x86_64-unknown-linux-musl -p mcode-daemon -p mcode-cli -p mcode-tg
+    build --release --target x86_64-unknown-linux-musl -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http
 fi
 
 DAEMON_BYTES=$(stat -c%s "$DAEMON")
 CLI_BYTES=$(stat -c%s "$CLI")
 TG_BYTES=$(stat -c%s "$TG")
+HTTP_BYTES=$(stat -c%s "$HTTP")
 echo "daemon_elf_bytes=$DAEMON_BYTES"
 echo "cli_elf_bytes=$CLI_BYTES"
 echo "tg_elf_bytes=$TG_BYTES"
+echo "http_elf_bytes=$HTTP_BYTES"
 
 read_smaps() {
   local pid=$1
@@ -38,7 +41,12 @@ TMP=$(mktemp -d /tmp/mcode-mem-XXXXXX)
 MOCK_PID=""
 DPID=""
 TGPID=""
+HTTPPID=""
 cleanup() {
+  if [ -n "$HTTPPID" ] && kill -0 "$HTTPPID" 2>/dev/null; then
+    kill -TERM "$HTTPPID" 2>/dev/null || true
+    wait "$HTTPPID" 2>/dev/null || true
+  fi
   if [ -n "$TGPID" ] && kill -0 "$TGPID" 2>/dev/null; then
     kill -TERM "$TGPID" 2>/dev/null || true
     wait "$TGPID" 2>/dev/null || true
@@ -135,6 +143,20 @@ kill -TERM "$TGPID" 2>/dev/null || true
 wait "$TGPID" 2>/dev/null || true
 TGPID=""
 
+echo "=== 2c. mcode-http idle (self-confined, unreachable daemon socket) ==="
+env MCODE_SOCK="$TMP/no-daemon.sock" \
+  MCODE_STATE_DIR="$TMP/http-state" \
+  MCODE_WORKDIR="$TMP" \
+  MCODE_HTTP_PASSWORD="testmem" \
+  "${RUNNER[@]}" "$HTTP" --bind "127.0.0.1:0" >/dev/null 2>"$TMP/http.log" &
+HTTPPID=$!
+sleep 0.3
+HTTP_MEM=$(read_smaps "$HTTPPID")
+echo "http_idle: $HTTP_MEM"
+kill -TERM "$HTTPPID" 2>/dev/null || true
+wait "$HTTPPID" 2>/dev/null || true
+HTTPPID=""
+
 echo "=== 3. Warm idle (after HTTPS turn triggers lazy rustls + webpki-roots + IoSlot) ==="
 "$CLI" --sock "$SOCK" ask --session memcheck --yolo "hello" >/dev/null 2>&1 || true
 sleep 0.5
@@ -175,6 +197,7 @@ SES_USS=$(extract_kv "$SES_MEM" uss_kb)
 WARM_RSS=$(extract_kv "$WARM" rss_kb)
 REAL_RSS=$(extract_kv "$REAL_MEM" rss_kb)
 TG_USS=$(extract_kv "$TG_MEM" uss_kb)
+HTTP_USS=$(extract_kv "$HTTP_MEM" uss_kb)
 DELTA_USS=$((SES_USS - COLD_USS))
 echo "active_delta_uss_kb=$DELTA_USS"
 
@@ -183,6 +206,7 @@ GATE_WARM_RSS="${MCODE_GATE_WARM_LOOPBACK_RSS_KB:-1740}"
 GATE_DELTA_USS="${MCODE_GATE_ACTIVE_DELTA_USS_KB:-240}"
 GATE_ELF_BYTES="${MCODE_GATE_ELF_BYTES:-1887436}"
 GATE_TG_USS="${MCODE_GATE_TG_USS_KB:-8192}"
+GATE_HTTP_USS="${MCODE_GATE_HTTP_USS_KB:-8192}"
 GATE_WARM_REAL_RSS="${MCODE_GATE_WARM_REAL_TLS_RSS_KB:-1689}"
 
 [ "$DAEMON_BYTES" -le "$GATE_ELF_BYTES" ] || fail_gate "daemon ELF $DAEMON_BYTES > $GATE_ELF_BYTES"
@@ -191,4 +215,5 @@ GATE_WARM_REAL_RSS="${MCODE_GATE_WARM_REAL_TLS_RSS_KB:-1689}"
 [ "$REAL_RSS" -le "$GATE_WARM_REAL_RSS" ] || fail_gate "warm_idle real TLS rss_kb $REAL_RSS > $GATE_WARM_REAL_RSS"
 [ "$DELTA_USS" -le "$GATE_DELTA_USS" ] || fail_gate "active_delta_uss_kb $DELTA_USS > $GATE_DELTA_USS"
 [ "$TG_USS" -le "$GATE_TG_USS" ] || fail_gate "tg_idle uss_kb $TG_USS > $GATE_TG_USS"
+[ "$HTTP_USS" -le "$GATE_HTTP_USS" ] || fail_gate "http_idle uss_kb $HTTP_USS > $GATE_HTTP_USS"
 echo "MEMORY_GATES_PASS"

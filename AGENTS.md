@@ -8,7 +8,7 @@ Start with `README.md` (build/run/deploy). Deep docs: `docs/walkthrough.md`
 (phase log with `file:line` evidence), `BENCH.md` (memory history),
 `SECURITY.md` (threat model + accepted out-of-scope limits),
 `deploy/README.md` (systemd/nft), `crates/mcode-core/MCD_SCHEMA.md` (frozen
-`mcd/1` wire contract).
+`mcd/1` wire contract), `docs/opencode-compat.md` (`mcode-http` OpenCode API mapping).
 
 ## Workspace layout
 
@@ -16,6 +16,7 @@ Start with `README.md` (build/run/deploy). Deep docs: `docs/walkthrough.md`
 - `crates/mcode-daemon` — epoll + sans-IO TLS daemon (`main` entrypoint, `reactor` loop).
 - `crates/mcode-cli` — stdio `mcd/1` client plus Clarkode WAL migrator.
 - `crates/mcode-tg` — out-of-process Telegram adapter (`mcd/1` client, MarkdownV2, pacing, callbacks).
+- `crates/mcode-http` — out-of-process OpenCode (`v1` + `v2`) HTTP/SSE adapter (`poll(2)` reactor, read-only WAL).
 - `tear-mbt` — separate crate with its own `[workspace]`, **not** a root member.
 
 ## Gates (run before calling work done)
@@ -34,8 +35,9 @@ The two cross-target checks are the real `no_std` gate; both targets are
 installed. `cargo test --workspace` does **not** run `tear-mbt`.
 
 Single test: `cargo test -p mcode-daemon <filter>` (also `-p mcode-core`,
-`-p mcode-tg`). `mcode-daemon`, `mcode-shot`, and `mcode-tg` are binaries with
-tests inside `src/main.rs`; `--lib` does not exist for them.
+`-p mcode-tg`, `-p mcode-http`). `mcode-daemon`, `mcode-shot`, `mcode-tg`, and
+`mcode-http` are binaries with tests inside `src/main.rs` (`mcode-http` also has
+`tests/http.rs`); `--lib` does not exist for them.
 
 Scripts are POSIX `sh`/`bash`: `shellcheck scripts/*.sh` and `bash -n` before
 changing them. CI runs these gates plus `tear-mbt`, the musl build, and the
@@ -47,12 +49,12 @@ casually.
 Drives real binaries against a loopback mock OpenAI server; no network, no TTY.
 
 ```sh
-cargo build -p mcode-daemon -p mcode-cli -p mcode-tg
+cargo build -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http
 cargo run --manifest-path tear-mbt/Cargo.toml   # prints TEAR_MBT_PASS
 ```
 
-It asserts on `target/debug/{mcode-daemon,mcode-cli,mcode-tg}`; override with
-`MCODE_MBT_TARGET_DIR`. Rebuild the binaries after daemon/CLI changes.
+It asserts on `target/debug/{mcode-daemon,mcode-cli,mcode-tg,mcode-http}`; override with
+`MCODE_MBT_TARGET_DIR`. Rebuild the binaries after daemon/CLI/adapter changes.
 
 ## Cross build (aarch64 musl)
 
@@ -68,7 +70,7 @@ AR_aarch64_unknown_linux_musl="zig ar" \
 RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort" \
 cargo +nightly -Zunstable-options -Z build-std=std,panic_abort \
   build --release --target aarch64-unknown-linux-musl \
-  -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot
+  -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot -p mcode-http
 ./scripts/smoke_aarch64.sh   # qemu-user; prints AARCH64_QEMU_PASS
 ```
 
@@ -94,7 +96,8 @@ MCODE_SKIP_BUILD=1 ./scripts/measure_mem.sh
 Requires `python3`, `setarch`, and the `x86_64-unknown-linux-musl` target.
 Gate defaults (env-overridable): cold USS `1228 KiB` (1.2 MiB), warm loopback RSS
 `1740 KiB`, warm real-TLS RSS (`api.deepseek.com` POST without key → 401)
-`1689 KiB` (1.65 MiB), active-session ΔUSS `240 KiB`, ELF `1887436 B`. ASLR is disabled by
+`1689 KiB` (1.65 MiB), active-session ΔUSS `240 KiB`, `tg_idle` USS `8192 KiB`,
+`http_idle` USS `8192 KiB`, ELF `1887436 B`. ASLR is disabled by
 default for determinism (`MCODE_ASLR=1` samples ASLR on). Never run a second
 `mcode-daemon` concurrently during measurement — shared clean ELF pages depress
 USS. Ceilings are met with nightly `build-std` + `panic=immediate-abort`; a
@@ -108,7 +111,7 @@ MCODE_SKIP_BUILD=1 ./scripts/measure_shot_cgroup.sh  # delegated cgroup v2 runti
 ./scripts/smoke_aarch64.sh                # aarch64 musl binaries under qemu-user (after aarch64 build)
 ```
 
-`measure_mem.sh` builds daemon/cli/tg and `measure_shot.sh` builds shot unless
+`measure_mem.sh` builds daemon/cli/tg/http and `measure_shot.sh` builds shot unless
 `MCODE_SKIP_BUILD=1`. The cgroup gate needs a real delegated cgroup v2 subtree:
 run it under `docker run --privileged --cgroupns private` (plain `--memory` is
 ignored on this host). It asserts a 60 MiB fake capture dies under
@@ -162,7 +165,7 @@ prints `CGROUP_DELEGATED_PASS`.
 ## Deploy templates
 
 `deploy/systemd/` and `deploy/nftables/` are templates, not applied by tests:
-daemon listens on `/run/mcode/control.sock` (`mcode-tg` uses
+daemon listens on `/run/mcode/control.sock` (`mcode-tg` and `mcode-http` use
 `MCODE_SOCK=/run/mcode/control.sock`). Validate edits with
 `systemd-analyze verify deploy/systemd/*.service` and
 `nft -c -f deploy/nftables/mcode.nft`; see `deploy/README.md`.

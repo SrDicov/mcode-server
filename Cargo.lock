@@ -79,6 +79,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcode-http"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mcode-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mcode-shot"
 version = "0.1.0"
 dependencies = [

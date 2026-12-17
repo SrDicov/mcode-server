@@ -1,0 +1,117 @@
+# Investigación de compatibilidad OpenCode ↔ `mcd/1` (`crates/mcode-http`)
+
+Este documento resume la inspección directa de `/mnt/disk-c/Proyectos/opencode` (`2.5.1`), la documentación oficial de OpenCode Server y `alvarolorentedev/opencode-mobile`, contrastado con el contrato congelado [`crates/mcode-core/MCD_SCHEMA.md`](../crates/mcode-core/MCD_SCHEMA.md) y `mcode-daemon`, antes de escribir código en `crates/mcode-http`.
+
+---
+
+## 1. Hallazgo principal: coexisten dos generaciones de API OpenCode (`v1` vs `v2.5.1`)
+
+La base local `/mnt/disk-c/Proyectos/opencode` corresponde a **OpenCode 2.5.1** (`package.json:5`), escrita con Effect HTTP API + Rune Web (Rust/WASM). Sin embargo, parte del ecosistema heredado (`@opencode-ai/sdk/v2`, la documentación clásica `opencode.ai/docs/server` y clientes antiguos) utiliza rutas raíz sin prefijo `/api`, mientras que clientes recientes (TUI 2.5, Rune Web y versiones v2 de `opencode-mobile`) usan rutas bajo `/api/*`.
+
+Como ambos árboles de rutas tienen prefijos disjuntos (`/...` frente a `/api/...`), `mcode-http` puede exponer el subconjunto MVP de **ambas** variantes sin colisión de rutas, siempre separando la serialización de sus esquemas JSON.
+
+### 1.1 Endpoints reales observados
+
+| Capacidad | OpenCode v1 / SDK clásico (`opencode.ai/docs/server`, `v1` schemas) | OpenCode v2.5.1 (`/mnt/disk-c/Proyectos/opencode`) | Usado realmente por clientes objetivo |
+|---|---|---|---|
+| Salud / Info | `GET /global/health` → `{ healthy: true, version }` | `GET /api/info` → `ServerInfo` (`version`, `pid`, `hostname?`, `urls`, `paths: { tmp }`, `capabilities?`) | **Sí** (`opencode-mobile` sondea `/api/info`, `/api/health`, `/global/health`; CLI usa `/api/info` en `service-probe.ts:59`) |
+| SSE stream | `GET /event` (`{ type, properties }`) y `GET /global/event` (`{ directory?, payload: { type, properties } }`) | `GET /api/event` (`data: V2Event\n\n`, empieza con `server.connected` + `: heartbeat\n\n` cada 15 s; `event-feed.ts:43`, `handlers/event.ts:18-28`) | **Sí** (streaming en tiempo real) |
+| Sesiones | `GET /session` (array), `POST /session`, `GET/PATCH/DELETE /session/:id` | `GET /api/session` (`{ data, cursor }`), `POST /api/session` (`{ data }`), `GET /api/session/:sessionID` (`{ data }`), `PATCH` / `DELETE` → `204` (`groups/session.ts:146-366`) | **Sí** (Móvil, Web UI, TUI) |
+| Mensajes | `GET /session/:id/message` (`[{ info, parts }]`) | `GET /api/session/:sessionID/message` (`{ data: PublicSessionMessage[], cursor }`), `GET /api/session/:sessionID/message/:messageID` (`{ data }`) (`groups/message.ts:102`, `groups/session.ts:840`) | **Sí** (cargar historial) |
+| Enviar prompt | `POST /session/:id/message` (síncrono `{ info, parts }`), `POST /session/:id/prompt_async` (`204 No Content`) | `POST /api/session/:sessionID/prompt` (asíncrono en cola, devuelve `{ data: SessionInbox.User }` y emite resultado por SSE; `groups/session.ts:383-413`) | **Sí** (Móvil, Web UI, TUI) |
+| Interrumpir turno | `POST /session/:id/abort` | `POST /api/session/:sessionID/interrupt` (`groups/session.ts:802`) | **Sí** (botón Stop) |
+| Permisos | `POST /session/:id/permissions/:permissionID` (`{ response }`) | `GET /api/session/:sessionID/permission`, `POST /api/session/:sessionID/permission/:requestID/reply` (`{ decision: "once"|"always"|"reject", message? }`, `204`; `groups/permission.ts:118-160`) | **Sí** (aprobar/denegar `ask`) |
+| Ubicación / Proyecto | `GET /project`, `GET /project/current`, `GET /path` | `GET /api/location` (`{ directory, project: { id, directory, canonical } }`), `GET /api/project` (`groups/location.ts:39`, `groups/project.ts:17`) | **Sí** (cabecera/contexto) |
+| Proveedores / Modelos | `GET /provider`, `GET /config/providers` | `GET /api/provider`, `GET /api/model`, `GET /api/config` (`groups/provider.ts:10`, `groups/model.ts:17`, `groups/config.ts:9`) | **Sí** (selector de modelo) |
+| Pairing / QR | `POST /api/pair`, `GET /auth/connect/:code` | `POST /api/pair` (`{ code, expires_in }`), `GET /auth/connect/:code` (JSON `{ token }` o redirect `/#pair=<code>` para navegador; `groups/server.ts:56-79`, `handlers/server.ts:37-57`) | Opcional (manual URL + password basta para `opencode-mobile` y `opencode --server`) |
+| Fuera de chat MVP | `/tui/*`, `/lsp`, `/formatter`, `/mcp`, `/find/*`, `/file/*`, `/session/:id/shell` | `/api/pty/*`, `/api/experimental/*`, `/api/mcp/*`, `/api/fs/*`, `/api/shell/*`, `/api/vcs/*`, `/api/form/*`, `/api/push/*` | **No en MVP** |
+
+### 1.2 Autenticación HTTP Basic (verificado en `packages/server/src/auth.ts` y `middleware/authorization.ts`)
+
+- **Credenciales por defecto:** usuario fijo `"opencode"` (`auth.ts:22`) y password servidor (`OPENCODE_SERVER_PASSWORD`, equivalente a `MCODE_HTTP_PASSWORD`). Se comparan hashes SHA-256 en tiempo constante (`auth.ts:35-37`).
+- **Query / Tokens:** además de `Authorization: Basic <base64(user:pass)>`, OpenCode acepta `?auth_token=<base64>` (`authorization.ts:20,56-61`) para canales donde el navegador no puede fijar cabeceras.
+- **Detalle importante de navegador (`authorization.ts:68-78`):** `401` envía `WWW-Authenticate: Basic realm="Secure Area"` solo cuando `Sec-Fetch-Mode` falta o es `"navigate"`, evitando diálogos nativos de navegador durante llamadas `fetch`.
+- **Tokens de pairing:** formato `<unix_seconds>.<hmac_sha256_b64url>` (`auth.ts:54-59,101-104`). Al usar solo conexión manual URL + usuario + password en el MVP, no se requiere estado de pairing de un solo uso salvo si se habilita QR posteriormente.
+
+### 1.3 Web UI y CLI (`opencode --server`)
+
+- **Web UI en OpenCode 2.5.1:** `packages/cli/src/services/web-ui.ts` y `packages/cli/src/app-assets.ts` revelan que la Web UI actual es **Rune Web** (`app.js`, `app_bg.wasm`, `boot.js`, `highlights.wasm`, `mermaid.wasm`, `spell.wasm`), compilada desde `packages/desktop/apps/web` hacia `packages/desktop/target/web` (directorio no precompilado en el repo y distinto de un bundle `node_modules/@opencode-ai/web`).
+  - **Decisión propuesta:** `mcode-http` **NO embebe ni sirve assets estáticos de Web UI en el MVP** (rompería el presupuesto `≤ 8 MiB USS` y añadiría superficie MIME/CSP). Si se usa Web UI, se sirve mediante proxy inverso (`caddy`/`nginx`) delante de `mcode-http` con proxy a `/api/*` y `/auth/*`.
+- **CLI / TUI (`packages/cli/src/commands/commands.ts:22-28`):** en OpenCode 2.5.1 el attach remoto se realiza con `opencode --server http(s)://<host>:<port>` (flag global `Server`), además de `service-probe.ts:59` sondeando `GET /api/info`.
+
+---
+
+## 2. Tipos TypeScript clave y eventos SSE (`v1` vs `v2`)
+
+### 2.1 OpenCode v2.5.1 (`packages/schema/src/`)
+
+- **IDs (`session-id.ts:5-11`, `session-message.ts:22-29`, `permission.ts:10-15`):** prefijos estrictos `ses_...`, `msg_...`, `per_...`.
+- **`Session.Info` (`packages/schema/src/session.ts:32-63`):**
+  ```ts
+  {
+    id: "ses_...",
+    projectID: string,
+    agent?: string,
+    model?: { id: string, providerID: string, variant?: string },
+    cost: number,
+    tokens: { input: number, output: number, reasoning: number, cache: { read: number, write: number } }, // token-usage.ts
+    outcome?: "succeeded" | "failed" | "interrupted",
+    time: { created: number, updated: number, busy?: number, idle?: number },
+    title?: string,
+    location: { directory: string }
+  }
+  ```
+- **`Session.Message.Info` (`packages/schema/src/session-message.ts:78-257`):**
+  - Usuario (`type: "user"`): `{ id, type: "user", time: { created }, text: string }`
+  - Asistente (`type: "assistant"`): `{ id, type: "assistant", agent, model: { id, providerID }, content: AssistantContent[], finish?, cost?, tokens?, error?, time: { created, firstToken?, streamed?, completed? } }`
+  - Nota crítica verificada en `session-message.ts:234`: **v2 usa `content: Array<Text | Reasoning | Tool>`** (`{ type: "text", text }` / `{ type: "reasoning", text }` / `{ type: "tool", id, name, state }`), **no** `parts`.
+- **Eventos SSE v2 (`packages/schema/src/event-manifest.ts`, `session-event.ts`, `session-status-event.ts`, `permission.ts`):**
+  - Frame SSE (`event-feed.ts:43-45`): `data: {"id":"evt_...","type":"...","location":{"directory":"..."},"data":{...}}\n\n`
+  - Flujo mínimo:
+    - `server.connected` `{ stream }`
+    - `session.created` / `session.renamed` / `session.deleted`
+    - `session.status` `{ sessionID, status: { type: "busy" | "idle" } }` y `session.execution.started` / `succeeded` / `failed` / `interrupted`
+    - `session.step.started` / `ended` / `failed` (`{ sessionID, assistantMessageID, ... }`)
+    - `session.reasoning.started` / `delta` (`{ delta }`) / `ended` (`{ text }`)
+    - `session.text.started` / `delta` (`{ delta }`) / `ended` (`{ text }`)
+    - `session.tool.input.started` / `delta` / `ended`, `session.tool.called` / `success` / `failed`
+    - `permission.asked` (`{ id, sessionID, action, resources, message? }`), `permission.replied` (`{ sessionID, requestID, reply }`)
+
+### 2.2 OpenCode v1 (`packages/schema/src/v1/{session,permission}.ts`)
+
+- **`SessionV1.Info` (`v1/session.ts:534-559`):** `{ id, slug, projectID, directory, title?, version, time: { created, updated } }`.
+- **Mensajes (`v1`):** lista de `{ info: SessionV1.User | SessionV1.Assistant, parts: SessionV1.Part[] }`, donde `User` tiene `role: "user"` y `Assistant` tiene `role: "assistant", parentID, modelID, providerID, cost, tokens, finish?`, y los textos/herramientas viven en `parts` (`TextPart`, `ReasoningPart`, `ToolPart`) con `id: "prt_..."`.
+- **Eventos SSE v1 (`v1/session.ts:563-666`, `v1/permission.ts:61-65`):**
+  - En `/event`: `data: {"type":"...","properties":{...}}\n\n`; en `/global/event`: `data: {"directory":"...","payload":{"type":"...","properties":{...}}}\n\n`.
+  - `server.connected` (`{}`), `session.created` / `updated` / `deleted` (`{ info }`), `session.status` / `session.idle`, `message.updated` (`{ info }`), `message.part.updated` (`{ part, time }`), `message.part.delta` (`{ sessionID, messageID, partID, field, delta }`), `permission.asked`, `permission.replied`.
+
+---
+
+### 3.1 Brechas reales detectadas frente a `mcd/1` y `mcode-daemon`
+
+Al auditar [`MCD_SCHEMA.md`](../crates/mcode-core/MCD_SCHEMA.md), `crates/mcode-core/src/mcd.rs`, `crates/mcode-daemon/src/reactor.rs` y `crates/mcode-daemon/src/session.rs` aparecen **4 restricciones reales** resueltas del siguiente modo:
+
+1. **Sin método RPC para leer mensajes del WAL (`GET /session/:id/message`, decisión A1 aprobada):**
+   - `mcd/1` no tiene `session.messages` ni `session.history`. `audit.tail` devuelve eventos `KIND_AUDIT`, no `TranscriptMsg`, y `session.open` solo devuelve `{ session_id, name, model, effort, wal_bytes, queue_len, max_queue }`.
+   - Además, `session.list` lista sesiones en disco con `session_id = 0` si están cerradas (`reactor.rs:1675-1683`), y `SessionManager` limita a `MAX_SESSIONS = 32` sesiones abiertas simultáneas (`E_BUSY`). `mcode-http` abre sesiones perezosamente y mapea `ses_<name>` ↔ nombre de sesión `mcd/1` (sanitizando títulos libres a `[A-Za-z0-9._-]`, 1..=64).
+   - **Solución aprobada (A1):** `mcode-http` lee solo-lectura `<state_dir>/sessions/<name>/events.wal` con `mcode_core::wal::WalRecordHeader::decode` (`RecordKind::Msg`, `RecordKind::ModelSet`, `RecordKind::TurnStart`) bajo demanda en `GET */session/:id/message*`, validando caché por `(inode, mtime_ns, size)` para reabrir desde cero cuando el daemon compacte y reemplace `events.wal` atómicamente. Landlock permite lectura **únicamente** de `<state_dir>/sessions/` (nunca de `<state_dir>` raíz ni `~/.mcode/auth`).
+
+2. **`turn.delta` no incluye `session_id` y `reactor.rs` aún no emite `BlockKind::ToolStatus`:**
+   - `turn.delta` (`MCD_SCHEMA.md:40`) emite `{ turn_id, seq, block }`. Además, `reactor.rs:2514-2582` actualmente **solo** emite `BlockKind::Reasoning` y `BlockKind::Text`, nunca `BlockKind::ToolStatus` ni `turn.tool_start`/`turn.tool_done`.
+   - **Limitación conocida del MVP:** los eventos `session.tool.*` (v2) / `ToolPart` (v1) se sintetizan en tiempo real únicamente cuando llegan `permissions.prompt` (`tool` + `subject`) y al completarse mensajes en WAL (`tool_calls` + `role: "tool"`); las herramientas aprobadas automáticamente sin `ask` no emiten progreso intermedio por `mcd/1`.
+   - **Atribución de `session_id` sin tocar daemon:** `mcode-http` mantiene un pool acotado LRU de `UnixStream` por sesión activamente observada (máx. 8 conexiones concurrentes `< MAX_SESSIONS = 32`) más 1 conexión de control (`health`/`session.list`/`session.create`), de modo que cada `turn.delta` entrante queda atribuido inequívocamente a su `session_id`.
+
+3. **Mapeo de modelo (`model`) y `workdir` (`GET /project`, `/path`, `/api/location`):**
+   - `session.open` / `session.list` devuelven `model` y `effort`. `mcode-http` rellena `model: { id, providerID: "mcode" }` en v2 y `modelID` + `providerID: "mcode"` en v1.
+   - `health` y `session.open` no devuelven `--workdir`, por lo que `mcode-http` acepta `--workdir PATH` / `MCODE_WORKDIR` (por defecto `.`).
+
+4. **Limpieza del árbol previo:** `crates/mcode-daemon/src/media.rs` revertido a `fd555450` (`cargo test --workspace` verde) antes de añadir `crates/mcode-http`.
+
+---
+
+## 4. Decisiones aprobadas para el MVP de `crates/mcode-http`
+
+1. **Superficie de rutas dual (`B1`):** soportar simultáneamente el subconjunto chat/permisos en **v2 (`/api/*`)** (`GET /api/info`, `GET /api/event`, `GET /api/location`, `GET /api/project`, `GET /api/provider`, `GET /api/model`, `GET /api/config`, `GET /api/session`, `POST /api/session`, `GET/PATCH/DELETE /api/session/:id`, `POST /api/session/:id/prompt`, `POST /api/session/:id/interrupt`, `GET /api/session/:id/message`, `GET /api/session/:id/message/:messageID`, `GET /api/session/:id/permission`, `POST /api/session/:id/permission/:requestID/reply`) y **aliases v1 (`/...`)** (`GET /global/health`, `GET /api/health`, `GET /event`, `GET /global/event`, `GET /project`, `GET /project/current`, `GET /path`, `GET /provider`, `GET /config/providers`, `GET/POST /session`, `GET/PATCH/DELETE /session/:id`, `GET/POST /session/:id/message`, `POST /session/:id/prompt_async`, `POST /session/:id/abort`, `POST /session/:id/permissions/:permissionID`).
+2. **Web UI assets:** **no** servidos desde `mcode-http` en el MVP; proxy inverso externo si se requiere Rune Web.
+3. **Auth y transporte (`C1`):** HTTP plano (TLS vía Tailscale / túnel SSH / reverse proxy externo). Basic Auth (`MCODE_HTTP_PASSWORD` o `MCODE_HTTP_PASSWORD_FILE` `0600` regular file, usuario `MCODE_HTTP_USERNAME` `"opencode"` por defecto, también `?auth_token=<base64>`) con hash SHA-256 comparado en tiempo constante; **fail-closed** al arrancar si el bind no es loopback (`127.0.0.1` / `::1`) y falta contraseña. Respuestas `401` incluyen `WWW-Authenticate: Basic realm="Secure Area"` solo cuando `Sec-Fetch-Mode` falta o es `"navigate"`.
+4. **Confinamiento y memoria:** binario separado `mcode-http` en `Cargo.toml`, sin `tokio`/`hyper`/`reqwest`/`serde_json::Value` en ruta caliente, auto-confinamiento `Landlock` (RO solo a `MCODE_STATE_DIR/sessions/` y lectura mínima runtime, sin acceso a `auth`) + `seccomp` no-exec tras enlazar socket TCP/Unix, techo `≤ 8 MiB USS`.

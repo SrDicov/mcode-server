@@ -7,7 +7,7 @@ cd "$ROOT"
 T="${MCODE_AARCH64_DIR:-target/aarch64-unknown-linux-musl/release}"
 QEMU="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"
 [ -n "$QEMU" ] || { echo "smoke_aarch64: qemu-aarch64(-static) not found" >&2; exit 1; }
-for b in mcode-daemon mcode-cli mcode-tg mcode-shot; do
+for b in mcode-daemon mcode-cli mcode-tg mcode-shot mcode-http; do
   test -x "$T/$b" || { echo "smoke_aarch64: missing $T/$b (build aarch64 first)" >&2; exit 1; }
 done
 
@@ -15,6 +15,8 @@ out=$("$QEMU" "$T/mcode-cli" --help)
 printf '%s\n' "$out" | grep -q '^Usage: mcode-cli'
 out=$("$QEMU" "$T/mcode-daemon" --version)
 printf '%s\n' "$out" | grep -q '^mcode-daemon '
+out=$("$QEMU" "$T/mcode-http" --version)
+printf '%s\n' "$out" | grep -q '^mcode-http '
 out=$("$QEMU" "$T/mcode-shot" --help)
 printf '%s\n' "$out" | grep -q '^usage: mcode-shot'
 tg_err=$("$QEMU" "$T/mcode-tg" 2>&1 || true)

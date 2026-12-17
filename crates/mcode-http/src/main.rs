@@ -1360,7 +1360,23 @@ impl HttpServer {
             .find(|(k, _)| k == "auth_token")
             .map(|(_, v)| v.as_str());
         let auth_hdr = req.headers.get("authorization").map(String::as_str);
-        if !is_pair_connect && !self.cfg.auth.authorize(auth_hdr, query_token) {
+        let auth_ok = is_pair_connect || self.cfg.auth.authorize(auth_hdr, query_token);
+        let peer_ip = self
+            .clients
+            .iter()
+            .find(|c| c.id == client_id)
+            .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |c| c.peer_ip);
+        if std::env::var_os("MCODE_HTTP_ACCESS_LOG").is_some() {
+            let state = if is_pair_connect {
+                "pair"
+            } else if auth_ok {
+                "ok"
+            } else {
+                "fail"
+            };
+            eprintln!("[mcode-http] {m} {p} peer={peer_ip} auth={state}");
+        }
+        if !auth_ok {
             let sfm = req.headers.get("sec-fetch-mode").map(String::as_str);
             let resp = http_unauthorized(should_send_www_authenticate(sfm), ka);
             self.send_raw_http(client_id, &resp, ka);
@@ -1368,17 +1384,10 @@ impl HttpServer {
         }
 
         let is_sse = m == "GET" && matches!(p, "/event" | "/global/event" | "/api/event");
-        if !is_sse {
-            let peer_ip = self
-                .clients
-                .iter()
-                .find(|c| c.id == client_id)
-                .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |c| c.peer_ip);
-            if let Err(retry_after) = self.rate_limiter.check(peer_ip, Instant::now()) {
-                let resp = http_too_many_requests(retry_after, ka);
-                self.send_raw_http(client_id, &resp, ka);
-                return;
-            }
+        if !is_sse && let Err(retry_after) = self.rate_limiter.check(peer_ip, Instant::now()) {
+            let resp = http_too_many_requests(retry_after, ka);
+            self.send_raw_http(client_id, &resp, ka);
+            return;
         }
         if is_pair_connect {
             let code = p.strip_prefix("/auth/connect/").unwrap_or("");

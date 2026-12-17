@@ -154,8 +154,10 @@ impl AuthConfig {
             return false;
         };
         let user_ok = ct_eq_32(&sha256(user.as_bytes()), &self.username_hash);
-        let pass_ok =
-            ct_eq_32(&sha256(pass.as_bytes()), &expected_pass) || self.verify_session(pass);
+        let trimmed = pass.trim_end_matches(['\r', '\n']);
+        let pass_ok = ct_eq_32(&sha256(pass.as_bytes()), &expected_pass)
+            || ct_eq_32(&sha256(trimmed.as_bytes()), &expected_pass)
+            || self.verify_session(pass);
         user_ok & pass_ok
     }
 }
@@ -357,6 +359,9 @@ mod tests {
         assert!(cfg.authorize(Some("Basic b3BlbmNvZGU6czNjcjN0OnB3"), None));
         assert!(cfg.authorize(Some("basic b3BlbmNvZGU6czNjcjN0OnB3"), None));
         assert!(cfg.authorize(None, Some("b3BlbmNvZGU6czNjcjN0OnB3")));
+        // Trailing CR/LF pasted from a password file is tolerated.
+        let crlf = crate::attach::encode_base64(b"opencode:s3cr3t:pw\r\n");
+        assert!(cfg.authorize(Some(&format!("Basic {crlf}")), None));
         // base64("wrong:s3cr3t:pw") = d3Jvbmc6czNjcjN0OnB3
         assert!(!cfg.authorize(Some("Basic d3Jvbmc6czNjcjN0OnB3"), None));
         assert!(!cfg.authorize(None, None));

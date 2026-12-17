@@ -9,7 +9,9 @@ set -a
 . "$CONF"
 set +a
 RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/mcode"
-SOCK="${MCODE_SOCK:-$RUN_DIR/control.sock}"
+# runsvdir may not inherit XDG_RUNTIME_DIR; export the resolved path for mcode-tg.
+export MCODE_SOCK="${MCODE_SOCK:-$RUN_DIR/control.sock}"
+SOCK="$MCODE_SOCK"
 i=0
 while [ ! -S "$SOCK" ] && [ "$i" -lt 100 ]; do
   i=$((i + 1))

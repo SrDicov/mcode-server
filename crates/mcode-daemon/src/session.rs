@@ -205,6 +205,44 @@ pub fn resolve_api_key(state_dir: &Path) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Resolves the advertised model catalog (`MCODE_MODELS` CSV overrides the built-in list).
+#[must_use]
+pub fn model_catalog(
+    env_models: Option<&str>,
+    default_model: &str,
+) -> Vec<(String, u32, u32, bool)> {
+    let mut out: Vec<(String, u32, u32, bool)> = match env_models.map(str::trim) {
+        Some(list) if !list.is_empty() => list
+            .split(',')
+            .map(str::trim)
+            .filter(|id| is_valid_model_id(id))
+            .fold(Vec::new(), |mut acc, id| {
+                if !acc.iter().any(|(known, ..)| known == id) {
+                    acc.push((id.to_string(), 128_000, 8_192, id.contains("reason")));
+                }
+                acc
+            }),
+        _ => Vec::new(),
+    };
+    if out.is_empty() {
+        out = BUILTIN_MODELS
+            .iter()
+            .map(|m| {
+                (
+                    m.id.to_string(),
+                    m.context_window,
+                    m.max_output,
+                    m.supports_reasoning,
+                )
+            })
+            .collect();
+    }
+    if let Some(pos) = out.iter().position(|(id, ..)| id == default_model) {
+        out.rotate_left(pos);
+    }
+    out
+}
+
 /// Validates a model identifier (`1..=128` printable non-space ASCII).
 #[must_use]
 pub fn is_valid_model_id(s: &str) -> bool {
@@ -946,6 +984,19 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn catalog_env_overrides_builtins_and_pins_default_first() {
+        let builtin = model_catalog(None, DEFAULT_MODEL);
+        assert_eq!(builtin[0].0, DEFAULT_MODEL);
+        assert_eq!(builtin.len(), BUILTIN_MODELS.len());
+
+        let custom = model_catalog(Some(" alpha , beta , alpha ,, "), "beta");
+        let ids: Vec<&str> = custom.iter().map(|(id, ..)| id.as_str()).collect();
+        assert_eq!(ids, ["beta", "alpha"]);
+        assert_eq!(custom[0].1, 128_000);
+        assert!(model_catalog(Some(" , "), DEFAULT_MODEL)[0].0 == DEFAULT_MODEL);
     }
 
     #[test]

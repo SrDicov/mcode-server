@@ -45,9 +45,7 @@ use crate::provider::{
     TurnDriver, TurnStep, UpstreamPhase, build_chat_http_request_with_tools, clip_utf8_slice,
 };
 use crate::sandbox::SandboxPlan;
-use crate::session::{
-    BUILTIN_MODELS, QueuedTurn, SessionManager, ToolCallMsg, is_valid_effort, is_valid_model_id,
-};
+use crate::session::{QueuedTurn, SessionManager, ToolCallMsg, is_valid_effort, is_valid_model_id};
 use crate::tls::{BaseUrl, LazyTlsConfig};
 use crate::tools::{
     Ext, McpTool, PluginSpec, ToolEnv, discover_plugins, discover_skills_in,
@@ -962,12 +960,20 @@ impl DaemonReactor {
             }
             Method::TurnCancel => self.handle_turn_cancel(req_id, env.params_raw, out),
             Method::ModelList => {
-                let entries: [ModelEntry<'_>; 2] = BUILTIN_MODELS.map(|m| ModelEntry {
-                    id: m.id,
-                    context_window: m.context_window,
-                    max_output: m.max_output,
-                    supports_reasoning: m.supports_reasoning,
-                });
+                let env_models = std::env::var("MCODE_MODELS").ok();
+                let catalog =
+                    crate::session::model_catalog(env_models.as_deref(), &self.cfg.default_model);
+                let entries: Vec<ModelEntry<'_>> = catalog
+                    .iter()
+                    .map(
+                        |(id, context_window, max_output, supports_reasoning)| ModelEntry {
+                            id,
+                            context_window: *context_window,
+                            max_output: *max_output,
+                            supports_reasoning: *supports_reasoning,
+                        },
+                    )
+                    .collect();
                 write_model_list_result(out, req_id, &entries)
                     .map_err(|c| Error::Mcd(c, "model.list overflow".into()))
             }

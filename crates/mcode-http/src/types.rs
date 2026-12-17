@@ -752,11 +752,31 @@ pub struct V2PermissionReqView {
 }
 
 #[derive(Serialize)]
+pub struct V2ModelCapabilities {
+    pub tools: bool,
+    pub input: &'static [&'static str],
+    pub output: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+pub struct V2ModelTime {
+    pub released: u64,
+}
+
+#[derive(Serialize)]
 pub struct V2ModelInfo<'a> {
     pub id: &'a str,
+    #[serde(rename = "modelID")]
+    pub model_id: &'a str,
     #[serde(rename = "providerID")]
     pub provider_id: &'a str,
     pub name: &'a str,
+    pub capabilities: V2ModelCapabilities,
+    pub variants: &'static [()],
+    pub time: V2ModelTime,
+    pub cost: &'static [()],
+    pub status: &'static str,
+    pub enabled: bool,
     pub limit: V2ModelLimit,
 }
 
@@ -770,6 +790,9 @@ pub struct V2ModelLimit {
 pub struct V2ProviderInfo<'a> {
     pub id: &'a str,
     pub name: &'a str,
+    #[serde(rename = "integrationID")]
+    pub integration_id: &'a str,
+    pub activation: &'a str,
     pub models: HashMap<&'a str, V2ModelInfo<'a>>,
 }
 

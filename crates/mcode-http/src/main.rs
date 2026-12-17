@@ -30,11 +30,12 @@ use types::{
     McdSessionRemovedResult, McdSessionSummary, McdTurnAcceptedResult, ModelRefOut, MsgTimeCreated,
     PROJECT_ID, PatchSessionReq, TokenUsageOut, V1HealthResp, V1PathResp, V1PermissionReplyReq,
     V1ProjectInfo, V1PromptReq, V1ProvidersResp, V1SessionInfo, V1SessionTime, V2ConfigEntry,
-    V2Cursor, V2DataResp, V2ListResp, V2LocationInfo, V2ModelInfo, V2ModelLimit,
-    V2PermissionReplyReq, V2PermissionReqView, V2ProjectInfo, V2ProjectTime, V2PromptReq,
-    V2ProviderInfo, V2ServerCaps, V2ServerInfoResp, V2ServerPaths, V2SessionInfo, V2SessionTime,
-    build_v1_messages, build_v2_messages, live_user_msg_id, map_reply_decision, parse_perm_id,
-    perm_request_id, session_id_to_name, session_name_to_id, slugify_title, split_model_ref,
+    V2Cursor, V2DataResp, V2ListResp, V2LocationInfo, V2ModelCapabilities, V2ModelInfo,
+    V2ModelLimit, V2ModelTime, V2PermissionReplyReq, V2PermissionReqView, V2ProjectInfo,
+    V2ProjectTime, V2PromptReq, V2ProviderInfo, V2ServerCaps, V2ServerInfoResp, V2ServerPaths,
+    V2SessionInfo, V2SessionTime, build_v1_messages, build_v2_messages, live_user_msg_id,
+    map_reply_decision, parse_perm_id, perm_request_id, session_id_to_name, session_name_to_id,
+    slugify_title, split_model_ref,
 };
 use wal_read::{WalCache, WalMessage, WalRole};
 
@@ -1377,6 +1378,95 @@ impl HttpServer {
                     },
                 );
             }
+            ("GET", "/api/integration") => {
+                #[derive(Serialize)]
+                struct IntegrationMethod<'a> {
+                    #[serde(rename = "type")]
+                    kind: &'a str,
+                    label: &'a str,
+                }
+                #[derive(Serialize)]
+                struct IntegrationInfo<'a> {
+                    id: &'a str,
+                    name: &'a str,
+                    methods: &'a [IntegrationMethod<'a>],
+                    connections: &'a [()],
+                }
+                #[derive(Serialize)]
+                struct IntegrationsResp<'a> {
+                    location: LocationPublicRef<'a>,
+                    data: [IntegrationInfo<'a>; 1],
+                }
+                let methods = [IntegrationMethod {
+                    kind: "key",
+                    label: "API key",
+                }];
+                let resp = IntegrationsResp {
+                    location: LocationPublicRef {
+                        directory: &self.cfg.workdir,
+                    },
+                    data: [IntegrationInfo {
+                        id: DEFAULT_PROVIDER_ID,
+                        name: "M-Code",
+                        methods: &methods,
+                        connections: &[],
+                    }],
+                };
+                let raw = encode_json_http(200, &resp, ka);
+                self.send_raw_http(client_id, &raw, ka);
+            }
+            ("GET", "/api/agent") => {
+                #[derive(Serialize)]
+                struct AgentInfo<'a> {
+                    id: &'a str,
+                    name: &'a str,
+                    description: &'a str,
+                    mode: &'a str,
+                    hidden: bool,
+                    permissions: &'a [()],
+                }
+                #[derive(Serialize)]
+                struct AgentsResp<'a> {
+                    location: LocationPublicRef<'a>,
+                    data: [AgentInfo<'a>; 1],
+                }
+                let resp = AgentsResp {
+                    location: LocationPublicRef {
+                        directory: &self.cfg.workdir,
+                    },
+                    data: [AgentInfo {
+                        id: DEFAULT_AGENT_ID,
+                        name: DEFAULT_AGENT_ID,
+                        description: "M-Code default agent",
+                        mode: "primary",
+                        hidden: false,
+                        permissions: &[],
+                    }],
+                };
+                let raw = encode_json_http(200, &resp, ka);
+                self.send_raw_http(client_id, &raw, ka);
+            }
+            ("GET", "/api/skill")
+            | ("GET", "/api/reference")
+            | ("GET", "/api/command")
+            | ("GET", "/api/plugin")
+            | ("GET", "/api/mcp")
+            | ("GET", "/api/form")
+            | ("GET", "/api/pty") => {
+                #[derive(Serialize)]
+                struct EmptyListResp<'a> {
+                    location: LocationPublicRef<'a>,
+                    data: [(); 0],
+                }
+                let resp = EmptyListResp {
+                    location: LocationPublicRef {
+                        directory: &self.cfg.workdir,
+                    },
+                    data: [],
+                };
+                let raw = encode_json_http(200, &resp, ka);
+                self.send_raw_http(client_id, &raw, ka);
+            }
             ("GET", "/api/model") => {
                 self.start_control_rpc(
                     client_id,
@@ -2059,15 +2149,7 @@ impl HttpServer {
                     let models: Vec<V2ModelInfo<'_>> = ml
                         .models
                         .iter()
-                        .map(|m| V2ModelInfo {
-                            id: &m.id,
-                            provider_id: DEFAULT_PROVIDER_ID,
-                            name: &m.id,
-                            limit: V2ModelLimit {
-                                context: m.context_window,
-                                output: m.max_output,
-                            },
-                        })
+                        .map(|m| v2_model_info(&m.id, m.context_window, m.max_output))
                         .collect();
                     #[derive(Serialize)]
                     struct ModsResp<'a> {
@@ -2091,20 +2173,14 @@ impl HttpServer {
                 for m in &ml.models {
                     model_map.insert(
                         m.id.as_str(),
-                        V2ModelInfo {
-                            id: &m.id,
-                            provider_id: DEFAULT_PROVIDER_ID,
-                            name: &m.id,
-                            limit: V2ModelLimit {
-                                context: m.context_window,
-                                output: m.max_output,
-                            },
-                        },
+                        v2_model_info(&m.id, m.context_window, m.max_output),
                     );
                 }
                 let prov = V2ProviderInfo {
                     id: DEFAULT_PROVIDER_ID,
                     name: "M-Code",
+                    integration_id: DEFAULT_PROVIDER_ID,
+                    activation: "enabled",
                     models: model_map,
                 };
                 match ver {
@@ -2757,6 +2833,26 @@ fn build_v1_session_info<'a>(
         title,
         version: env!("CARGO_PKG_VERSION"),
         time: V1SessionTime { created, updated },
+    }
+}
+
+fn v2_model_info<'a>(id: &'a str, context: u32, output: u32) -> V2ModelInfo<'a> {
+    V2ModelInfo {
+        id,
+        model_id: id,
+        provider_id: DEFAULT_PROVIDER_ID,
+        name: id,
+        capabilities: V2ModelCapabilities {
+            tools: true,
+            input: &["text"],
+            output: &["text"],
+        },
+        variants: &[],
+        time: V2ModelTime { released: 0 },
+        cost: &[],
+        status: "active",
+        enabled: true,
+        limit: V2ModelLimit { context, output },
     }
 }
 

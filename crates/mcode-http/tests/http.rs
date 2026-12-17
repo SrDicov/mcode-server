@@ -550,6 +550,60 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     let prov: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(prov["connected"][0], "mcode");
 
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/api/integration",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    let integrations: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(integrations["data"][0]["id"], "mcode");
+    assert_eq!(integrations["data"][0]["methods"][0]["type"], "key");
+
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/api/model",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    let models: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(models["data"][0]["id"], "deepseek-chat");
+    assert_eq!(models["data"][0]["modelID"], "deepseek-chat");
+    assert_eq!(models["data"][0]["enabled"], true);
+    assert_eq!(models["data"][0]["capabilities"]["input"][0], "text");
+    assert_eq!(models["data"][0]["capabilities"]["tools"], true);
+
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/api/agent",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    let agents: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(agents["data"][0]["id"], "build");
+    assert_eq!(agents["data"][0]["mode"], "primary");
+
+    for path in [
+        "/api/skill",
+        "/api/reference",
+        "/api/command",
+        "/api/plugin",
+        "/api/mcp",
+        "/api/form",
+        "/api/pty",
+    ] {
+        let (s, _, b) = http_call(port, "GET", path, &[("Authorization", &basic_hdr)], "");
+        assert_eq!(s, 200, "{path}");
+        let body: Value = serde_json::from_str(&b).unwrap();
+        assert!(body["data"].as_array().unwrap().is_empty(), "{path}");
+    }
+
     // 4. Open SSE streams (v2 /api/event and v1 /event)
     let sse_v2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
     sse_v2

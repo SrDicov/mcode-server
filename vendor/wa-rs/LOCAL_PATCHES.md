@@ -20,8 +20,9 @@ código. Sirve para diagnosticar envíos rechazados (401/403 de sesión, etc.).
 
 ### 2. `get_lid_from_phone_number` — `src/client/lid_pn.rs`
 Expone el mapeo inverso PN → LID que ya existía en caché (lo usa el adaptador
-de R-Chat; `crates/mcode-wa` aún no lo llama, por lo que chats `@lid` quedan
-como limitación conocida en M-Code-Server).
+de R-Chat). `crates/mcode-wa` usa `get_phone_number_from_lid` para responder por
+JID PN cuando WhatsApp direcciona el chat por `@lid`; `get_lid_from_phone_number`
+todavía no se llama directamente.
 
 ### 3. Envío con espera de ACK — `src/send.rs`
 `send_message` espera el `<ack>` del servidor (con timeout) y devuelve error si

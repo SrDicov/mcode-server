@@ -1299,13 +1299,27 @@ async fn run_wa(cfg: Config) -> Result<(), String> {
                             .as_ref()
                             .map(|j| j.to_non_ad().to_string());
                         let chat = info.source.chat.to_non_ad().to_string();
+                        let chat_pn = if chat.ends_with("@lid") {
+                            client
+                                .get_phone_number_from_lid(&chat)
+                                .await
+                                .map(|pn| format!("{pn}@s.whatsapp.net"))
+                        } else {
+                            None
+                        };
                         let mut candidates = vec![sender.clone(), chat.clone()];
                         if let Some(alt) = sender_alt {
                             candidates.push(alt);
                         }
+                        if let Some(pn) = &chat_pn {
+                            candidates.push(pn.clone());
+                        }
                         if !allowed.permits(&candidates) {
                             return;
                         }
+                        // Prefer the cached PN JID for replies when WhatsApp addressed
+                        // the chat by its hidden LID; fall back to the original LID.
+                        let reply_to = chat_pn.unwrap_or(chat);
                         let age = chrono::Utc::now()
                             .signed_duration_since(info.timestamp)
                             .num_seconds();
@@ -1376,7 +1390,7 @@ async fn run_wa(cfg: Config) -> Result<(), String> {
                             return;
                         }
                         let _ = tx.send(WaInbound::Message {
-                            from: chat,
+                            from: reply_to,
                             text,
                             media,
                         });

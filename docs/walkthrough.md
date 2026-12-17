@@ -278,3 +278,6 @@ User chose to implement all four serious reservations instead of only documentin
   `media_ids`, y nota de voz → STT Whisper multipart → `turn.send` texto.
 - `mcode-wa`: fallback `@lid` → JID PN con `get_phone_number_from_lid`; licencias
   MIT añadidas a `vendor/wa-rs-core` y `vendor/wa-rs-proto`.
+- `mcode-tg`: añadidos `/effort`, `/undo`, `/compact`, `/status` (`effort.set`,
+  `session.undo`, `session.compact`, `health`/`model.get`/`plan.get`), con loopback
+  en `tests/media.rs`.

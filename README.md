@@ -92,7 +92,8 @@ cargo run -p mcode-tg
 Optional: `TELEGRAM_API_BASE`, `TELEGRAM_POLL_TIMEOUT_S`, `STT_API_URL`,
 `STT_API_KEY`, `STT_MODEL`, `STT_REQUEST_FORMAT` (`multipart`|`json`),
 `STT_LANGUAGE`. Commands: `/sessions`, `/session`, `/new`, `/abort`, `/rename`,
-`/model`, `/plan`, `/build`, `/help`; photos/PDF/audio use `media.ingest` and
+`/model`, `/plan`, `/build`, `/effort`, `/undo`, `/compact`, `/status`, `/help`;
+photos/PDF/audio use `media.ingest` and
 voice notes use the configured Whisper-compatible STT. The adapter reads its
 config, then self-confines (Landlock read-only + seccomp no-exec) before
 polling. It never sees the provider API key.

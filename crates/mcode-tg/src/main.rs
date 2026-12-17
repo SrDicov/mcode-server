@@ -1971,6 +1971,12 @@ struct PlanSetParam<'a> {
 }
 
 #[derive(Serialize)]
+struct EffortSetParam<'a> {
+    session: &'a str,
+    effort: &'a str,
+}
+
+#[derive(Serialize)]
 struct TurnCancelParam<'a> {
     session: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2034,6 +2040,32 @@ struct ModelSetRes {
 #[derive(Deserialize)]
 struct SessionRenameRes {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct SessionWalRes {
+    #[serde(default)]
+    undone: bool,
+    #[serde(default)]
+    compacted: bool,
+    #[serde(default)]
+    wal_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct ModelStateRes {
+    model: String,
+    effort: String,
+}
+
+#[derive(Deserialize)]
+struct HealthRes {
+    daemon_version: String,
+    uptime_ms: u64,
+    yolo: bool,
+    sessions_active: u32,
+    sessions_idle: u32,
+    rss_kb: u64,
 }
 
 #[derive(Deserialize)]
@@ -2712,7 +2744,7 @@ impl App {
                 let chat = self.chat_mut(chat_id);
                 enqueue_text(
                     chat,
-                    "Comandos:\n/sessions — lista y cambia de sesión\n/session <nombre> — cambia de sesión directamente\n/new [nombre] — crea una sesión nueva\n/abort — cancela el turno activo\n/rename <nombre> — renombra la sesión actual\n/model [id] — lista o cambia el modelo\n/plan [on|off] y /build — modo plan/build\nCualquier otro texto, foto, documento o nota de voz se envía como prompt.",
+                    "Comandos:\n/sessions — lista y cambia de sesión\n/session <nombre> — cambia de sesión directamente\n/new [nombre] — crea una sesión nueva\n/abort — cancela el turno activo\n/rename <nombre> — renombra la sesión actual\n/model [id] — lista o cambia el modelo\n/plan [on|off] y /build — modo plan/build\n/effort [low|medium|high] — consulta o cambia el esfuerzo\n/undo — deshace el último turno\n/compact — compacta el contexto de la sesión\n/status — estado de sesión, modelo, plan y daemon\nCualquier otro texto, foto, documento o nota de voz se envía como prompt.",
                     None,
                 );
             }
@@ -2748,6 +2780,10 @@ impl App {
             "model" => self.cmd_model(chat_id, arg),
             "plan" => self.cmd_plan(chat_id, arg),
             "build" => self.cmd_plan(chat_id, "off"),
+            "effort" => self.cmd_effort(chat_id, arg),
+            "undo" => self.cmd_undo(chat_id),
+            "compact" => self.cmd_compact(chat_id),
+            "status" => self.cmd_status(chat_id),
             _ => {
                 let chat = self.chat_mut(chat_id);
                 enqueue_text(
@@ -3113,6 +3149,149 @@ impl App {
                 });
             }
         }
+    }
+
+    fn reply_plain(&mut self, chat_id: i64, text: &str) {
+        let chat = self.chat_mut(chat_id);
+        enqueue_text(chat, text, None);
+    }
+
+    fn cmd_effort(&mut self, chat_id: i64, arg: &str) {
+        let session = self.chat_mut(chat_id).session.clone();
+        if self.ensure_session(chat_id, &session).is_err() {
+            self.reply_plain(chat_id, "❌ No se pudo abrir la sesión.");
+            return;
+        }
+        if arg.is_empty() {
+            match self.rpc::<ModelStateRes>("model.get", &SessionParam { session: &session }) {
+                Ok(res) => {
+                    let msg = format!("Esfuerzo actual: {}", res.effort);
+                    self.reply_plain(chat_id, &msg);
+                }
+                Err(RpcError::Daemon { code, message }) => {
+                    self.reply_plain(chat_id, &format!("❌ model.get falló: {code}: {message}"));
+                }
+                Err(RpcError::Disconnected) => {
+                    self.reply_plain(chat_id, "❌ Daemon desconectado.");
+                }
+            }
+            return;
+        }
+        let effort = arg.to_ascii_lowercase();
+        if !matches!(effort.as_str(), "low" | "medium" | "high") {
+            self.reply_plain(chat_id, "Uso: /effort [low|medium|high]");
+            return;
+        }
+        match self.rpc::<ModelStateRes>(
+            "effort.set",
+            &EffortSetParam {
+                session: &session,
+                effort: &effort,
+            },
+        ) {
+            Ok(res) => {
+                let msg = format!("Esfuerzo actual: {}", res.effort);
+                self.reply_plain(chat_id, &msg);
+            }
+            Err(RpcError::Daemon { code, message }) => {
+                self.reply_plain(chat_id, &format!("❌ effort.set falló: {code}: {message}"));
+            }
+            Err(RpcError::Disconnected) => {
+                self.reply_plain(chat_id, "❌ Daemon desconectado.");
+            }
+        }
+    }
+
+    fn cmd_undo(&mut self, chat_id: i64) {
+        if self.chat_mut(chat_id).turn.is_some() {
+            self.reply_plain(chat_id, "Hay un turno activo; usa /abort primero.");
+            return;
+        }
+        let session = self.chat_mut(chat_id).session.clone();
+        if self.ensure_session(chat_id, &session).is_err() {
+            self.reply_plain(chat_id, "❌ No se pudo abrir la sesión.");
+            return;
+        }
+        match self.rpc::<SessionWalRes>("session.undo", &SessionParam { session: &session }) {
+            Ok(res) => {
+                let msg = if res.undone {
+                    format!("↩️ Último turno deshecho ({} B en WAL).", res.wal_bytes)
+                } else {
+                    "No hay turnos para deshacer.".to_string()
+                };
+                self.reply_plain(chat_id, &msg);
+            }
+            Err(RpcError::Daemon { code, message }) => {
+                self.reply_plain(
+                    chat_id,
+                    &format!("❌ session.undo falló: {code}: {message}"),
+                );
+            }
+            Err(RpcError::Disconnected) => {
+                self.reply_plain(chat_id, "❌ Daemon desconectado.");
+            }
+        }
+    }
+
+    fn cmd_compact(&mut self, chat_id: i64) {
+        if self.chat_mut(chat_id).turn.is_some() {
+            self.reply_plain(chat_id, "Hay un turno activo; usa /abort primero.");
+            return;
+        }
+        let session = self.chat_mut(chat_id).session.clone();
+        if self.ensure_session(chat_id, &session).is_err() {
+            self.reply_plain(chat_id, "❌ No se pudo abrir la sesión.");
+            return;
+        }
+        match self.rpc::<SessionWalRes>("session.compact", &SessionParam { session: &session }) {
+            Ok(res) => {
+                let msg = if res.compacted {
+                    format!("🗜️ Contexto compactado ({} B en WAL).", res.wal_bytes)
+                } else {
+                    "Nada que compactar.".to_string()
+                };
+                self.reply_plain(chat_id, &msg);
+            }
+            Err(RpcError::Daemon { code, message }) => {
+                self.reply_plain(
+                    chat_id,
+                    &format!("❌ session.compact falló: {code}: {message}"),
+                );
+            }
+            Err(RpcError::Disconnected) => {
+                self.reply_plain(chat_id, "❌ Daemon desconectado.");
+            }
+        }
+    }
+
+    fn cmd_status(&mut self, chat_id: i64) {
+        let session = self.chat_mut(chat_id).session.clone();
+        if self.ensure_session(chat_id, &session).is_err() {
+            self.reply_plain(chat_id, "❌ No se pudo abrir la sesión.");
+            return;
+        }
+        let health = self.rpc::<HealthRes>("health", &serde_json::json!({}));
+        let model = self.rpc::<ModelStateRes>("model.get", &SessionParam { session: &session });
+        let plan = self.rpc::<PlanRes>("plan.get", &SessionParam { session: &session });
+        let msg = match (health, model, plan) {
+            (Ok(h), Ok(m), Ok(p)) => format!(
+                "Sesión: {session}\nModelo: {} (esfuerzo {})\nPlan mode: {}\nDaemon {} · up {}s · yolo={} · activas {} · idle {} · RSS {} KiB",
+                m.model,
+                m.effort,
+                if p.plan { "on" } else { "off" },
+                h.daemon_version,
+                h.uptime_ms / 1000,
+                h.yolo,
+                h.sessions_active,
+                h.sessions_idle,
+                h.rss_kb,
+            ),
+            (Err(RpcError::Disconnected), _, _)
+            | (_, Err(RpcError::Disconnected), _)
+            | (_, _, Err(RpcError::Disconnected)) => "❌ Daemon desconectado.".to_string(),
+            _ => "❌ No se pudo consultar el estado de la sesión.".to_string(),
+        };
+        self.reply_plain(chat_id, &msg);
     }
 
     fn handle_callback(&mut self, chat_id: i64, callback_id: String, data: String) {

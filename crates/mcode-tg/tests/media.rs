@@ -26,6 +26,7 @@ struct TgState {
 struct DaemonState {
     media: Vec<Vec<u8>>,
     turns: Vec<(String, Vec<u64>)>,
+    efforts: Vec<String>,
 }
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nmedia-test-png";
@@ -277,6 +278,38 @@ fn start_mock_daemon(sock: PathBuf) -> Arc<Mutex<DaemonState>> {
                         &json!({"id": id, "result": {"media_id": media_id, "mime": "image/png", "size": size}}),
                     );
                 }
+                "session.undo" => write_line(
+                    &mut writer,
+                    &json!({"id": id, "result": {"session_id": 1, "wal_bytes": 123, "undone": true}}),
+                ),
+                "session.compact" => write_line(
+                    &mut writer,
+                    &json!({"id": id, "result": {"session_id": 1, "wal_bytes": 45, "compacted": true}}),
+                ),
+                "health" => write_line(
+                    &mut writer,
+                    &json!({"id": id, "result": {
+                        "proto": "mcd/1", "daemon_version": "0.1.0-test", "uptime_ms": 5000,
+                        "landlock_abi": 4, "cgroup_kill": false, "yolo": false, "wal_bytes": 0,
+                        "sessions_active": 0, "sessions_idle": 1, "rss_kb": 1000, "pss_kb": 1000, "uss_kb": 1000
+                    }}),
+                ),
+                "model.get" => write_line(
+                    &mut writer,
+                    &json!({"id": id, "result": {"session_id": 1, "model": "deepseek-chat", "effort": "medium"}}),
+                ),
+                "effort.set" => {
+                    let effort = params["effort"].as_str().unwrap_or("").to_string();
+                    st.lock().unwrap().efforts.push(effort.clone());
+                    write_line(
+                        &mut writer,
+                        &json!({"id": id, "result": {"session_id": 1, "model": "deepseek-chat", "effort": effort}}),
+                    );
+                }
+                "plan.get" => write_line(
+                    &mut writer,
+                    &json!({"id": id, "result": {"session_id": 1, "plan": false}}),
+                ),
                 "turn.send" => {
                     let prompt = params["prompt"].as_str().unwrap_or("").to_string();
                     let media_ids: Vec<u64> = params["media_ids"]
@@ -433,6 +466,51 @@ fn telegram_media_scm_rights_and_voice_stt_loopback() {
             b["text"]
                 .as_str()
                 .is_some_and(|t| t.contains("voz: hola por voz"))
+        })
+    });
+
+    // Control commands: /undo, /compact, /effort high, /status.
+    push_update(
+        &tg_state,
+        json!({"update_id": 3, "message": {"from": {"id": 7}, "chat": {"id": 7}, "text": "/undo"}}),
+    );
+    wait_until("undo reply", Duration::from_secs(8), || {
+        tg_state.lock().unwrap().requests.iter().any(|b| {
+            b["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Último turno deshecho"))
+        })
+    });
+    push_update(
+        &tg_state,
+        json!({"update_id": 4, "message": {"from": {"id": 7}, "chat": {"id": 7}, "text": "/compact"}}),
+    );
+    wait_until("compact reply", Duration::from_secs(8), || {
+        tg_state.lock().unwrap().requests.iter().any(|b| {
+            b["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Contexto compactado"))
+        })
+    });
+    push_update(
+        &tg_state,
+        json!({"update_id": 5, "message": {"from": {"id": 7}, "chat": {"id": 7}, "text": "/effort high"}}),
+    );
+    wait_until("effort set", Duration::from_secs(8), || {
+        daemon_state.lock().unwrap().efforts == vec!["high".to_string()]
+    });
+    push_update(
+        &tg_state,
+        json!({"update_id": 6, "message": {"from": {"id": 7}, "chat": {"id": 7}, "text": "/status"}}),
+    );
+    wait_until("status reply", Duration::from_secs(8), || {
+        tg_state.lock().unwrap().requests.iter().any(|b| {
+            b["text"].as_str().is_some_and(|t| {
+                t.contains("Modelo")
+                    && t.contains("deepseek\\-chat")
+                    && t.contains("Plan mode")
+                    && t.contains("RSS 1000 KiB")
+            })
         })
     });
 

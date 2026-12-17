@@ -261,7 +261,16 @@ pub fn model_catalog(
             .filter(|id| is_valid_model_id(id))
             .fold(Vec::new(), |mut acc, id| {
                 if !acc.iter().any(|(known, ..)| known == id) {
-                    acc.push((id.to_string(), 128_000, 8_192, id.contains("reason")));
+                    let spec = mcode_core::model_caps::model_spec(id);
+                    let (context_window, max_output, supports_reasoning) = spec
+                        .map(|s| (s.context_window, s.max_output, s.supports_reasoning))
+                        .unwrap_or((128_000, 8_192, false));
+                    acc.push((
+                        id.to_string(),
+                        context_window,
+                        max_output,
+                        supports_reasoning,
+                    ));
                 }
                 acc
             }),

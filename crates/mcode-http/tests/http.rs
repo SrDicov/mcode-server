@@ -314,6 +314,16 @@ fn handle_daemon_client(
                     json!({"id": id, "error": {"code": "E_NOT_FOUND", "message": "not found"}})
                 }
             }
+            "effort.set" => {
+                let name = params["session"].as_str().unwrap_or("").to_string();
+                let effort = params["effort"].as_str().unwrap_or("").to_string();
+                let st = state.lock().unwrap();
+                if let Some(s) = st.sessions.iter().find(|s| s.1 == name) {
+                    json!({"id": id, "result": {"session_id": s.0, "model": s.2.clone(), "effort": effort}})
+                } else {
+                    json!({"id": id, "error": {"code": "E_NOT_FOUND", "message": "not found"}})
+                }
+            }
             "media.ingest" => {
                 let name = params["name"].as_str().unwrap_or("").to_string();
                 let bytes = match reader.fds.pop_front() {
@@ -1074,6 +1084,17 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
         "",
     );
     assert_eq!(s, 204);
+
+    // A GET after DELETE must not resurrect the session (session.get is 404).
+    let (s, _, _) = http_call(
+        port2,
+        "GET",
+        &format!("/api/session/{ses_id}"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 404);
+    assert!(!state_dir.join("sessions").join("Mobile-Session").is_dir());
 
     stop.store(true, Ordering::Relaxed);
     let _ = daemon_thread.join();

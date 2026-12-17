@@ -319,3 +319,69 @@ User chose to implement all four serious reservations instead of only documentin
   con formato OpenCode, aceptado como password Basic), `--pair` imprime link +
   QR de terminal con `qrcode`; verificado en vivo con el servicio runit y test
   e2e de pairing.
+
+## Checkpoint 2026-12-17 (ronda 1) — inventario OpenCode 2.5.1 en `mcode-http`
+
+Baseline: `git log` en `0bb8095`; `git status` mostraba 7 archivos modificados sin
+commitear (`model_caps.rs`, `provider.rs`, `reactor.rs`, `session.rs`,
+`mcode-http/{main,sse,types}.rs`) con `mcode-http` sin compilar (9 errores). Se
+completó y reparó ese trabajo a medias.
+
+Hecho en esta ronda:
+- Compila todo el workspace (`cargo check -p mcode-http --all-targets` sin errores).
+- `send_agent_info` implementado (`crates/mcode-http/src/main.rs:3519`) con forma
+  `Agent.Info` 2.5.1 (`id,name,request{headers,body},description,mode,hidden,permissions`)
+  para `GET /api/agent` (array) y `/api/agent/:id` (objeto); 404 si no es `build`.
+- `V1ProviderInfo` (con `models`) separado de `V2ProviderInfo` (sin `models`);
+  `/api/provider` y `/api/provider/:id` devuelven `Provider.Info` 2.5.1.
+- `v2_model_info` (`main.rs:3955`) usa el `ModelSpec` estático como fuente única
+  para modelos conocidos (contexto, salida, variantes, coste, temperatura,
+  capabilities) y el catálogo del daemon solo como fallback; corrige la
+  incoherencia `limit.input > limit.context` y `variants: []` en modelos que razonan.
+- `V2ModelVariant { id, settings: { reasoningEffort } }` (schema `Model.Variant`).
+- Ruta `/api/experimental/session/:id/wait`: las peticiones pendientes se
+  responden (204) al terminar el turno de la sesión (`main.rs`, `DaemonEvent::TurnDone`),
+  en vez de quedar colgadas (campos `WaitRequest` muertos).
+- Test del `effort.set`: el mock del daemon en `crates/mcode-http/tests/http.rs`
+  no implementaba `effort.set` (daba `E_UNSUPPORTED` → 501); añadido el handler
+  con la forma real (`session_id, model, effort`). Variant↔effort verificado:
+  `POST /api/session/:id/model {"variant":"high"}` → 204 y `GET` devuelve
+  `model.variant = "high"`.
+
+Bug de borrado (raíz): `GET /api/session/:id` llamaba a `session.open` sin
+`create_only`, y `SessionManager::resolve_idx` → `open_or_create(name,false)`
+**recrea** la sesión si no existe (`crates/mcode-daemon/src/session.rs`), así que
+un `GET` tras `DELETE` resucitaba la sesión y el directorio. Fix mínimo en el
+adapter: el `GET` comprueba `sessions_dir/<name>` (acceso RO ya permitido por
+Landlock) y responde 404 si no existe (`crates/mcode-http/src/main.rs`). Test e2e
+extendido: tras `DELETE` (204), `GET` es 404 y el directorio no reaparece.
+
+Evidencia curl (daemon real del usuario en `/run/user/1000/mcode/control.sock`,
+`mcode-http` en `127.0.0.1:4517`):
+- `/api/model`: `hy4-flash-free ctx=1048576 in=983040 out=65536 variants=[low,medium,high]`.
+- `/api/provider`: `[{"id":"mcode","name":"M-Code","integrationID":"mcode","activation":"enabled","package":""}]`.
+- `/api/location`: `{"directory":...,"project":{"id":"prj_mcode",...}}`.
+- `/api/fs/list`, `/api/fs/find?query=main`, `/api/fs/read/README.md`: 200 con datos reales.
+- Ciclo sesión: `POST /api/session` → `GET` 200 → `DELETE` 204 → `GET` 404 (dos veces).
+
+Gates: `cargo fmt --check` 0; `cargo clippy --workspace --all-targets -D warnings` 0;
+`cargo test --workspace` 164 passed / 0 failed; `tear-mbt` `TEAR_MBT_PASS`.
+
+Pendiente / siguiente paso: `measure_mem.sh` (mcode-http ≤ 8 MiB USS) en curso;
+revisar `/api/agent` id (`build`), coste real de modelos de pago y prueba con la TUI.
+
+### Ronda 1b — re-verificación tras el último cambio (`/api/model/default` → `Model.Info`)
+
+Los gates de la ronda 1 eran previos al cambio de `/api/model/default`; se
+reconstruyó y re-verificó todo el estado final:
+- `cargo build -p mcode-http` OK; `mcode-http` reiniciado en `127.0.0.1:4517`
+  contra el daemon real (`/run/user/1000/mcode/control.sock`).
+- `GET /api/model/default` → `data` es un `Model.Info` completo
+  (`id, modelID, providerID, name, capabilities{tools,input,output,temperature},
+  variants[{id,settings{reasoningEffort}}], time, cost, status, enabled, limit`),
+  no un `Model.Ref`.
+- `GET /api/project` → `[{ id:"prj_mcode", canonical, name:"mcode-server",
+  time{created,updated,active}, sandboxes:[] }]`.
+- Gates re-ejecutados: `cargo fmt --check` 0; `cargo clippy --workspace --all-targets
+  -D warnings` 0; `cargo test --workspace` 164 passed / 0 failed; `tear-mbt`
+  `TEAR_MBT_PASS`; `measure_mem.sh` `MEMORY_GATES_PASS`.

@@ -234,11 +234,12 @@ fn messages_to_json(
 /// `reasoning_content` so prompt prefixes stay byte-identical across turns.
 #[cfg(test)]
 pub fn build_chat_json_body(model: &str, history: &[TranscriptMsg]) -> Result<Vec<u8>> {
-    build_chat_json_body_with_media(model, history, None, None, None, Path::new("."))
+    build_chat_json_body_with_media(model, history, None, None, None, Path::new("."), None)
 }
 
 /// Builds the JSON body, optionally appending `extra` (the not-yet-persisted user
 /// message) and resolving persisted media attachments through `media`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_chat_json_body_with_media(
     model: &str,
     history: &[TranscriptMsg],
@@ -246,6 +247,7 @@ pub fn build_chat_json_body_with_media(
     tools_json: Option<&[u8]>,
     media: Option<&mut MediaStore>,
     workdir: &Path,
+    effort: Option<&str>,
 ) -> Result<Vec<u8>> {
     let msgs = messages_to_json(model, history, extra, media, workdir)?;
     let model_json = serde_json::to_vec(model)?;
@@ -254,6 +256,13 @@ pub fn build_chat_json_body_with_media(
     out.extend_from_slice(&model_json);
     out.extend_from_slice(b",\"messages\":");
     out.extend_from_slice(&msgs);
+    if let Some(effort) = effort.filter(|e| !e.is_empty())
+        && mcode_core::model_caps::model_spec(model).is_some_and(|s| s.supports_reasoning)
+    {
+        let effort_json = serde_json::to_vec(effort)?;
+        out.extend_from_slice(b",\"reasoning_effort\":");
+        out.extend_from_slice(&effort_json);
+    }
     if let Some(tools) = tools_json {
         out.extend_from_slice(b",\"tools\":");
         out.extend_from_slice(tools);
@@ -273,8 +282,10 @@ pub fn build_chat_http_request_with_media(
     tools_json: Option<&[u8]>,
     media: Option<&mut MediaStore>,
     workdir: &Path,
+    effort: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let body = build_chat_json_body_with_media(model, history, extra, tools_json, media, workdir)?;
+    let body =
+        build_chat_json_body_with_media(model, history, extra, tools_json, media, workdir, effort)?;
     let mut head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
         base.chat_path(),
@@ -1013,6 +1024,7 @@ mod tests {
             None,
             Some(&mut store),
             Path::new("."),
+            None,
         )
         .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1033,6 +1045,7 @@ mod tests {
             None,
             Some(&mut store),
             Path::new("."),
+            None,
         )
         .unwrap();
         let text = String::from_utf8(body2).unwrap();

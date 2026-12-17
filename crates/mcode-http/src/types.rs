@@ -157,6 +157,8 @@ pub struct McdModelEntry {
     pub id: String,
     pub context_window: u32,
     pub max_output: u32,
+    #[serde(default)]
+    pub supports_reasoning: bool,
 }
 
 #[derive(Deserialize)]
@@ -260,6 +262,8 @@ pub enum ModelRefInput {
         _provider_id: String,
         #[serde(alias = "modelID", alias = "id")]
         id: String,
+        #[serde(default)]
+        variant: Option<String>,
     },
     Str(String),
 }
@@ -269,6 +273,13 @@ impl ModelRefInput {
         match self {
             Self::Ref { id, .. } => id.as_str(),
             Self::Str(s) => s.as_str(),
+        }
+    }
+
+    pub fn variant(&self) -> Option<&str> {
+        match self {
+            Self::Ref { variant, .. } => variant.as_deref().map(str::trim),
+            Self::Str(_) => None,
         }
     }
 }
@@ -478,6 +489,8 @@ pub struct ModelRefOut<'a> {
     pub id: &'a str,
     #[serde(rename = "providerID")]
     pub provider_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -838,6 +851,33 @@ pub struct V2ModelCapabilities {
     pub tools: bool,
     pub input: &'static [&'static str],
     pub output: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct V2ModelVariantSettings<'a> {
+    #[serde(rename = "reasoningEffort")]
+    pub reasoning_effort: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct V2ModelVariant<'a> {
+    pub id: &'a str,
+    pub settings: V2ModelVariantSettings<'a>,
+}
+
+#[derive(Serialize)]
+pub struct V2ModelCostCache {
+    pub read: f64,
+    pub write: f64,
+}
+
+#[derive(Serialize)]
+pub struct V2ModelCost {
+    pub input: f64,
+    pub output: f64,
+    pub cache: V2ModelCostCache,
 }
 
 #[derive(Serialize)]
@@ -854,9 +894,9 @@ pub struct V2ModelInfo<'a> {
     pub provider_id: &'a str,
     pub name: &'a str,
     pub capabilities: V2ModelCapabilities,
-    pub variants: &'static [()],
+    pub variants: Vec<V2ModelVariant<'a>>,
     pub time: V2ModelTime,
-    pub cost: &'static [()],
+    pub cost: Vec<V2ModelCost>,
     pub status: &'static str,
     pub enabled: bool,
     pub limit: V2ModelLimit,
@@ -865,6 +905,8 @@ pub struct V2ModelInfo<'a> {
 #[derive(Serialize)]
 pub struct V2ModelLimit {
     pub context: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<u32>,
     pub output: u32,
 }
 
@@ -875,20 +917,45 @@ pub struct V2ProviderInfo<'a> {
     #[serde(rename = "integrationID")]
     pub integration_id: &'a str,
     pub activation: &'a str,
+    pub package: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct V1ProviderInfo<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    #[serde(rename = "integrationID")]
+    pub integration_id: &'a str,
+    pub activation: &'a str,
     pub models: HashMap<&'a str, V2ModelInfo<'a>>,
 }
 
 #[derive(Serialize)]
 pub struct V1ProvidersResp<'a> {
-    pub all: Vec<V2ProviderInfo<'a>>,
+    pub all: Vec<V1ProviderInfo<'a>>,
     pub default: HashMap<&'a str, &'a str>,
     pub connected: [&'a str; 1],
 }
 
 #[derive(Serialize)]
+pub struct V2ConfigModel<'a> {
+    #[serde(rename = "providerID")]
+    pub provider_id: &'a str,
+    pub model: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct V2ConfigInfo<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<V2ConfigModel<'a>>,
+    pub default_agent: &'a str,
+}
+
+#[derive(Serialize)]
 pub struct V2ConfigEntry<'a> {
-    pub source: &'a str,
-    pub path: &'a str,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub info: V2ConfigInfo<'a>,
 }
 
 fn hydrate_v2_files(media_dir: &Path, m: &WalMessage) -> Vec<V2UserFile> {

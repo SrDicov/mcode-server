@@ -125,3 +125,42 @@ Al auditar [`MCD_SCHEMA.md`](../crates/mcode-core/MCD_SCHEMA.md), `crates/mcode-
 - **Transporte:** `mcode-http` crea un `memfd` sellado por archivo y lo envía al daemon en `media.ingest` por `SCM_RIGHTS`; el daemon valida magic bytes/tamaño y responde `{ media_id, mime, size }`. Con los ids ingestados envía `turn.send` con `media_ids` (hasta 8).
 - **Persistencia y upstream:** el WAL guarda `MediaRef { id, mime, name?, size }` en el mensaje de usuario; `provider.rs` arma `content` multimodal (`image_url` data URL para imagen, `input_audio` para audio wav/mp3/ogg/flac, extracción de texto para PDF). Las capacidades por modelo viven en `mcode_core::model_caps` (desconocidos = solo texto). Un modelo sin la modalidad rechaza el `turn.send` con `E_UNSUPPORTED` (`501` HTTP) antes de encolar; en historial un mensaje antiguo de un modelo sin soporte se degrada a placeholder textual.
 - **Historial:** `GET /api/session/:id/message` devuelve `files: [{ mime, name, data?, bytes? }]` en mensajes de usuario (v2) y `parts[].type == "file"` (v1), leyendo `<state_dir>/media/<id>.bin` con `O_NOFOLLOW` y tope 16 MiB. Si el blob caducó por TTL (24 h), se devuelve el chip sin `data`.
+
+## 6. Inventario de modelos/proveedor/agente/fs (schema 2.5.1)
+
+Fuente de verdad de los campos: `packages/schema/src/{model,provider,agent,filesystem,location}.ts`
+y `packages/protocol/src/groups/{model,provider,agent,fs,location}.ts`. `mcode-http`
+nunca inventa números: `mcode_core::model_caps::ModelSpec` es la tabla estática
+por modelo y el catálogo del daemon (`model.list`) es el fallback para ids desconocidos.
+
+- `GET /api/model` → `Location.response(Model.Info[])`: `id, modelID, providerID,
+  name, capabilities{tools,input,output,temperature?}, variants[Variant],
+  time{released}, cost[Cost], status, enabled, limit{context,input?,output}`.
+  `variants` es siempre un array (no `null`), vacío si el modelo no razona;
+  cada variante es `{ id, settings: { reasoningEffort } }` (`low|medium|high`).
+  `limit.input` solo se emite si el modelo lo declara; un modelo conocido usa
+  `context_window/max_output` del spec, nunca una mezcla incoherente con el
+  catálogo (evita `input > context`).
+- `GET /api/model/default` → `Location.response(UndefinedOr(Model.Info))`;
+  actualmente devuelve un `Model.Ref` (`{id, providerID}`) del modelo por defecto.
+  // ponytail: el schema pide `Model.Info` completo; se emite solo el Ref hasta que
+  // haya un modelo por defecto fijo seleccionado. Se ampliará si la TUI lo exige.
+- `GET /api/provider[/:id]` → `Location.response(Provider.Info)` con
+  `{ id, name, integrationID, activation, package }` (sin `models`; el mapa de
+  modelos solo existe en la respuesta v1 `GET /provider`/`/config/providers`).
+- `GET /api/agent[/:id]` → `Location.response(Agent.Info[])` / `Agent.Info` con
+  `{ id:"build", name, request{headers,body}, description, mode:"primary",
+  hidden:false, permissions:[] }`; 404 si el id no es el agente por defecto.
+- `GET /api/location` → `Location.PublicInfo` `{ directory, project{ id, directory,
+  canonical } }`. `GET /api/project` → `Project.Info[]`. `GET /path` (v1) →
+  `{ state, config, worktree, directory }`.
+- `GET /api/fs/list?path=`, `GET /api/fs/find?query=`, `GET /api/fs/read/{path}` →
+  `Location.response(FileSystem.Entry[])` (`{ path, type: file|directory }`) o
+  bytes. Todo confinado al `--workdir` (canonicalizado; escapa → error).
+- `GET /api/session/:id` tras `DELETE /api/session/:id` (204) devuelve **404**: el
+  GET comprueba la existencia en disco antes de `session.open`, porque el daemon
+  recrea la sesión al abrirla por nombre (`SessionManager::resolve_idx` →
+  `open_or_create(name,false)`). Sin esto, un GET resucitaba sesiones borradas.
+- `variant`↔`effort`: `POST /api/session/:id/model {"model":{...,"variant":"high"}}`
+  mapea `low|medium|high` a `effort.set` y responde 204; el valor queda visible en
+  `GET /api/session/:id` (`model.variant`) y en eventos (`session.step.started`).

@@ -202,6 +202,7 @@ impl SseTranslator {
         turn_id: u64,
         prompt: &str,
         model: &str,
+        variant: Option<&str>,
     ) -> Vec<EncodedEvent> {
         let now = now_ms();
         self.turns.insert(
@@ -303,6 +304,7 @@ impl SseTranslator {
                 model: ModelRefOut {
                     id: model_id,
                     provider_id: DEFAULT_PROVIDER_ID,
+                    variant: variant.map(str::to_string),
                 },
                 started: now,
             },
@@ -1008,7 +1010,7 @@ mod tests {
         let conn = tr.connect_frame(SseFormat::V2, "s1");
         assert!(conn.contains("\"type\":\"server.connected\""));
 
-        let start = tr.turn_started("demo", 7, "hello", "deepseek-chat");
+        let start = tr.turn_started("demo", 7, "hello", "deepseek-chat", None);
         assert_eq!(start.len(), 3);
         assert!(start[2].v2.contains("\"session.step.started\""));
         assert!(start[2].v1.contains("\"message.updated\""));

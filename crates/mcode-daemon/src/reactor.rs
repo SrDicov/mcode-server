@@ -983,7 +983,16 @@ impl DaemonReactor {
                 if self.cfg.official_api_key.is_some() {
                     for id in &self.cfg.official_models {
                         if !catalog.iter().any(|(known, ..)| known == id) {
-                            catalog.push((id.clone(), 1_048_576, 393_216, true));
+                            let spec = mcode_core::model_caps::model_spec(id);
+                            let (context_window, max_output, supports_reasoning) = spec
+                                .map(|s| (s.context_window, s.max_output, s.supports_reasoning))
+                                .unwrap_or((1_048_576, 393_216, true));
+                            catalog.push((
+                                id.clone(),
+                                context_window,
+                                max_output,
+                                supports_reasoning,
+                            ));
                         }
                     }
                 }
@@ -1481,6 +1490,7 @@ impl DaemonReactor {
             Some(&tools),
             Some(&mut self.media),
             &self.cfg.workdir,
+            Some(&self.sessions.sessions[sidx].effort),
         ) {
             Ok(b) => b,
             Err(e) => {
@@ -1955,6 +1965,7 @@ impl DaemonReactor {
             Some(&tools_json),
             Some(&mut self.media),
             &self.cfg.workdir,
+            Some(&self.sessions.sessions[sidx].effort),
         )?;
         let base_url = base_url.clone();
         let seq = self.sessions.sessions[sidx].begin_user_turn(turn_id, prompt, media, wal_max)?;

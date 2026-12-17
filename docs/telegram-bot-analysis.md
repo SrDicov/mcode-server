@@ -64,7 +64,8 @@ manejados: `server.connected` (con `restarted`), `session.created/renamed/moved/
 
 ## 2. Mapa de features: `opencode-telegram-bot` vs `mcode-tg` vs `mcd/1`
 
-Estado actual real de `mcode-tg` (`crates/mcode-tg/src/main.rs`):
+Estado de `mcode-tg` en el momento de este Paso 0 (histórico; ya extendido con `/sessions`, `/new`,
+`/abort`, `/rename`, `/model`, `/plan`/`/build`, adjuntos y voz — ver `docs/walkthrough.md`):
 
 - Cliente HTTP/TLS propio (sin grammY): `getUpdates` con `allowed_updates:
   ["message","callback_query"]`, offset monotónico, whitelist `TELEGRAM_ALLOWED_USERS`,

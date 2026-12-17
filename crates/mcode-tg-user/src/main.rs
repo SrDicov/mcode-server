@@ -17,7 +17,7 @@ use grammers_client::update::Update;
 use grammers_client::{Client, SignInError};
 use grammers_mtsender::{SenderPool, UpdatesConfiguration};
 use grammers_session::storages::SqliteSession;
-use grammers_session::types::{PeerId, PeerRef};
+use grammers_session::types::{PeerId, PeerKind, PeerRef};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -455,17 +455,21 @@ fn session_name_for_peer(peer: &str) -> String {
     format!("tgu-{sanitized}-{hash:08x}")
 }
 
-fn split_text(text: &str, max_chars: usize) -> Vec<String> {
+fn split_text(text: &str, max_utf16: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut current = String::new();
+    let mut units = 0usize;
     for ch in text.chars() {
-        if current.chars().count() >= max_chars {
+        let width = ch.len_utf16();
+        if units + width > max_utf16 && !current.is_empty() {
             out.push(std::mem::take(&mut current));
+            units = 0;
         }
         current.push(ch);
+        units += width;
     }
     if !current.is_empty() {
         out.push(current);
@@ -960,6 +964,9 @@ async fn run_real(cfg: Config) -> Result<(), String> {
                     && !message.outgoing()
                 {
                     let peer_id = message.peer_id();
+                    if !matches!(peer_id.kind(), PeerKind::User) {
+                        continue;
+                    }
                     let raw_id = peer_id.bare_id().unwrap_or(0);
                     if raw_id <= 0 {
                         continue;
@@ -1057,13 +1064,13 @@ mod tests {
             name.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         );
-        let text = "a".repeat(MAX_MESSAGE_CHARS + 5);
+        let text = format!("{}😀fin", "a".repeat(MAX_MESSAGE_CHARS + 5));
         let chunks = split_text(&text, MAX_MESSAGE_CHARS);
         assert_eq!(chunks.concat(), text);
         assert!(
             chunks
                 .iter()
-                .all(|c| c.chars().count() <= MAX_MESSAGE_CHARS)
+                .all(|c| c.encode_utf16().count() <= MAX_MESSAGE_CHARS)
         );
     }
 }

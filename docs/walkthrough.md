@@ -260,3 +260,16 @@ User chose to implement all four serious reservations instead of only documentin
   `scripts/measure_mem.sh`. Deploy runit en `deploy/runit/` + systemd templates y README.
 - **Pendiente**: prueba física con credenciales reales de Telegram userbot/Cloud API; MBT de
   WhatsApp real con QR emparejado (requiere teléfono); revisión de reviewer/mem-auditor al cierre.
+
+### Correcciones post-reviewer (bloque adaptadores)
+
+- `mcode-wa`: descarga de media con `download_to_writer` + `CappedSink` de 16 MiB
+  (segundo chequeo de longitud) para evitar buffer ilimitado si `file_length` falta/forja.
+- `mcode-tg-user`: filtra `PeerKind::User` antes de allowlist/turno; allowlist evaluada
+  solo en chats privados; `split_text` mide unidades UTF-16 (no chars) para Telegram.
+- `mcode-wa-cloud`: HMAC-SHA256 con `ring::hmac` (sin SHA-256/HMAC propio).
+- Prompts de `mcode-wa`/`mcode-wa-cloud` recortados con `cap_prompt_for_mcd` por debajo
+  de `MAX_MCD_LINE` (text files de 64–256 KiB ya no fallan `turn.send`); tests añadidos.
+- Docs: `SECURITY.md`, `README.md`, `docs/telegram-bot-analysis.md` y
+  `vendor/wa-rs/LOCAL_PATCHES.md` actualizados; loopbacks ahora afirman capability
+  matrix de `hello` en los 3 adaptadores nuevos.

@@ -62,11 +62,14 @@ This document states the trust boundaries and fail-closed guarantees of `mcode-d
    Cloud API webhook) and `mcode-tg-user` (Telegram MTProto via `grammers`) are separate processes
    speaking only `mcd/1`; `tokio`/`wa-rs`/`grammers`/libsql never enter `mcode-daemon` or
    `mcode-core`. All require an explicit allowlist (`WA_ALLOWED_JIDS`, `WA_CLOUD_ALLOWED_NUMBERS`,
-   `TG_USER_ALLOWED_PEERS`; `*` is explicit allow-all) and ignore groups/outgoing messages.
-   `mcode-wa-cloud` binds loopback by default, requires `X-Hub-Signature-256` HMAC-SHA256 over the raw
-   body with `META_APP_SECRET` on POST, and constant-time compares the verification token; public TLS
-   exposure is delegated to Tailscale Funnel/Cloudflare Tunnel/reverse proxy. Its media fetches are
-   Graph API only with the configured access token. Permission prompts in non-inline adapters use text
+   `TG_USER_ALLOWED_PEERS`; `*` is explicit allow-all). `mcode-wa`, `mcode-wa-cloud` and
+   `mcode-tg-user` ignore groups and outgoing messages; `mcode-tg` is restricted by
+   `TELEGRAM_ALLOWED_USERS` user ids (callbacks are owner-checked).
+   `mcode-wa-cloud` binds loopback by default, requires `X-Hub-Signature-256` HMAC-SHA256 (via `ring`)
+   over the raw body with `META_APP_SECRET` on POST, and constant-time compares the verification
+   token; public TLS exposure is delegated to Tailscale Funnel/Cloudflare Tunnel/reverse proxy. Its
+   HTTPS requests go only to the configured Graph base and media URLs returned by Graph metadata,
+   carrying the configured Bearer token. Permission prompts in non-inline adapters use text
    commands (`/allow`, `/always`, `/deny`) bound to the requesting conversation; no auto-approval.
 
 5. **Artifact IPC (`memfd_create` + `SCM_RIGHTS`).** Large artifacts (`> 16 KiB`) spill to `results/` and are

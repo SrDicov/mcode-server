@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -600,6 +600,30 @@ fn session_name_for_jid(jid: &str) -> String {
     }
 }
 
+fn cap_prompt_for_mcd(prompt: String) -> String {
+    const BUDGET: usize = MAX_MCD_LINE - 2048;
+    if serde_json::to_string(&prompt).is_ok_and(|s| s.len() <= BUDGET) {
+        return prompt;
+    }
+    let marker = "\n… [prompt truncado por límite mcd/1]";
+    let budget = BUDGET.saturating_sub(marker.len() + 16);
+    let chars: Vec<char> = prompt.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate: String = chars[..mid].iter().collect();
+        if serde_json::to_string(&candidate).is_ok_and(|s| s.len() <= budget) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push_str(marker);
+    out
+}
+
 fn split_text(text: &str, max_chars: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
@@ -875,6 +899,7 @@ fn handle_daemon_cmd(
     if trimmed.is_empty() && media_ids.is_empty() {
         return Ok(());
     }
+    let text = cap_prompt_for_mcd(text);
     let params = if media_ids.is_empty() {
         json!({
             "name": session_name,
@@ -1082,6 +1107,75 @@ fn render_qr(code: &str, timeout_secs: u64) {
     }
 }
 
+struct CappedSink {
+    buf: Vec<u8>,
+    pos: usize,
+    max: usize,
+}
+
+impl CappedSink {
+    fn new(max: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+            max,
+        }
+    }
+}
+
+impl Write for CappedSink {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let end = self.pos.saturating_add(data.len());
+        if end > self.max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "media exceeds size cap",
+            ));
+        }
+        if end > self.buf.len() {
+            self.buf.resize(end, 0);
+        }
+        self.buf[self.pos..end].copy_from_slice(data);
+        self.pos = end;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for CappedSink {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::Current(n) => self.pos as i128 + n as i128,
+            SeekFrom::End(n) => self.buf.len() as i128 + n as i128,
+        };
+        if next < 0 || next > self.max as i128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek out of bounds",
+            ));
+        }
+        self.pos = next as usize;
+        Ok(self.pos as u64)
+    }
+}
+
+async fn download_capped(
+    client: &Client,
+    downloadable: &dyn wa_rs::download::Downloadable,
+) -> Option<Vec<u8>> {
+    match client
+        .download_to_writer(downloadable, CappedSink::new(MAX_MEDIA_BYTES))
+        .await
+    {
+        Ok(sink) if sink.buf.len() <= MAX_MEDIA_BYTES => Some(sink.buf),
+        _ => None,
+    }
+}
+
 async fn download_media(
     client: &Arc<Client>,
     msg: &wa::Message,
@@ -1089,7 +1183,7 @@ async fn download_media(
     const MAX: u64 = MAX_MEDIA_BYTES as u64;
     if let Some(m) = &msg.image_message
         && m.file_length.unwrap_or(0) <= MAX
-        && let Ok(bytes) = client.download(&**m).await
+        && let Some(bytes) = download_capped(client, &**m).await
     {
         return Some((
             Some("image/jpeg".into()),
@@ -1101,7 +1195,7 @@ async fn download_media(
     }
     if let Some(m) = &msg.audio_message
         && m.file_length.unwrap_or(0) <= MAX
-        && let Ok(bytes) = client.download(&**m).await
+        && let Some(bytes) = download_capped(client, &**m).await
     {
         let mime = m.mimetype.clone().unwrap_or_else(|| "audio/ogg".into());
         let ptt = m.ptt.unwrap_or(false);
@@ -1119,7 +1213,7 @@ async fn download_media(
     }
     if let Some(m) = &msg.document_message
         && m.file_length.unwrap_or(0) <= MAX
-        && let Ok(bytes) = client.download(&**m).await
+        && let Some(bytes) = download_capped(client, &**m).await
     {
         let mime = m
             .mimetype
@@ -1457,6 +1551,25 @@ mod tests {
         assert_eq!(got, payload);
         let err = f.write_all(b"x").unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[test]
+    fn capped_sink_enforces_limit_and_rewind_keeps_data() {
+        let mut sink = CappedSink::new(4);
+        assert!(sink.write_all(b"abcd").is_ok());
+        assert!(sink.write_all(b"e").is_err());
+        assert_eq!(sink.seek(SeekFrom::Start(0)).unwrap(), 0);
+        assert_eq!(sink.buf, b"abcd");
+        assert_eq!(sink.seek(SeekFrom::End(0)).unwrap(), 4);
+    }
+
+    #[test]
+    fn prompt_cap_fits_mcd_line_budget() {
+        let huge = "a\n\"".repeat(100_000);
+        let capped = cap_prompt_for_mcd(huge);
+        let encoded = serde_json::to_string(&capped).unwrap();
+        assert!(encoded.len() <= MAX_MCD_LINE);
+        assert!(capped.contains("truncado"));
     }
 
     #[test]

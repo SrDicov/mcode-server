@@ -1,5 +1,10 @@
 # Parches locales de `wa-rs` (vendorizado)
 
+> Copia en M-Code-Server del vendor de R-Chat (MIT). Las rutas `patches/wa-rs`,
+> `scripts/verify_patches.sh` y `tests/wa_*` citadas abajo pertenecen al repo
+> R-Chat y no existen aquí; los cinco parches de código sí están en este vendor.
+> `crates/mcode-wa` los usa vía `[patch.crates-io]` en el `Cargo.toml` raíz.
+
 Este directorio es una copia de `wa-rs` 0.2.0 enlazada desde el `Cargo.toml`
 raíz con `[patch.crates-io] wa-rs = patches/wa-rs` (y lo mismo para
 `wa-rs-core`). **No lo borres ni lo regeneres desde upstream sin volver a
@@ -14,9 +19,9 @@ ignoraba en silencio. Ahora se registra en `Client/Ack` con clase, id, `from` y
 código. Sirve para diagnosticar envíos rechazados (401/403 de sesión, etc.).
 
 ### 2. `get_lid_from_phone_number` — `src/client/lid_pn.rs`
-Expone el mapeo inverso PN → LID que ya existía en caché. Lo usa el adaptador
-para resolver chats que llegan con `@lid` y responder por el JID de teléfono
-cuando el `@lid` falla.
+Expone el mapeo inverso PN → LID que ya existía en caché (lo usa el adaptador
+de R-Chat; `crates/mcode-wa` aún no lo llama, por lo que chats `@lid` quedan
+como limitación conocida en M-Code-Server).
 
 ### 3. Envío con espera de ACK — `src/send.rs`
 `send_message` espera el `<ack>` del servidor (con timeout) y devuelve error si

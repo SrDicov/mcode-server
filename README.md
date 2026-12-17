@@ -130,9 +130,10 @@ cargo run -p mcode-wa-cloud
 Webhook `GET /webhook` answers Meta verification; `POST /webhook` requires a
 valid `X-Hub-Signature-256: sha256=...` HMAC-SHA256 over the raw body. Replies go
 through Graph API `/{phone_number_id}/messages` (v20.0 by default,
-`META_GRAPH_BASE`/`META_API_VERSION` overridable). Cloud text is limited to
-4096 chars; attachments are downloaded via Graph media endpoints and bridged
-with `media.ingest`.
+`META_GRAPH_BASE`/`META_API_VERSION` overridable). Cloud text is split at 4000
+chars (under the 4096 limit); attachments are downloaded via Graph media
+endpoints and bridged with `media.ingest`, with prompts capped below the 64 KiB
+`mcd/1` line limit.
 
 ## Telegram userbot (`mcode-tg-user`)
 

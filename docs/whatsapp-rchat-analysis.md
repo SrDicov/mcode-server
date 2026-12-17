@@ -165,3 +165,21 @@ en idle emparejado, a verificar con `scripts/measure_mem.sh` extendido). El daem
   `#![no_std]`/`#![deny(unsafe_code)]` intacto.
 - Telegram userbot (MTProto) no está en R-Chat ni en `opencode-telegram-bot`;
   candidatos `grammers`/TDLib serían otro sidecar (propuesta: deferir).
+
+## 7. Implementación resultante en M-Code-Server (post-análisis)
+
+- `crates/mcode-wa` (WhatsApp Web, `wa-rs 0.2` vendorizado/parcheado en `vendor/wa-rs*`):
+  QR en terminal (`qrcode 0.14`, default-features=false), SQLite `MCODE_WA_DB`,
+  allowlist `WA_ALLOWED_JIDS`, descarga de media con `download_to_writer` sobre
+  `CappedSink` (16 MiB, sin buffer ilimitado), `media.ingest` por `SCM_RIGHTS`,
+  comandos de permisos/cancel, `--mock-stdio` para loopback.
+- `crates/mcode-wa-cloud` (Cloud API oficial): webhook loopback `GET/POST /webhook`,
+  verificación Meta, HMAC-SHA256 con `ring::hmac`, descarga Graph media con tope,
+  respuestas Graph API, allowlist `WA_CLOUD_ALLOWED_NUMBERS`; el túnel TLS
+  (Tailscale Funnel/Cloudflare) queda fuera del proceso.
+- `crates/mcode-tg-user` (Telegram userbot MTProto, `grammers 0.12`): sesión SQLite,
+  login interactivo/env, solo chats privados (`PeerKind::User`) con allowlist
+  `TG_USER_ALLOWED_PEERS`, texto/permisos/cancel, `--mock-stdio`; baseline texto
+  (adjuntos/voz pendientes de ampliar). `__popcountdi2` local para link musl con libsql.
+- Techo y evidencia en `BENCH.md` §7 y `scripts/measure_mem.sh`; deploy en
+  `deploy/runit/` + systemd templates + `deploy/README.md`.

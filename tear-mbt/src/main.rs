@@ -7,8 +7,8 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -81,7 +81,9 @@ fn wait_for_sock(sock: &Path, timeout: Duration) {
     panic!("timed out waiting for daemon socket {}", sock.display());
 }
 
-fn start_mock_openai_server(reply_prefix: &'static str) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
+fn start_mock_openai_server(
+    reply_prefix: &'static str,
+) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
@@ -134,7 +136,6 @@ fn run_cli(cli: &Path, sock: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-
 #[derive(Default)]
 struct TelegramFixture {
     updates: VecDeque<serde_json::Value>,
@@ -142,12 +143,10 @@ struct TelegramFixture {
     next_message_id: i64,
 }
 
-fn handle_telegram_conn(
-    sock: &mut std::net::TcpStream,
-    fixture: &Arc<Mutex<TelegramFixture>>,
-) {
+fn handle_telegram_conn(sock: &mut std::net::TcpStream, fixture: &Arc<Mutex<TelegramFixture>>) {
     sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    sock.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+    sock.set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let head_end = loop {
@@ -179,7 +178,8 @@ fn handle_telegram_conn(
         }
     }
     let body_bytes = &buf[body_start..buf.len().min(body_start + content_length)];
-    let body: serde_json::Value = serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+    let body: serde_json::Value =
+        serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
     let path = head
         .lines()
         .next()
@@ -238,16 +238,21 @@ fn start_mock_telegram_server() -> (
 }
 
 fn main() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
     let target_dir = std::env::var("MCODE_MBT_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| root.join("target/debug"));
     let daemon_bin = target_dir.join("mcode-daemon");
     let cli_bin = target_dir.join("mcode-cli");
     let tg_bin = target_dir.join("mcode-tg");
+    let http_bin = target_dir.join("mcode-http");
     assert!(daemon_bin.is_file(), "missing {}", daemon_bin.display());
     assert!(cli_bin.is_file(), "missing {}", cli_bin.display());
     assert!(tg_bin.is_file(), "missing {}", tg_bin.display());
+    assert!(http_bin.is_file(), "missing {}", http_bin.display());
 
     let tmp = std::env::temp_dir().join(format!("mcode_mbt_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -264,11 +269,23 @@ fn main() {
 
     let mut d1 = DaemonChild::spawn(
         &daemon_bin,
-        &["--sock", sock_s, "--state-dir", state_s, "--base-url", &base_url, "--yolo"],
+        &[
+            "--sock",
+            sock_s,
+            "--state-dir",
+            state_s,
+            "--base-url",
+            &base_url,
+            "--yolo",
+        ],
     );
     wait_for_sock(&sock, Duration::from_secs(3));
 
-    let out1 = run_cli(&cli_bin, &sock, &["ask", "--session", "alpha", "--yolo", "first"]);
+    let out1 = run_cli(
+        &cli_bin,
+        &sock,
+        &["ask", "--session", "alpha", "--yolo", "first"],
+    );
     assert!(out1.trim() == "mbt-ok-0", "unexpected cli answer: {out1:?}");
 
     let doc = run_cli(&cli_bin, &sock, &["doctor"]);
@@ -283,7 +300,10 @@ fn main() {
         "pss_kb:",
         "uss_kb:",
     ] {
-        assert!(doc.contains(req_field), "doctor missing {req_field}:\n{doc}");
+        assert!(
+            doc.contains(req_field),
+            "doctor missing {req_field}:\n{doc}"
+        );
     }
 
     // Hard crash daemon while session `.lock` and socket are held.
@@ -302,15 +322,33 @@ fn main() {
     // Relaunch daemon on the same sock + state-dir: must recover lock, socket, and WAL prefix.
     let mut d2 = DaemonChild::spawn(
         &daemon_bin,
-        &["--sock", sock_s, "--state-dir", state_s, "--base-url", &base_url, "--yolo"],
+        &[
+            "--sock",
+            sock_s,
+            "--state-dir",
+            state_s,
+            "--base-url",
+            &base_url,
+            "--yolo",
+        ],
     );
     wait_for_sock(&sock, Duration::from_secs(3));
 
-    let out2 = run_cli(&cli_bin, &sock, &["ask", "--session", "alpha", "--yolo", "second"]);
-    assert!(out2.trim() == "mbt-ok-1", "unexpected answer after crash recovery: {out2:?}");
+    let out2 = run_cli(
+        &cli_bin,
+        &sock,
+        &["ask", "--session", "alpha", "--yolo", "second"],
+    );
+    assert!(
+        out2.trim() == "mbt-ok-1",
+        "unexpected answer after crash recovery: {out2:?}"
+    );
 
     let sessions_txt = run_cli(&cli_bin, &sock, &["sessions"]);
-    assert!(sessions_txt.contains("alpha"), "sessions output missing alpha: {sessions_txt}");
+    assert!(
+        sessions_txt.contains("alpha"),
+        "sessions output missing alpha: {sessions_txt}"
+    );
 
     // Ensure fail-closed behavior in `ask` without TTY and without --yolo.
     let fail_out = Command::new(&cli_bin)
@@ -318,10 +356,16 @@ fn main() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(!fail_out.status.success(), "ask without TTY or --yolo should fail closed");
+    assert!(
+        !fail_out.status.success(),
+        "ask without TTY or --yolo should fail closed"
+    );
 
     d2.sigterm();
-    assert!(!sock.exists(), "socket should be unlinked cleanly after SIGTERM");
+    assert!(
+        !sock.exists(),
+        "socket should be unlinked cleanly after SIGTERM"
+    );
 
     // 2. Verify `--standalone` uses `/tmp/mcode-test-<pid>.sock` and leaves ~/.mcode untouched.
     let fake_home = tmp.join("fake_home");
@@ -339,23 +383,47 @@ fn main() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut d3 = DaemonChild { child: d_standalone };
+    let mut d3 = DaemonChild {
+        child: d_standalone,
+    };
     let sa_sock = PathBuf::from(format!("/tmp/mcode-test-{}.sock", d3.pid()));
     wait_for_sock(&sa_sock, Duration::from_secs(3));
     let sa_state = PathBuf::from(format!("/tmp/mcode-test-{}-state", d3.pid()));
-    let sa_out = run_cli(&cli_bin, &sa_sock, &["ask", "--session", "sa", "--yolo", "ping"]);
-    assert!(sa_out.trim().starts_with("mbt-ok-"), "unexpected standalone reply: {sa_out:?}");
-    assert!(sa_state.exists(), "--standalone should create /tmp state dir on session write");
-    assert!(!fake_home.join(".mcode").exists(), "--standalone must not touch ~/.mcode");
-    assert!(!fake_xdg.join("mcode").exists(), "--standalone must not touch XDG_RUNTIME_DIR");
+    let sa_out = run_cli(
+        &cli_bin,
+        &sa_sock,
+        &["ask", "--session", "sa", "--yolo", "ping"],
+    );
+    assert!(
+        sa_out.trim().starts_with("mbt-ok-"),
+        "unexpected standalone reply: {sa_out:?}"
+    );
+    assert!(
+        sa_state.exists(),
+        "--standalone should create /tmp state dir on session write"
+    );
+    assert!(
+        !fake_home.join(".mcode").exists(),
+        "--standalone must not touch ~/.mcode"
+    );
+    assert!(
+        !fake_xdg.join("mcode").exists(),
+        "--standalone must not touch XDG_RUNTIME_DIR"
+    );
 
     let sa_health = run_cli(&cli_bin, &sa_sock, &["health"]);
     let hv: serde_json::Value = serde_json::from_str(&sa_health).expect("valid health json");
     assert_eq!(hv["proto"], "mcd/1");
 
     d3.sigterm();
-    assert!(!sa_sock.exists(), "--standalone socket must clean up on SIGTERM");
-    assert!(!sa_state.exists(), "--standalone state dir must clean up on SIGTERM");
+    assert!(
+        !sa_sock.exists(),
+        "--standalone socket must clean up on SIGTERM"
+    );
+    assert!(
+        !sa_state.exists(),
+        "--standalone state dir must clean up on SIGTERM"
+    );
 
     // 3. MCODE_WAL_MAX_BYTES=4096 triggers atomic auto-compaction.
     let cap_sock = tmp.join("cap.sock");
@@ -364,24 +432,45 @@ fn main() {
     let cap_state_s = cap_state.to_str().unwrap();
     let mut dcap = DaemonChild::spawn_with_env(
         &daemon_bin,
-        &["--sock", cap_sock_s, "--state-dir", cap_state_s, "--base-url", &base_url, "--yolo"],
+        &[
+            "--sock",
+            cap_sock_s,
+            "--state-dir",
+            cap_state_s,
+            "--base-url",
+            &base_url,
+            "--yolo",
+        ],
         &[("MCODE_WAL_MAX_BYTES", "4096")],
     );
     wait_for_sock(&cap_sock, Duration::from_secs(3));
     for i in 0..8 {
         let prompt = format!("cap-{i}-{}", "x".repeat(900));
-        let out = run_cli(&cli_bin, &cap_sock, &["ask", "--session", "cap", "--yolo", &prompt]);
-        assert!(out.trim().starts_with("mbt-ok-"), "unexpected capped reply: {out:?}");
+        let out = run_cli(
+            &cli_bin,
+            &cap_sock,
+            &["ask", "--session", "cap", "--yolo", &prompt],
+        );
+        assert!(
+            out.trim().starts_with("mbt-ok-"),
+            "unexpected capped reply: {out:?}"
+        );
     }
     let cap_dir = cap_state.join("sessions/cap");
     let wal_len = fs::metadata(cap_dir.join("events.wal")).unwrap().len();
-    assert!(wal_len <= 4096, "MCODE_WAL_MAX_BYTES=4096 not enforced: {wal_len} B");
+    assert!(
+        wal_len <= 4096,
+        "MCODE_WAL_MAX_BYTES=4096 not enforced: {wal_len} B"
+    );
     assert!(
         !cap_dir.join("events.wal.tmp").exists(),
         "atomic compaction left a tmp WAL behind"
     );
     let after_cap = run_cli(&cli_bin, &cap_sock, &["sessions"]);
-    assert!(after_cap.contains("cap"), "session lost after compaction: {after_cap}");
+    assert!(
+        after_cap.contains("cap"),
+        "session lost after compaction: {after_cap}"
+    );
     dcap.sigterm();
 
     // 4. mcode-tg reconnects after daemon SIGKILL and keeps serving Telegram turns.
@@ -392,7 +481,15 @@ fn main() {
     let tg_state_s = tg_state.to_str().unwrap();
     let mut d_tg = DaemonChild::spawn(
         &daemon_bin,
-        &["--sock", tg_sock_s, "--state-dir", tg_state_s, "--base-url", &base_url, "--yolo"],
+        &[
+            "--sock",
+            tg_sock_s,
+            "--state-dir",
+            tg_state_s,
+            "--base-url",
+            &base_url,
+            "--yolo",
+        ],
     );
     wait_for_sock(&tg_sock, Duration::from_secs(3));
     let tg_api = format!("http://127.0.0.1:{tg_port}");
@@ -420,10 +517,14 @@ fn main() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    tg_fixture.lock().unwrap().updates.push_back(serde_json::json!({
-        "update_id": 1,
-        "message": {"from": {"id": 7}, "chat": {"id": 7}, "text": "ping-before-kill"}
-    }));
+    tg_fixture
+        .lock()
+        .unwrap()
+        .updates
+        .push_back(serde_json::json!({
+            "update_id": 1,
+            "message": {"from": {"id": 7}, "chat": {"id": 7}, "text": "ping-before-kill"}
+        }));
     let wait_reply = |min: usize| {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(8) {
@@ -432,10 +533,7 @@ fn main() {
                 .requests
                 .iter()
                 .filter(|(m, b)| {
-                    m == "sendMessage"
-                        && b["text"]
-                            .as_str()
-                            .is_some_and(|t| t.starts_with("mbt"))
+                    m == "sendMessage" && b["text"].as_str().is_some_and(|t| t.starts_with("mbt"))
                 })
                 .map(|(_, b)| b["text"].as_str().unwrap_or("").to_string())
                 .collect();
@@ -454,13 +552,25 @@ fn main() {
     drop(d_tg);
     let mut d_tg2 = DaemonChild::spawn(
         &daemon_bin,
-        &["--sock", tg_sock_s, "--state-dir", tg_state_s, "--base-url", &base_url, "--yolo"],
+        &[
+            "--sock",
+            tg_sock_s,
+            "--state-dir",
+            tg_state_s,
+            "--base-url",
+            &base_url,
+            "--yolo",
+        ],
     );
     wait_for_sock(&tg_sock, Duration::from_secs(3));
-    tg_fixture.lock().unwrap().updates.push_back(serde_json::json!({
-        "update_id": 2,
-        "message": {"from": {"id": 7}, "chat": {"id": 7}, "text": "ping-after-kill"}
-    }));
+    tg_fixture
+        .lock()
+        .unwrap()
+        .updates
+        .push_back(serde_json::json!({
+            "update_id": 2,
+            "message": {"from": {"id": 7}, "chat": {"id": 7}, "text": "ping-after-kill"}
+        }));
     let replies = wait_reply(2);
     assert_ne!(
         replies[1], first_reply,
@@ -471,8 +581,167 @@ fn main() {
     tg_stop.store(true, Ordering::Relaxed);
     let _ = tg_handle.join();
 
+    // 5. mcode-http <-> real mcode-daemon <-> mock OpenAI end-to-end (health, create, prompt, SSE, WAL).
+    let http_sock = tmp.join("http.sock");
+    let http_state = tmp.join("http-state");
+    let http_work = tmp.join("http-work");
+    fs::create_dir_all(&http_work).unwrap();
+    let http_sock_s = http_sock.to_str().unwrap();
+    let http_state_s = http_state.to_str().unwrap();
+    let http_work_s = http_work.to_str().unwrap();
+    let mut d_http = DaemonChild::spawn(
+        &daemon_bin,
+        &[
+            "--sock",
+            http_sock_s,
+            "--state-dir",
+            http_state_s,
+            "--base-url",
+            &base_url,
+            "--yolo",
+        ],
+    );
+    wait_for_sock(&http_sock, Duration::from_secs(3));
+
+    let http_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let http_bind = format!("127.0.0.1:{http_port}");
+    let mut http_srv = DaemonChild::spawn_with_env(
+        &http_bin,
+        &[
+            "--bind",
+            &http_bind,
+            "--sock",
+            http_sock_s,
+            "--state-dir",
+            http_state_s,
+            "--workdir",
+            http_work_s,
+        ],
+        &[("MCODE_HTTP_PASSWORD", "testpass")],
+    );
+    let auth_hdr = "Basic b3BlbmNvZGU6dGVzdHBhc3M=";
+    let http_call = |method: &str, path: &str, body: &str| -> (u16, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", http_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {http_bind}\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        if !body.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        let _ = s.read_to_string(&mut raw);
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|n| n.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, body_out.to_string())
+    };
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", http_port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            let req = format!(
+                "GET /global/health HTTP/1.1\r\nHost: {http_bind}\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n"
+            );
+            if s.write_all(req.as_bytes()).is_ok() {
+                let mut buf = String::new();
+                if s.read_to_string(&mut buf).is_ok() && buf.contains("\"healthy\":true") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "mcode-http did not pass /global/health"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let sse_stream = TcpStream::connect(("127.0.0.1", http_port)).unwrap();
+    sse_stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    write!(
+        &sse_stream,
+        "GET /api/event HTTP/1.1\r\nHost: {http_bind}\r\nAuthorization: {auth_hdr}\r\n\r\n"
+    )
+    .unwrap();
+    let mut sse_rd = BufReader::new(sse_stream);
+    let read_sse_needle = |rd: &mut BufReader<TcpStream>, needle: &str| -> String {
+        let mut acc = String::new();
+        let mut line = String::new();
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            line.clear();
+            match rd.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    acc.push_str(&line);
+                    if acc.contains(needle) {
+                        return acc;
+                    }
+                }
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => panic!("SSE read error: {e}"),
+            }
+        }
+        panic!("SSE stream missing {needle:?}; got:\n{acc}");
+    };
+    let _ = read_sse_needle(&mut sse_rd, "server.connected");
+
+    let (st, created_body) = http_call("POST", "/api/session", r#"{"title":"mbt-http"}"#);
+    assert_eq!(st, 200, "POST /api/session -> {created_body}");
+    let created_json: serde_json::Value = serde_json::from_str(&created_body).unwrap();
+    let http_ses_id = created_json["data"]["id"].as_str().unwrap().to_string();
+
+    let (st, prompt_body) = http_call(
+        "POST",
+        &format!("/api/session/{http_ses_id}/prompt"),
+        r#"{"text":"hello-http"}"#,
+    );
+    assert_eq!(st, 200, "POST /api/session/:id/prompt -> {prompt_body}");
+    let sse_ev = read_sse_needle(&mut sse_rd, "session.idle");
+    assert!(
+        sse_ev.contains("mbt-ok-"),
+        "SSE missing assistant reply: {sse_ev}"
+    );
+
+    let (st, hist_body) = http_call("GET", &format!("/api/session/{http_ses_id}/message"), "");
+    assert_eq!(st, 200, "GET /api/session/:id/message -> {hist_body}");
+    let hist_json: serde_json::Value = serde_json::from_str(&hist_body).unwrap();
+    let msgs = hist_json["data"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2, "expected 2 WAL messages: {hist_body}");
+    assert_eq!(msgs[0]["type"], "user");
+    assert_eq!(msgs[0]["text"], "hello-http");
+    assert_eq!(msgs[1]["type"], "assistant");
+    assert!(
+        msgs[1]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("mbt-ok-")),
+        "unexpected assistant WAL text: {hist_body}"
+    );
+    drop(sse_rd);
+    http_srv.sigterm();
+    d_http.sigterm();
+
     stop_srv.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
     let _ = fs::remove_dir_all(&tmp);
-    println!("TEAR_MBT_PASS: Phase 1 + Phase 2 + Phase 3 invariants verified");
+    println!("TEAR_MBT_PASS: Phase 1 + Phase 2 + Phase 3 + HTTP invariants verified");
 }

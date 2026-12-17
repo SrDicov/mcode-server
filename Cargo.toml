@@ -6,6 +6,7 @@ members = [
     "crates/mcode-cli",
     "crates/mcode-tg",
     "crates/mcode-shot",
+    "crates/mcode-http",
 ]
 
 [workspace.package]

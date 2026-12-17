@@ -16,6 +16,7 @@ size-first, `panic = "abort"`, stripped.
 | `mcode-daemon` | daemon: reactor, sessions, tools, sandbox, media, TLS provider client |
 | `mcode-cli` | stdio `mcd/1` client (`ask`, `models`, `sessions`, `health`, `doctor`, `migrate`) |
 | `mcode-tg` | out-of-process Telegram adapter (`mcd/1` client) |
+| `mcode-http` | out-of-process OpenCode (`v1` + `v2`) HTTP/SSE adapter |
 | `mcode-shot` | screenshot helper (`grim`/`scrot`), memfd/`SCM_RIGHTS` delivery, cgroup cap |
 | `tear-mbt` | out-of-process model-behavior test (own `[workspace]`, not a root member) |
 
@@ -36,7 +37,7 @@ Release binaries are built by the measurement scripts (musl, nightly
 `build-std`, `panic=immediate-abort`):
 
 ```sh
-./scripts/measure_mem.sh      # daemon/cli/tg, runs MEMORY_GATES_PASS
+./scripts/measure_mem.sh      # daemon/cli/tg/http, runs MEMORY_GATES_PASS
 ./scripts/measure_shot.sh     # mcode-shot, runs MEMORY_SHOT_PASS
 ```
 
@@ -83,6 +84,20 @@ cargo run -p mcode-tg
 Optional: `TELEGRAM_API_BASE`, `TELEGRAM_POLL_TIMEOUT_S`. The adapter reads its
 config, then self-confines (Landlock read-only + seccomp no-exec) before
 polling. It never sees the provider API key.
+
+## HTTP / OpenCode API adapter
+
+Exposes both OpenCode API generations (`v1` root routes and `v2` `/api/*` routes)
+over plain HTTP/SSE for `opencode-mobile` and `opencode --server <url>`:
+
+```sh
+export MCODE_HTTP_PASSWORD=...   # optional on 127.0.0.1; mandatory on non-loopback binds
+cargo run -p mcode-http -- --bind 127.0.0.1:4096 --sock /tmp/mcode.sock --workdir "$PWD"
+```
+
+Reads `<state_dir>/sessions/*/events.wal` under Landlock read-only (`sessions/` only,
+never `<state_dir>/auth`) + seccomp no-exec; TLS belongs on Tailscale, SSH tunnel, or
+reverse proxy. Full endpoint table and caveats: `docs/opencode-compat.md`.
 
 ## Deploy
 

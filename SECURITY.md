@@ -46,6 +46,12 @@ This document states the trust boundaries and fail-closed guarantees of `mcode-d
    request ids, and typed parameters. Adapters never receive the provider API key or host environment.
    Telegram adapter access control is `TELEGRAM_ALLOWED_USERS` (no allow-all default; Phase 3).
 
+   **4b. HTTP adapter (`mcode-http`).** Out-of-process OpenCode (`v1` + `v2`) HTTP/SSE adapter. Fails closed on
+   non-loopback binds unless `MCODE_HTTP_PASSWORD` or `MCODE_HTTP_PASSWORD_FILE` (`0600`) is set; checks
+   HTTP Basic / `?auth_token` credentials via constant-time SHA-256 comparison, emitting `WWW-Authenticate`
+   only on missing or `navigate` `Sec-Fetch-Mode`. Self-confines after binding with seccomp (no exec) and
+   Landlock read-only strictly on `<state_dir>/sessions/` + Unix socket connect (never `<state_dir>/auth`).
+
 5. **Artifact IPC (`memfd_create` + `SCM_RIGHTS`).** Large artifacts (`> 16 KiB`) spill to `results/` and are
    passed as sealed memfds. Payloads are written with `write(2)` (never a live writable shared mapping) before
    sealing `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`. Both sender and receiver receive `EPERM`
@@ -71,6 +77,8 @@ This document states the trust boundaries and fail-closed guarantees of `mcode-d
   single-UID trust boundary.
 - **File-level edit locks:** `flock(.lock)` is per session, not per file. Concurrent writes are atomic and
   never corrupt a file, but two sessions editing the same file can lose updates.
+- **Remote HTTP TLS:** `mcode-http` speaks plain HTTP only; remote exposure requires Tailscale, an SSH
+  tunnel, or a local TLS-terminating reverse proxy in front of `127.0.0.1:4096`. See `docs/opencode-compat.md`.
 - **Unauthorized Telegram callbacks:** `callback_query` from a user outside `TELEGRAM_ALLOWED_USERS` is
   dropped without `answerCallbackQuery`. Telegram clients may show a spinner, but the bot makes no
   unauthenticated outbound API call that could be amplified.

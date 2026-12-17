@@ -12,7 +12,8 @@ table inet mcode {
     chain input {
         type filter hook input priority 0; policy drop;
         iif lo accept
-        # Management plane: Tailscale and SSH (adjust/remove to match host policy).
+        # Management plane (SSH/Tailscale) and remote OpenCode API access via
+        # `tailscale0` (direct `mcode-http` or a TLS reverse proxy in front of 127.0.0.1:4096).
         iifname "tailscale0" accept
         tcp dport 22 accept
         ct state established,related accept

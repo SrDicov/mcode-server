@@ -1,0 +1,15 @@
+[package]
+name = "mcode-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Out-of-process HTTP/SSE adapter exposing OpenCode API over mcd/1"
+
+[dependencies]
+mcode-core = { path = "../mcode-core" }
+libc = "0.2.191"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[lints]
+workspace = true

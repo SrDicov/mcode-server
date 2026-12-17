@@ -273,3 +273,8 @@ User chose to implement all four serious reservations instead of only documentin
 - Docs: `SECURITY.md`, `README.md`, `docs/telegram-bot-analysis.md` y
   `vendor/wa-rs/LOCAL_PATCHES.md` actualizados; loopbacks ahora afirman capability
   matrix de `hello` en los 3 adaptadores nuevos.
+- Cobertura: nuevo `crates/mcode-tg/tests/media.rs` ejercita de punta a punta
+  `getFile`/descarga Telegram → `media.ingest` (`SCM_RIGHTS`) → `turn.send` con
+  `media_ids`, y nota de voz → STT Whisper multipart → `turn.send` texto.
+- `mcode-wa`: fallback `@lid` → JID PN con `get_phone_number_from_lid`; licencias
+  MIT añadidas a `vendor/wa-rs-core` y `vendor/wa-rs-proto`.

@@ -1,15 +1,18 @@
 //! OpenAI-compatible HTTP/SSE turn driver built on `mcode-core::sse` (`IoSlot` zero-alloc scan)
 //! and `tls::UpstreamTransport`. Tool calls are assembled into `TurnStep::ToolCalls` for sandboxed execution in `reactor.rs`.
 
+use std::path::Path;
 use std::time::Instant;
 
 use mcode_core::json_scan::JsonStr;
 use mcode_core::mcd::ErrorCode;
+use mcode_core::model_caps::{mime_modality, model_caps};
 use mcode_core::sse::{ChatDelta, SseScanner, SseStep, scan_chat_chunk};
 use mcode_core::{MAX_TURN_BUF, Retry, Usage, retry_decision};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
+use crate::media::{MediaKind, MediaStore, extract_text};
 use crate::memory::IoSlot;
 use crate::session::{ToolCallMsg, TranscriptMsg};
 use crate::tls::{
@@ -32,18 +35,169 @@ struct WireToolCall<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum WireContent<'a> {
+    Text(&'a str),
+    Parts(Vec<WirePart>),
+}
+
+#[derive(Serialize)]
+struct WireImageUrl {
+    url: String,
+}
+
+#[derive(Serialize)]
+struct WireInputAudio {
+    data: String,
+    format: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum WirePart {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "image_url")]
+    ImageUrl { image_url: WireImageUrl },
+    #[serde(rename = "input_audio")]
+    InputAudio { input_audio: WireInputAudio },
+}
+
+#[derive(Serialize)]
 struct WireMessage<'a> {
     role: &'a str,
-    content: &'a str,
+    content: WireContent<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<WireToolCall<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<&'a str>,
 }
 
-fn messages_to_json(history: &[TranscriptMsg]) -> Result<Vec<u8>> {
-    let mut messages = Vec::with_capacity(history.len());
-    for m in history {
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn audio_format(mime: &str) -> Option<&'static str> {
+    match mime {
+        "audio/wav" => Some("wav"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/ogg" => Some("ogg"),
+        "audio/flac" => Some("flac"),
+        _ => None,
+    }
+}
+
+fn user_parts(
+    m: &TranscriptMsg,
+    model: &str,
+    mut media: Option<&mut MediaStore>,
+    workdir: &Path,
+) -> Result<Vec<WirePart>> {
+    let mut parts = Vec::with_capacity(1 + m.media.len());
+    if !m.content.is_empty() {
+        parts.push(WirePart::Text {
+            text: m.content.clone(),
+        });
+    }
+    let caps = model_caps(model);
+    for mr in &m.media {
+        let modality = mime_modality(&mr.mime).unwrap_or("unsupported");
+        let supported = caps.input.contains(&modality);
+        let label = mr.name.as_deref().unwrap_or("attachment");
+        if !supported {
+            parts.push(WirePart::Text {
+                text: format!(
+                    "[Attachment {label} ({}) omitted: model {model} does not support {modality} input]",
+                    mr.mime
+                ),
+            });
+            continue;
+        }
+        let Some(store) = media.as_deref_mut() else {
+            parts.push(WirePart::Text {
+                text: format!("[Attachment {label} ({}) unavailable]", mr.mime),
+            });
+            continue;
+        };
+        let fetched = match store.fetch(mr.id) {
+            Ok(v) => Some(v),
+            Err(e) if e.code() == ErrorCode::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let Some((bytes, meta)) = fetched else {
+            parts.push(WirePart::Text {
+                text: format!("[Attachment {label} ({}) expired or unavailable]", mr.mime),
+            });
+            continue;
+        };
+        if modality == "image" {
+            let url = format!("data:{};base64,{}", meta.mime, base64_encode(&bytes));
+            parts.push(WirePart::ImageUrl {
+                image_url: WireImageUrl { url },
+            });
+        } else if modality == "audio" {
+            let Some(format) = audio_format(meta.mime) else {
+                parts.push(WirePart::Text {
+                    text: format!(
+                        "[Attachment {label} ({}): unsupported audio format]",
+                        meta.mime
+                    ),
+                });
+                continue;
+            };
+            parts.push(WirePart::InputAudio {
+                input_audio: WireInputAudio {
+                    data: base64_encode(&bytes),
+                    format: format.to_string(),
+                },
+            });
+        } else if modality == "pdf" {
+            let text = extract_text(MediaKind::Pdf, &bytes, workdir)?;
+            let body = if text.trim().is_empty() {
+                format!("[Attached PDF {label}: no extractable text]")
+            } else {
+                format!("[Attached PDF {label}]\n{text}")
+            };
+            parts.push(WirePart::Text { text: body });
+        } else {
+            parts.push(WirePart::Text {
+                text: format!("[Attachment {label} ({}) unavailable]", meta.mime),
+            });
+        }
+    }
+    Ok(parts)
+}
+
+fn messages_to_json(
+    model: &str,
+    history: &[TranscriptMsg],
+    extra: Option<&TranscriptMsg>,
+    mut media: Option<&mut MediaStore>,
+    workdir: &Path,
+) -> Result<Vec<u8>> {
+    let iter = history.iter().chain(extra);
+    let mut messages = Vec::with_capacity(history.len() + usize::from(extra.is_some()));
+    for m in iter {
         let tool_calls = if m.tool_calls.is_empty() {
             None
         } else {
@@ -61,9 +215,14 @@ fn messages_to_json(history: &[TranscriptMsg]) -> Result<Vec<u8>> {
                     .collect(),
             )
         };
+        let content = if m.role == mcode_core::Role::User && !m.media.is_empty() {
+            WireContent::Parts(user_parts(m, model, media.as_deref_mut(), workdir)?)
+        } else {
+            WireContent::Text(&m.content)
+        };
         messages.push(WireMessage {
             role: m.role.as_str(),
-            content: &m.content,
+            content,
             tool_calls,
             tool_call_id: m.tool_call_id.as_deref(),
         });
@@ -75,16 +234,20 @@ fn messages_to_json(history: &[TranscriptMsg]) -> Result<Vec<u8>> {
 /// `reasoning_content` so prompt prefixes stay byte-identical across turns.
 #[cfg(test)]
 pub fn build_chat_json_body(model: &str, history: &[TranscriptMsg]) -> Result<Vec<u8>> {
-    build_chat_json_body_with_tools(model, history, None)
+    build_chat_json_body_with_media(model, history, None, None, None, Path::new("."))
 }
 
-/// Same as `build_chat_json_body`, optionally embedding the pre-rendered `tools` JSON array.
-pub fn build_chat_json_body_with_tools(
+/// Builds the JSON body, optionally appending `extra` (the not-yet-persisted user
+/// message) and resolving persisted media attachments through `media`.
+pub fn build_chat_json_body_with_media(
     model: &str,
     history: &[TranscriptMsg],
+    extra: Option<&TranscriptMsg>,
     tools_json: Option<&[u8]>,
+    media: Option<&mut MediaStore>,
+    workdir: &Path,
 ) -> Result<Vec<u8>> {
-    let msgs = messages_to_json(history)?;
+    let msgs = messages_to_json(model, history, extra, media, workdir)?;
     let model_json = serde_json::to_vec(model)?;
     let mut out = Vec::with_capacity(msgs.len() + model_json.len() + 512);
     out.extend_from_slice(b"{\"model\":");
@@ -99,15 +262,19 @@ pub fn build_chat_json_body_with_tools(
     Ok(out)
 }
 
-/// Builds the full HTTP/1.1 `POST` request with an optional pre-rendered `tools` array.
-pub fn build_chat_http_request_with_tools(
+/// Builds the full HTTP/1.1 `POST` request with media attachment resolution.
+#[allow(clippy::too_many_arguments)]
+pub fn build_chat_http_request_with_media(
     base: &BaseUrl,
     api_key: Option<&str>,
     model: &str,
     history: &[TranscriptMsg],
+    extra: Option<&TranscriptMsg>,
     tools_json: Option<&[u8]>,
+    media: Option<&mut MediaStore>,
+    workdir: &Path,
 ) -> Result<Vec<u8>> {
-    let body = build_chat_json_body_with_tools(model, history, tools_json)?;
+    let body = build_chat_json_body_with_media(model, history, extra, tools_json, media, workdir)?;
     let mut head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
         base.chat_path(),
@@ -743,6 +910,7 @@ mod tests {
                 seq: 1,
                 role: Role::User,
                 content: "2+2?".into(),
+                media: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             },
@@ -750,6 +918,7 @@ mod tests {
                 seq: 2,
                 role: Role::Assistant,
                 content: "4".into(),
+                media: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             },
@@ -757,6 +926,7 @@ mod tests {
                 seq: 3,
                 role: Role::User,
                 content: "and +1?".into(),
+                media: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             },
@@ -777,6 +947,7 @@ mod tests {
                 seq: 1,
                 role: Role::User,
                 content: "2+2?".into(),
+                media: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             },
@@ -784,6 +955,7 @@ mod tests {
                 seq: 2,
                 role: Role::Assistant,
                 content: String::from_utf8(drv.content_buf.clone()).unwrap(),
+                media: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             },
@@ -791,6 +963,7 @@ mod tests {
                 seq: 3,
                 role: Role::User,
                 content: "and +1?".into(),
+                media: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             },
@@ -799,6 +972,72 @@ mod tests {
         let b1 = build_chat_json_body("deepseek-reasoner", &history_with_plain).unwrap();
         let b2 = build_chat_json_body("deepseek-reasoner", &committed_from_reasoning_turn).unwrap();
         assert_eq!(b1, b2);
+    }
+
+    #[test]
+    fn user_media_renders_image_data_url_and_respects_model_caps() {
+        use crate::session::MediaRef;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcode-provider-media-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = MediaStore::new(dir.clone()).unwrap();
+        let png = b"\x89PNG\r\n\x1a\npayload";
+        let meta = store.insert_named(png, Some("photo.png")).unwrap();
+        let msg = TranscriptMsg {
+            seq: 1,
+            role: Role::User,
+            content: "look".into(),
+            media: vec![MediaRef {
+                id: meta.id,
+                mime: meta.mime.to_string(),
+                name: Some("photo.png".into()),
+                size: png.len() as u64,
+            }],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        let body = build_chat_json_body_with_media(
+            "deepseek-flash",
+            &[],
+            Some(&msg),
+            None,
+            Some(&mut store),
+            Path::new("."),
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(v["messages"][0]["content"][1]["type"], "image_url");
+        let url = v["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        assert!(
+            url.starts_with("data:image/png;base64,iVBORw0KGg"),
+            "unexpected data URL: {url}"
+        );
+
+        let body2 = build_chat_json_body_with_media(
+            "deepseek-v4-pro",
+            &[],
+            Some(&msg),
+            None,
+            Some(&mut store),
+            Path::new("."),
+        )
+        .unwrap();
+        let text = String::from_utf8(body2).unwrap();
+        assert!(
+            text.contains("omitted: model deepseek-v4-pro does not support image input"),
+            "{text}"
+        );
+        assert!(!text.contains("image_url"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

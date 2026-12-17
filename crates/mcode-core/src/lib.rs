@@ -14,6 +14,7 @@ pub mod caps;
 pub mod ir;
 pub mod json_scan;
 pub mod mcd;
+pub mod model_caps;
 pub mod slot;
 pub mod sse;
 pub mod wal;

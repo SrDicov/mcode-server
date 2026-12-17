@@ -1,6 +1,7 @@
 //! Typed OpenCode v1 & v2 DTOs and deterministic mapping to `mcd/1` names/IDs.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use mcode_core::mcd::is_valid_session_name;
 use serde::{Deserialize, Serialize};
@@ -140,6 +141,13 @@ pub struct McdTurnAcceptedResult {
 }
 
 #[derive(Deserialize)]
+pub struct McdMediaIngestResult {
+    pub media_id: u64,
+    pub mime: String,
+    pub size: u64,
+}
+
+#[derive(Deserialize)]
 pub struct McdSessionRemovedResult {
     pub removed: bool,
 }
@@ -271,6 +279,34 @@ pub struct V2PromptReq {
     pub text: String,
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
+    pub files: Vec<V2FileInput>,
+}
+
+#[derive(Default, Deserialize)]
+pub struct V2FileInput {
+    #[serde(default)]
+    pub uri: Option<String>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Present on `@file` context mentions sent by mobile; those are not attachments.
+    #[serde(default)]
+    pub mention: Option<serde::de::IgnoredAny>,
+}
+
+impl V2FileInput {
+    pub fn is_context_mention(&self) -> bool {
+        self.mention.is_some()
+            && !self.data.as_deref().is_some_and(|d| !d.trim().is_empty())
+            && !self
+                .uri
+                .as_deref()
+                .is_some_and(|u| u.trim().starts_with("data:"))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -291,6 +327,12 @@ pub struct V1PromptPartInput {
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
 }
 
 impl V1PromptReq {
@@ -313,6 +355,20 @@ impl V1PromptReq {
             }
         }
         out
+    }
+
+    pub fn extract_files(&self) -> Vec<V2FileInput> {
+        self.parts
+            .iter()
+            .filter(|p| p.kind == "file")
+            .map(|p| V2FileInput {
+                uri: p.url.clone(),
+                data: None,
+                mime: p.mime.clone(),
+                name: p.filename.clone(),
+                mention: None,
+            })
+            .collect()
     }
 }
 
@@ -569,6 +625,16 @@ pub struct V2SessionError {
     pub message: String,
 }
 
+#[derive(Clone, Serialize)]
+pub struct V2UserFile {
+    pub mime: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type")]
 pub enum V2Message {
@@ -577,6 +643,8 @@ pub enum V2Message {
         id: String,
         time: MsgTimeCreated,
         text: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        files: Vec<V2UserFile>,
     },
     #[serde(rename = "assistant")]
     Assistant {
@@ -593,6 +661,8 @@ pub enum V2Message {
 #[derive(Serialize)]
 pub struct V2InboxPayload {
     pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<V2UserFile>,
 }
 
 #[derive(Serialize)]
@@ -688,6 +758,18 @@ pub enum V1Part {
         call_id: String,
         tool: String,
         state: V1ToolState,
+    },
+    #[serde(rename = "file")]
+    File {
+        id: String,
+        #[serde(rename = "sessionID")]
+        session_id: String,
+        #[serde(rename = "messageID")]
+        message_id: String,
+        mime: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        url: String,
     },
 }
 
@@ -809,7 +891,28 @@ pub struct V2ConfigEntry<'a> {
     pub path: &'a str,
 }
 
-pub fn build_v2_messages(session_name: &str, wal: &[WalMessage]) -> Vec<V2Message> {
+fn hydrate_v2_files(media_dir: &Path, m: &WalMessage) -> Vec<V2UserFile> {
+    m.media
+        .iter()
+        .map(|media| V2UserFile {
+            mime: media.mime.clone(),
+            name: media
+                .name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| "Attachment".into()),
+            data: crate::attach::load_media_file(media_dir, media.id)
+                .map(|bytes| crate::attach::encode_base64(&bytes)),
+            bytes: Some(media.size),
+        })
+        .collect()
+}
+
+pub fn build_v2_messages(
+    session_name: &str,
+    wal: &[WalMessage],
+    media_dir: &Path,
+) -> Vec<V2Message> {
     let mut out = Vec::with_capacity(wal.len());
     for m in wal {
         let mid = msg_id(session_name, m.seq);
@@ -821,6 +924,7 @@ pub fn build_v2_messages(session_name: &str, wal: &[WalMessage]) -> Vec<V2Messag
                     completed: None,
                 },
                 text: m.content.clone(),
+                files: hydrate_v2_files(media_dir, m),
             }),
             WalRole::Assistant => {
                 let mut content = Vec::new();
@@ -894,6 +998,7 @@ pub fn build_v1_messages(
     session_name: &str,
     workdir: &str,
     wal: &[WalMessage],
+    media_dir: &Path,
 ) -> Vec<V1MessageWithParts> {
     let sid = session_name_to_id(session_name);
     let mut out = Vec::with_capacity(wal.len());
@@ -910,6 +1015,21 @@ pub fn build_v1_messages(
                     message_id: mid.clone(),
                     text: m.content.clone(),
                 });
+                for (i, media) in m.media.iter().enumerate() {
+                    let data = crate::attach::load_media_file(media_dir, media.id)
+                        .map(|bytes| crate::attach::encode_base64(&bytes));
+                    let url = data
+                        .map(|d| format!("data:{};base64,{d}", media.mime))
+                        .unwrap_or_default();
+                    parts.push(V1Part::File {
+                        id: format!("prt_{session_name}_{:08x}_f{i}", m.seq),
+                        session_id: sid.clone(),
+                        message_id: mid.clone(),
+                        mime: media.mime.clone(),
+                        filename: media.name.clone(),
+                        url,
+                    });
+                }
                 out.push(V1MessageWithParts {
                     info: V1MessageInfo::User {
                         id: mid,

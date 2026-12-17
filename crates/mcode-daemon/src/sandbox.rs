@@ -122,6 +122,7 @@ struct PathBeneathAttr {
 #[derive(Clone)]
 pub struct SandboxPlan {
     abi: u8,
+    disabled: bool,
     allow_net: bool,
     workdir: CString,
     ro_paths: Vec<CString>,
@@ -131,10 +132,16 @@ pub struct SandboxPlan {
 }
 
 impl SandboxPlan {
-    /// Ensures `$HOME/.cargo/.cache/.npm` exist before confining and resolves all C strings ahead of `fork()`.
+    /// Ensures `$HOME/.cargo/.cache/.npm` exist before confining and resolves all C strings ahead of
+    /// `fork()`. `MCODE_NO_SANDBOX=1` is an explicit unsafe opt-out that skips Landlock/seccomp.
     pub fn prepare(workdir: &Path, allow_net: bool) -> Result<Self> {
+        let disabled = std::env::var("MCODE_NO_SANDBOX").is_ok_and(|v| v == "1");
+        Self::prepare_inner(workdir, allow_net, disabled)
+    }
+
+    fn prepare_inner(workdir: &Path, allow_net: bool, disabled: bool) -> Result<Self> {
         let abi = query_landlock_abi();
-        if abi < 1 {
+        if !disabled && abi < 1 {
             return Err(Error::Mcd(
                 ErrorCode::PermissionDenied,
                 "kernel Landlock unavailable; failing closed".into(),
@@ -175,6 +182,7 @@ impl SandboxPlan {
 
         Ok(Self {
             abi,
+            disabled,
             allow_net,
             workdir: wd_c,
             ro_paths,
@@ -203,6 +211,9 @@ impl SandboxPlan {
         // SAFETY: async-signal-safe POSIX `setpgid` in post-fork child.
         if unsafe { libc::setpgid(0, 0) } != 0 {
             fail_closed_126(b"sandbox: setpgid failed\n");
+        }
+        if self.disabled {
+            return Ok(());
         }
         // SAFETY: async-signal-safe `prctl(PR_SET_NO_NEW_PRIVS)`.
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
@@ -760,6 +771,47 @@ mod tests {
         let cg = ChildCgroup::try_attach(child.id()).expect("delegated cgroup should attach");
         assert!(cg.kill_tree());
         let _ = child.wait();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn no_sandbox_opt_out_skips_confinement_and_keeps_pgid() {
+        let _g = SANDBOX_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("mcode_sb_off_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let work = base.join("work");
+        let outside = base.join("outside");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let plan = SandboxPlan::prepare_inner(&work, false, true).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "touch ../outside/pwn; printf '%s %s' $$ $(cut -d' ' -f5 /proc/$$/stat)",
+        ])
+        .current_dir(&work)
+        .stdin(Stdio::null());
+        // SAFETY: `pre_exec` runs allocation-free `SandboxPlan::confine_child_in_pre_exec`.
+        unsafe {
+            cmd.pre_exec(move || plan.confine_child_in_pre_exec());
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            outside.join("pwn").exists(),
+            "disabled sandbox still blocked outside write"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut parts = stdout.split_whitespace();
+        assert_eq!(
+            parts.next(),
+            parts.next(),
+            "child not in its own process group"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -8,7 +8,8 @@ Build static musl binaries (x86_64 host shown):
 RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort" \
   cargo +nightly -Zunstable-options -Z build-std=std,panic_abort \
   build --release --target x86_64-unknown-linux-musl \
-  -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot -p mcode-http
+  -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot -p mcode-http \
+  -p mcode-wa -p mcode-wa-cloud -p mcode-tg-user
 ```
 
 For aarch64 use the bundled `scripts/zigcc-aarch64.sh` linker wrapper (see
@@ -34,6 +35,21 @@ TELEGRAM_BOT_TOKEN=...
 TELEGRAM_ALLOWED_USERS=123456789
 # /etc/mcode/mcode-http.env (optional on loopback; required if binding non-loopback)
 MCODE_HTTP_PASSWORD=...
+# /etc/mcode/mcode-wa.env
+WA_ALLOWED_JIDS=5491112345678
+MCODE_WA_DB=/var/lib/mcode/wa/session.db
+# /etc/mcode/mcode-wa-cloud.env (behind Tailscale Funnel/Cloudflare Tunnel or TLS proxy)
+META_VERIFY_TOKEN=...
+META_APP_SECRET=...
+META_ACCESS_TOKEN=...
+META_PHONE_NUMBER_ID=...
+WA_CLOUD_ALLOWED_NUMBERS=5491112345678
+MCODE_WA_CLOUD_BIND=127.0.0.1:4097
+# /etc/mcode/mcode-tg-user.env (first run also TG_USER_PHONE/TG_USER_LOGIN_CODE/TG_USER_PASSWORD)
+TG_USER_API_ID=...
+TG_USER_API_HASH=...
+TG_USER_ALLOWED_PEERS=123456789
+TG_USER_SESSION=/var/lib/mcode/tg-user/session.db
 ```
 
 ## systemd units
@@ -42,14 +58,46 @@ MCODE_HTTP_PASSWORD=...
 sudo install -m 0644 deploy/systemd/mcode-daemon.service /etc/systemd/system/
 sudo install -m 0644 deploy/systemd/mcode-tg.service /etc/systemd/system/
 sudo install -m 0644 deploy/systemd/mcode-http.service /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/mcode-wa.service /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/mcode-wa-cloud.service /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/mcode-tg-user.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now mcode-daemon mcode-tg mcode-http
+sudo systemctl enable --now mcode-daemon mcode-tg mcode-http mcode-wa mcode-wa-cloud mcode-tg-user
 ```
+
+### Void Linux + per-user runit (host used here)
+
+Templates under `deploy/runit/` follow `~/.local/share/mcode/service/<svc>/run`
+and read `~/.config/mcode/{tg,wa,wa-cloud,tg-user}.env`; install a service only
+after creating its env file (`0600`):
+
+```sh
+install -d -m 0700 ~/.local/share/mcode/service
+for svc in mcode-tg mcode-wa mcode-wa-cloud mcode-tg-user; do
+  install -d -m 0755 ~/.local/share/mcode/service/$svc
+  install -m 0755 deploy/runit/${svc#mcode-}.run ~/.local/share/mcode/service/$svc/run
+done
+# start/restart the supervision tree (mcode-up starts daemon/http; add new svcs):
+sv up ~/.local/share/mcode/service/mcode-tg ~/.local/share/mcode/service/mcode-wa \
+  ~/.local/share/mcode/service/mcode-wa-cloud ~/.local/share/mcode/service/mcode-tg-user
+```
+
+First WhatsApp run: `tail -f ~/.local/state/mcode/wa.log` and scan the QR with
+WhatsApp Linked Devices. First Telegram userbot run: run once interactively with
+`TG_USER_PHONE`/`TG_USER_LOGIN_CODE` (and optional `TG_USER_PASSWORD`) so the
+MTProto session file is created; after that runit can supervise it. WhatsApp
+Cloud API requires a public HTTPS webhook in front of `127.0.0.1:4097` (for
+example `tailscale funnel 4097`); the process never exposes the port itself.
+`mcode-wa`, `mcode-wa-cloud` and `mcode-tg-user` are optional and independent;
+never run two adapters against the same Telegram/WhatsApp account.
 
 `mcode-daemon.service` uses `MemoryMax=512M` (the daemon cgroup includes its tool
 children), `mcode-tg.service` uses `MemoryMax=8M`, and `mcode-http.service` uses
 `MemoryMax=64M` for active WAL/SSE burst headroom (`http_idle` stays `<= 8 MiB` in
-`measure_mem.sh`). All use `Restart=always`, `NoNewPrivileges=yes`, strict
+`measure_mem.sh`). `mcode-wa.service` uses `MemoryMax=32M` (its measured QR
+bootstrap is ~6.4 MiB and paired session is expected 15–30 MiB; see `BENCH.md`),
+`mcode-wa-cloud.service` uses `MemoryMax=8M`, and `mcode-tg-user.service` uses
+`MemoryMax=16M`. All use `Restart=always`, `NoNewPrivileges=yes`, strict
 filesystem protection and an `AF_UNIX/AF_INET/AF_INET6`-only socket family filter.
 `mcode-http` binds `127.0.0.1:4096` by default; runtime state lives in
 `/var/lib/mcode` and the control socket is `/run/mcode/control.sock` (`mcd/1` NDJSON).

@@ -15,7 +15,10 @@ size-first, `panic = "abort"`, stripped.
 | `mcode-core` | `#![no_std]`, zero runtime deps: `mcd/1` codecs, POD slabs, WAL codec, SSE scanner |
 | `mcode-daemon` | daemon: reactor, sessions, tools, sandbox, media, TLS provider client |
 | `mcode-cli` | stdio `mcd/1` client (`ask`, `models`, `sessions`, `health`, `doctor`, `migrate`) |
-| `mcode-tg` | out-of-process Telegram adapter (`mcd/1` client) |
+| `mcode-tg` | out-of-process Telegram bot adapter (`mcd/1` client; commands, media, STT voice, inline permissions) |
+| `mcode-wa` | out-of-process WhatsApp Web/userbot adapter (`wa-rs` 0.2, QR pairing, SQLite session) |
+| `mcode-wa-cloud` | out-of-process WhatsApp Cloud API webhook adapter (HMAC-SHA256, Graph API) |
+| `mcode-tg-user` | out-of-process Telegram userbot adapter (MTProto via `grammers`, text baseline) |
 | `mcode-http` | out-of-process OpenCode (`v1` + `v2`) HTTP/SSE adapter |
 | `mcode-shot` | screenshot helper (`grim`/`scrot`), memfd/`SCM_RIGHTS` delivery, cgroup cap |
 | `tear-mbt` | out-of-process model-behavior test (own `[workspace]`, not a root member) |
@@ -57,6 +60,10 @@ cargo run -p mcode-daemon -- --sock /tmp/mcode.sock --workdir "$PWD"
 - Provider defaults: `https://api.deepseek.com`, model `deepseek-chat`, effort
   `medium` (`--base-url`, `--model`, `--effort`, or `MCODE_BASE_URL`,
   `MCODE_MODEL`, `MCODE_EFFORT`).
+- Official models (`MCODE_OFFICIAL_MODELS`, default `deepseek-flash,deepseek-v4-pro`)
+  route directly to `MCODE_OFFICIAL_BASE_URL` (`https://api.deepseek.com`) when
+  `MCODE_OFFICIAL_API_KEY` / `DEEPSEEK_API_KEY` or `~/.mcode/auth.deepseek` (`0600`)
+  is set, or `~/.mcode/auth` holds a key distinct from `MCODE_API_KEY`.
 - Config: `MCODE_CONFIG` (non-empty) disables the project overlay; otherwise
   `$XDG_CONFIG_HOME/mcode/config.json` or `~/.config/mcode/config.json`.
   `<workdir>/.mcode/config.json` is untrusted: only `permissions` and
@@ -71,6 +78,7 @@ mcode-cli --sock /tmp/mcode.sock migrate --from ~/.clarkode --to ~/.mcode
 ```
 
 `ask` fails closed without a TTY unless `--yolo`.
+`MCODE_NO_SANDBOX=1` explicitly disables the tool-child Landlock/seccomp sandbox (unsafe; see `SECURITY.md`).
 
 ## Telegram adapter
 
@@ -81,9 +89,70 @@ export MCODE_SOCK=/tmp/mcode.sock                 # default: MCODE_SOCK, /run/mc
 cargo run -p mcode-tg
 ```
 
-Optional: `TELEGRAM_API_BASE`, `TELEGRAM_POLL_TIMEOUT_S`. The adapter reads its
+Optional: `TELEGRAM_API_BASE`, `TELEGRAM_POLL_TIMEOUT_S`, `STT_API_URL`,
+`STT_API_KEY`, `STT_MODEL`, `STT_REQUEST_FORMAT` (`multipart`|`json`),
+`STT_LANGUAGE`. Commands: `/sessions`, `/session`, `/new`, `/abort`, `/rename`,
+`/model`, `/plan`, `/build`, `/help`; photos/PDF/audio use `media.ingest` and
+voice notes use the configured Whisper-compatible STT. The adapter reads its
 config, then self-confines (Landlock read-only + seccomp no-exec) before
 polling. It never sees the provider API key.
+
+## WhatsApp Web adapter (`mcode-wa`)
+
+```sh
+export WA_ALLOWED_JIDS=5491112345678   # mandatory comma list or explicit *
+export MCODE_WA_DB="$HOME/.mcode/wa/session.db"
+cargo run -p mcode-wa
+```
+
+First run prints a terminal QR on stderr (`qrencode` not required); scan it with
+WhatsApp > Linked devices. Session persists in `MCODE_WA_DB`; text, image, PDF,
+audio/media attachments use `media.ingest` over `SCM_RIGHTS`. Incoming messages
+from groups or non-allowed senders are ignored. Text commands `/allow <id>`,
+`/always <id>`, `/deny <id>`, `/cancel` handle permissions/cancel.
+
+## WhatsApp Cloud API adapter (`mcode-wa-cloud`)
+
+Requires a public HTTPS webhook (Tailscale Funnel, Cloudflare Tunnel or reverse
+proxy with TLS) forwarding to the local bind; the process itself only listens on
+loopback by default:
+
+```sh
+export META_VERIFY_TOKEN=...
+export META_APP_SECRET=...
+export META_ACCESS_TOKEN=...
+export META_PHONE_NUMBER_ID=...
+export WA_CLOUD_ALLOWED_NUMBERS=5491112345678   # mandatory comma list or explicit *
+export MCODE_WA_CLOUD_BIND=127.0.0.1:4097
+cargo run -p mcode-wa-cloud
+```
+
+Webhook `GET /webhook` answers Meta verification; `POST /webhook` requires a
+valid `X-Hub-Signature-256: sha256=...` HMAC-SHA256 over the raw body. Replies go
+through Graph API `/{phone_number_id}/messages` (v20.0 by default,
+`META_GRAPH_BASE`/`META_API_VERSION` overridable). Cloud text is limited to
+4096 chars; attachments are downloaded via Graph media endpoints and bridged
+with `media.ingest`.
+
+## Telegram userbot (`mcode-tg-user`)
+
+MTProto userbot via `grammers` 0.12 (text baseline), separate process so
+`grammers`/libsql/tokio stay out of the daemon:
+
+```sh
+export TG_USER_API_ID=...        # my.telegram.org
+export TG_USER_API_HASH=...
+export TG_USER_ALLOWED_PEERS=123456789   # mandatory Telegram user ids or *
+export TG_USER_SESSION="$HOME/.mcode/tg-user/session.db"
+export TG_USER_PHONE=+...        # first login only (or interactive prompt)
+export TG_USER_LOGIN_CODE=...    # first login only; 2FA: TG_USER_PASSWORD
+cargo run -p mcode-tg-user
+```
+
+Only private chats from allowed user ids are forwarded; groups are ignored.
+Inline bot keyboards are not part of userbot; permissions use the same text
+commands (`/allow`, `/always`, `/deny`, `/cancel`). `--mock-stdio` runs the
+mcd/1 bridge without MTProto for loopback tests.
 
 ## HTTP / OpenCode API adapter
 
@@ -96,9 +165,11 @@ export MCODE_HTTP_PASSWORD=...   # optional on 127.0.0.1; mandatory on non-loopb
 cargo run -p mcode-http -- --bind 127.0.0.1:4096 --sock /tmp/mcode.sock --workdir "$PWD"
 ```
 
-Reads `<state_dir>/sessions/*/events.wal` under Landlock read-only (`sessions/` only,
-never `<state_dir>/auth`) + seccomp no-exec; TLS belongs on Tailscale, SSH tunnel, or
-reverse proxy. Full endpoint table and caveats: `docs/opencode-compat.md`.
+Reads `<state_dir>/sessions/*/events.wal` and `<state_dir>/media/*.bin` under Landlock
+read-only (`sessions/` and `media/` only, never `<state_dir>/auth`) + seccomp no-exec;
+prompt attachments (`files` data URLs, max 8 × 16 MiB) are forwarded to the daemon as
+sealed memfds. TLS belongs on Tailscale, SSH tunnel, or reverse proxy. Full endpoint
+table and caveats: `docs/opencode-compat.md`.
 
 ## Deploy
 

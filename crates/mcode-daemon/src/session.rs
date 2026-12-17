@@ -20,6 +20,8 @@ use crate::wal_io::{WAL_MIGRATING_TMP, WalWriter, replay_wal};
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
 pub const REASONER_MODEL: &str = "deepseek-reasoner";
+pub const DEFAULT_OFFICIAL_BASE_URL: &str = "https://api.deepseek.com";
+pub const DEFAULT_OFFICIAL_MODELS: &str = "deepseek-flash,deepseek-v4-pro";
 pub const DEFAULT_EFFORT: &str = "medium";
 const MAX_SESSIONS: usize = 32;
 
@@ -28,6 +30,17 @@ const MAX_SESSIONS: usize = 32;
 pub struct QueuedTurn {
     pub turn_id: u64,
     pub prompt: String,
+    pub media: Vec<MediaRef>,
+}
+
+/// Persisted attachment reference attached to a user transcript message.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaRef {
+    pub id: u64,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub size: u64,
 }
 
 /// One assistant tool invocation persisted in the transcript.
@@ -45,6 +58,7 @@ pub struct TranscriptMsg {
     pub seq: u32,
     pub role: Role,
     pub content: String,
+    pub media: Vec<MediaRef>,
     pub tool_calls: Vec<ToolCallMsg>,
     pub tool_call_id: Option<String>,
 }
@@ -54,6 +68,8 @@ struct WalMsgPayload<'a> {
     seq: u32,
     role: &'a str,
     content: &'a str,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    media: Vec<MediaRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<ToolCallMsg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,6 +83,8 @@ struct WalMsgOwned {
     role: String,
     #[serde(default)]
     content: String,
+    #[serde(default)]
+    media: Vec<MediaRef>,
     #[serde(default)]
     tool_calls: Vec<ToolCallMsg>,
     #[serde(default)]
@@ -169,8 +187,33 @@ pub fn resolve_api_key(state_dir: &Path) -> Result<Option<String>> {
             }
         }
     }
-    let auth_path = state_dir.join("auth");
-    let Ok(meta) = fs::metadata(&auth_path) else {
+    read_auth_file(&state_dir.join("auth"))
+}
+
+/// Resolves the optional official DeepSeek key from env (`MCODE_OFFICIAL_API_KEY`,
+/// then `DEEPSEEK_API_KEY`), `~/.mcode/auth.deepseek`, or `~/.mcode/auth` when
+/// its key differs from the relay key (`main_key`).
+pub fn resolve_official_api_key(
+    state_dir: &Path,
+    main_key: Option<&str>,
+) -> Result<Option<String>> {
+    for var in ["MCODE_OFFICIAL_API_KEY", "DEEPSEEK_API_KEY"] {
+        if let Ok(v) = std::env::var(var) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+    }
+    if let Some(key) = read_auth_file(&state_dir.join("auth.deepseek"))? {
+        return Ok(Some(key));
+    }
+    let auth_key = read_auth_file(&state_dir.join("auth"))?;
+    Ok(auth_key.filter(|k| Some(k.as_str()) != main_key))
+}
+
+fn read_auth_file(auth_path: &Path) -> Result<Option<String>> {
+    let Ok(meta) = fs::metadata(auth_path) else {
         return Ok(None);
     };
     #[cfg(unix)]
@@ -187,7 +230,7 @@ pub fn resolve_api_key(state_dir: &Path) -> Result<Option<String>> {
             ));
         }
     }
-    let raw = fs::read_to_string(&auth_path)?;
+    let raw = fs::read_to_string(auth_path)?;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -358,6 +401,7 @@ impl ActiveSession {
                             seq,
                             role,
                             content: m.content,
+                            media: m.media,
                             tool_calls: m.tool_calls,
                             tool_call_id: m.tool_call_id,
                         });
@@ -407,6 +451,7 @@ impl ActiveSession {
                     seq: m.seq,
                     role: m.role.as_str(),
                     content: &m.content,
+                    media: m.media.clone(),
                     tool_calls: m.tool_calls.clone(),
                     tool_call_id: m.tool_call_id.as_deref(),
                 })?);
@@ -430,6 +475,7 @@ impl ActiveSession {
         &mut self,
         turn_id: u64,
         prompt: &str,
+        media: &[MediaRef],
         wal_max_bytes: u64,
     ) -> Result<u32> {
         let seq = self.next_seq;
@@ -439,6 +485,7 @@ impl ActiveSession {
             seq,
             role: Role::User.as_str(),
             content: prompt,
+            media: media.to_vec(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         })?;
@@ -451,6 +498,7 @@ impl ActiveSession {
             seq,
             role: Role::User,
             content: prompt.to_string(),
+            media: media.to_vec(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         });
@@ -472,6 +520,7 @@ impl ActiveSession {
             seq,
             role: Role::Assistant.as_str(),
             content: &content,
+            media: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         })?;
@@ -482,6 +531,7 @@ impl ActiveSession {
             seq,
             role: Role::Assistant,
             content,
+            media: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         });
@@ -524,6 +574,7 @@ impl ActiveSession {
             seq,
             role: Role::Assistant.as_str(),
             content: &content,
+            media: Vec::new(),
             tool_calls: tool_calls.clone(),
             tool_call_id: None,
         })?;
@@ -534,6 +585,7 @@ impl ActiveSession {
             seq,
             role: Role::Assistant,
             content,
+            media: Vec::new(),
             tool_calls,
             tool_call_id: None,
         });
@@ -553,6 +605,7 @@ impl ActiveSession {
             seq,
             role: Role::Tool.as_str(),
             content: &content,
+            media: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(&tool_call_id),
         })?;
@@ -563,6 +616,7 @@ impl ActiveSession {
             seq,
             role: Role::Tool,
             content,
+            media: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id),
         });
@@ -1000,6 +1054,44 @@ mod tests {
     }
 
     #[test]
+    fn official_key_falls_back_to_auth_file_only_when_distinct_from_relay_key() {
+        if std::env::var_os("MCODE_OFFICIAL_API_KEY").is_some()
+            || std::env::var_os("DEEPSEEK_API_KEY").is_some()
+        {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_state_dir("official_key");
+        fs::create_dir_all(&root).unwrap();
+        let auth = root.join("auth");
+        fs::write(&auth, "MCODE_API_KEY=sk-official\n").unwrap();
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            resolve_official_api_key(&root, Some("relay-key"))
+                .unwrap()
+                .as_deref(),
+            Some("sk-official")
+        );
+        assert_eq!(
+            resolve_official_api_key(&root, Some("sk-official")).unwrap(),
+            None
+        );
+        fs::write(root.join("auth.deepseek"), "sk-override\n").unwrap();
+        fs::set_permissions(
+            root.join("auth.deepseek"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_official_api_key(&root, Some("sk-override"))
+                .unwrap()
+                .as_deref(),
+            Some("sk-override")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn flock_rejects_second_lock_and_wal_persists_model_set() {
         let root = temp_state_dir("flock_model");
         let mut mgr = SessionManager::new(
@@ -1021,7 +1113,7 @@ mod tests {
             .unwrap();
         let turn_id = mgr.next_turn_id();
         mgr.sessions[idx]
-            .begin_user_turn(turn_id, "hello", mgr.wal_max_bytes)
+            .begin_user_turn(turn_id, "hello", &[], mgr.wal_max_bytes)
             .unwrap();
         mgr.sessions[idx]
             .commit_assistant_turn(
@@ -1066,7 +1158,7 @@ mod tests {
             let tid = mgr.next_turn_id();
             let prompt = format!("question {i} {}", "x".repeat(80));
             mgr.sessions[idx]
-                .begin_user_turn(tid, &prompt, mgr.wal_max_bytes)
+                .begin_user_turn(tid, &prompt, &[], mgr.wal_max_bytes)
                 .unwrap();
             mgr.sessions[idx]
                 .commit_assistant_turn("ok".to_string(), &Usage::default(), 10, mgr.wal_max_bytes)

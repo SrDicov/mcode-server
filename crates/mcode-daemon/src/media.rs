@@ -3,6 +3,7 @@
 //! Blobs are validated by magic bytes and size, stored under the daemon state dir,
 //! and handed to `mcd/1` clients as sealed `memfd`s over `SCM_RIGHTS`.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -220,6 +221,8 @@ pub struct MediaStore {
     dir: PathBuf,
     next_id: u64,
     entries: Vec<MediaMeta>,
+    /// Client-provided display names for freshly ingested blobs (persisted into WAL on turn.send).
+    names: HashMap<u64, String>,
     max_total_bytes: u64,
     ttl_ms: u64,
 }
@@ -269,6 +272,7 @@ impl MediaStore {
             dir,
             next_id,
             entries: Vec::new(),
+            names: HashMap::new(),
             max_total_bytes,
             ttl_ms,
         })
@@ -312,6 +316,7 @@ impl MediaStore {
                         let _ = fs::remove_file(self.dir.join(format!("{stem}.sha256")));
                         if let Ok(id) = stem.parse::<u64>() {
                             self.entries.retain(|m| m.id != id);
+                            self.names.remove(&id);
                         }
                         continue;
                     }
@@ -357,7 +362,13 @@ impl MediaStore {
     }
 
     /// Validates and persists a media blob; returns metadata only.
+    #[cfg(test)]
     pub fn insert(&mut self, bytes: &[u8]) -> Result<MediaMeta> {
+        self.insert_named(bytes, None)
+    }
+
+    /// Same as `insert`, optionally recording a bounded display name for `turn.send`.
+    pub fn insert_named(&mut self, bytes: &[u8], name: Option<&str>) -> Result<MediaMeta> {
         let info = validate_media(bytes)?;
         self.ensure_dir()?;
         let used = self.sweep_expired(now_ms())?;
@@ -422,7 +433,18 @@ impl MediaStore {
         };
         self.next_id = self.next_id.saturating_add(1);
         self.entries.push(meta);
+        if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty())
+            && n.len() <= 255
+        {
+            self.names.insert(id, n.to_string());
+        }
         Ok(meta)
+    }
+
+    /// Returns the display name recorded for `media_id`, if any.
+    #[must_use]
+    pub fn name_of(&self, media_id: u64) -> Option<String> {
+        self.names.get(&media_id).cloned()
     }
 
     /// Returns a previously ingested blob and its metadata.
@@ -455,6 +477,7 @@ impl MediaStore {
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(self.dir.join(format!("{media_id}.sha256")));
             self.entries.retain(|m| m.id != media_id);
+            self.names.remove(&media_id);
             return Err(Error::Mcd(
                 ErrorCode::NotFound,
                 format!("no such media_id {media_id}"),
@@ -865,6 +888,27 @@ mod tests {
             b"\x89PNG\r\n\x1a\npayload"
         );
         assert_eq!(second.fetch(999).unwrap_err().code(), ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn media_store_records_bounded_display_names() {
+        let wd = tmp_workdir();
+        let mut store = MediaStore::new(wd.join("media")).unwrap();
+        let a = store
+            .insert_named(b"\x89PNG\r\n\x1a\npayload", Some("  photo.png  "))
+            .unwrap();
+        assert_eq!(store.name_of(a.id).as_deref(), Some("photo.png"));
+
+        let b = store
+            .insert_named(b"\x89PNG\r\n\x1a\npayload", Some("   "))
+            .unwrap();
+        assert_eq!(store.name_of(b.id), None);
+
+        let long = "x".repeat(256);
+        let c = store
+            .insert_named(b"\x89PNG\r\n\x1a\npayload", Some(&long))
+            .unwrap();
+        assert_eq!(store.name_of(c.id), None);
     }
 
     #[test]

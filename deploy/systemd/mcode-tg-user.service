@@ -1,0 +1,48 @@
+[Unit]
+Description=M-Code Telegram userbot adapter (MTProto via grammers, out-of-process mcd/1 client)
+After=network-online.target mcode-daemon.service
+Wants=network-online.target mcode-daemon.service
+
+[Service]
+Type=simple
+User=mcode
+Group=mcode
+EnvironmentFile=/etc/mcode/mcode-tg-user.env
+Environment=MCODE_SOCK=/run/mcode/control.sock
+Environment=MCODE_STATE_DIR=/var/lib/mcode
+ExecStart=/usr/local/bin/mcode-tg-user
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+UMask=0077
+
+# grammers/libsql/tokio isolated in this process; text baseline.
+MemoryMax=16M
+MemorySwapMax=0
+TasksMax=64
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+StateDirectory=mcode
+StateDirectoryMode=0700
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

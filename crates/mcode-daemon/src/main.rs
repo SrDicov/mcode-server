@@ -24,8 +24,9 @@ use crate::reactor::{
     DaemonConfig, DaemonReactor, create_shutdown_pipe, install_term_handlers, resolve_sock_path,
 };
 use crate::session::{
-    DEFAULT_BASE_URL, DEFAULT_EFFORT, DEFAULT_MODEL, is_valid_effort, is_valid_model_id,
-    resolve_api_key, state_root,
+    DEFAULT_BASE_URL, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_OFFICIAL_BASE_URL,
+    DEFAULT_OFFICIAL_MODELS, is_valid_effort, is_valid_model_id, resolve_api_key,
+    resolve_official_api_key, state_root,
 };
 use crate::tls::BaseUrl;
 
@@ -114,6 +115,17 @@ fn parse_args() -> Result<DaemonConfig> {
     let sock_path = resolve_sock_path(sock_override.as_deref(), standalone);
     let base_url = BaseUrl::parse(&base_url_raw)?;
     let api_key = resolve_api_key(&state_dir)?;
+    let official_base_url_raw = std::env::var("MCODE_OFFICIAL_BASE_URL")
+        .unwrap_or_else(|_| DEFAULT_OFFICIAL_BASE_URL.into());
+    let official_base_url = BaseUrl::parse(&official_base_url_raw)?;
+    let official_models: Vec<String> = std::env::var("MCODE_OFFICIAL_MODELS")
+        .unwrap_or_else(|_| DEFAULT_OFFICIAL_MODELS.into())
+        .split(',')
+        .map(str::trim)
+        .filter(|id| is_valid_model_id(id))
+        .map(str::to_string)
+        .collect();
+    let official_api_key = resolve_official_api_key(&state_dir, api_key.as_deref())?;
     let workdir = if let Some(p) = workdir_override {
         p.canonicalize()
             .map_err(|e| Error::Config(format!("invalid --workdir: {e}")))?
@@ -130,6 +142,9 @@ fn parse_args() -> Result<DaemonConfig> {
         default_model: model,
         default_effort: effort,
         api_key,
+        official_base_url,
+        official_api_key,
+        official_models,
         version: env!("CARGO_PKG_VERSION"),
         workdir,
     })

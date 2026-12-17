@@ -31,12 +31,21 @@ pub enum WalRole {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalMedia {
+    pub id: u64,
+    pub mime: String,
+    pub name: Option<String>,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalMessage {
     pub seq: u32,
     pub role: WalRole,
     pub ts_ms: u64,
     pub content: String,
     pub reasoning: String,
+    pub media: Vec<WalMedia>,
     pub tool_calls: Vec<WalToolCall>,
     pub model: String,
 }
@@ -67,9 +76,21 @@ struct WalMsgOwned {
     #[serde(default)]
     content: String,
     #[serde(default)]
+    media: Vec<WalMediaOwned>,
+    #[serde(default)]
     tool_calls: Vec<WalToolCallOwned>,
     #[serde(default)]
     tool_call_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WalMediaOwned {
+    id: u64,
+    mime: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    size: u64,
 }
 
 #[derive(Deserialize)]
@@ -240,12 +261,23 @@ fn read_wal_file(
                     next_seq = next_seq.max(seq) + 1;
                     match msg.role.as_str() {
                         "user" => {
+                            let media = msg
+                                .media
+                                .into_iter()
+                                .map(|m| WalMedia {
+                                    id: m.id,
+                                    mime: m.mime,
+                                    name: m.name,
+                                    size: m.size,
+                                })
+                                .collect();
                             out.messages.push(WalMessage {
                                 seq,
                                 role: WalRole::User,
                                 ts_ms: current_ts_ms,
                                 content: msg.content,
                                 reasoning: String::new(),
+                                media,
                                 tool_calls: Vec::new(),
                                 model: out.model.clone(),
                             });
@@ -268,6 +300,7 @@ fn read_wal_file(
                                 ts_ms: current_ts_ms,
                                 content: msg.content,
                                 reasoning: String::new(),
+                                media: Vec::new(),
                                 tool_calls,
                                 model: out.model.clone(),
                             });

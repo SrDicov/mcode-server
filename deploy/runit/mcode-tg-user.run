@@ -1,0 +1,15 @@
+#!/bin/sh
+# Per-user runit service for mcode-tg-user (MTProto userbot). Env: ~/.config/mcode/tg-user.env (0600).
+set -eu
+umask 077
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mcode/tg-user.env"
+[ -r "$CONF" ] || { echo "missing $CONF" >&2; exit 1; }
+set -a
+# shellcheck disable=SC1090
+. "$CONF"
+set +a
+RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/mcode"
+export MCODE_SOCK="${MCODE_SOCK:-$RUN_DIR/control.sock}"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/mcode"
+mkdir -p "$LOG_DIR"
+exec "$HOME/.local/bin/mcode-tg-user" >>"$LOG_DIR/tg-user.log" 2>&1

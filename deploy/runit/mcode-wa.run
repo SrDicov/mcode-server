@@ -1,0 +1,15 @@
+#!/bin/sh
+# Per-user runit service for mcode-wa (WhatsApp Web/wa-rs). Env: ~/.config/mcode/wa.env (0600).
+set -eu
+umask 077
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mcode/wa.env"
+[ -r "$CONF" ] || { echo "missing $CONF" >&2; exit 1; }
+set -a
+# shellcheck disable=SC1090
+. "$CONF"
+set +a
+RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/mcode"
+export MCODE_SOCK="${MCODE_SOCK:-$RUN_DIR/control.sock}"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/mcode"
+mkdir -p "$LOG_DIR"
+exec "$HOME/.local/bin/mcode-wa" >>"$LOG_DIR/wa.log" 2>&1

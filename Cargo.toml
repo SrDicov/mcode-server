@@ -7,7 +7,17 @@ members = [
     "crates/mcode-tg",
     "crates/mcode-shot",
     "crates/mcode-http",
+    "crates/mcode-wa",
+    "crates/mcode-wa-cloud",
+    "crates/mcode-tg-user",
 ]
+
+[patch.crates-io]
+# Patched wa-rs 0.2 from R-Chat vendor (ack errors, LID->PN, send ACK wait,
+# offline backlog drain, played receipts). See vendor/wa-rs/LOCAL_PATCHES.md.
+wa-rs = { path = "vendor/wa-rs" }
+wa-rs-core = { path = "vendor/wa-rs-core" }
+wa-rs-proto = { path = "vendor/wa-rs-proto" }
 
 [workspace.package]
 version = "0.1.0"

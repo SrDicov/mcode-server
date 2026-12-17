@@ -238,3 +238,25 @@ User chose to implement all four serious reservations instead of only documentin
 - HTTP (`crates/mcode-http/src/main.rs`): `RateLimiter` ventana deslizante por IP de peer, `MCODE_HTTP_RATE_LIMIT` (default `60` req/min), `429 Too Many Requests` + `Retry-After` (segundos), `GET /event|/global/event|/api/event` exentos. Test unitario `rate_limiter_slides_per_ip_and_reports_retry_after` + e2e `rate_limit_returns_429_retry_after_and_exempts_sse`.
 - Evidencia curl (instancia efímera `MCODE_HTTP_RATE_LIMIT=2` contra daemon real): req1 `200 OK`, req2 `200 OK`, req3 `429 Too Many Requests` + `Retry-After: 60` + `{"error":"Too Many Requests","message":"rate limit exceeded"}`.
 - Gates verdes: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo test --release -p mcode-core -- --ignored` (3 fuzzers), cross-checks `mcode-core` (`host`, `x86_64-unknown-none`, `aarch64-unknown-linux-musl`), `tear-mbt` → `TEAR_MBT_PASS`.
+
+## Checkpoint 2026-12-17 — Adaptadores Telegram + WhatsApp (Paso 0/1/2)
+
+- **Paso 0/1**: `docs/telegram-bot-analysis.md` y `docs/whatsapp-rchat-analysis.md`; diseño
+  confirmado por usuario: paridad núcleo + adjuntos/voz en `mcode-tg`, WhatsApp Cloud API con
+  túnel, evaluar/implementar MTProto userbot, aceptar `wa-rs` (techo 32 MiB).
+- **mcode-tg extendido**: `/sessions`, `/new`, `/abort`, `/rename`, `/model`, `/plan`/`/build`,
+  stale-update >60 s, permisos con cierre visual, fotos/documentos/audio vía `media.ingest`
+  (`SCM_RIGHTS`), voz vía STT Whisper-compatible, archivos de texto inyectados al prompt.
+- **mcode-wa**: proceso separado con `wa-rs` 0.2 vendorizado/parcheado (copiado del vendor de
+  R-Chat en solo lectura), QR en terminal, SQLite de sesión, `WA_ALLOWED_JIDS`, texto/adjuntos,
+  comandos de permisos/cancel, `--mock-stdio` para loopback.
+- **mcode-wa-cloud**: webhook `GET/POST /webhook`, HMAC-SHA256 obligatorio, verificación Meta,
+  descarga Graph media → `media.ingest`, respuestas Graph API, allowlist, comandos de permisos.
+- **mcode-tg-user**: userbot MTProto con `grammers` 0.12, sesión SQLite, login interactivo/env,
+  texto + permisos/cancel por comandos, allowlist de peers, `--mock-stdio` para loopback.
+- **Evidencia**: tests unitarios + loopback en las 4 adaptaciones (`mcode-tg`, `mcode-wa`,
+  `mcode-wa-cloud`, `mcode-tg-user`); `cargo fmt --check`, `clippy -D warnings`,
+  `cargo test --workspace`, `tear-mbt`; mediciones en `BENCH.md` §7 y gates nuevos en
+  `scripts/measure_mem.sh`. Deploy runit en `deploy/runit/` + systemd templates y README.
+- **Pendiente**: prueba física con credenciales reales de Telegram userbot/Cloud API; MBT de
+  WhatsApp real con QR emparejado (requiere teléfono); revisión de reviewer/mem-auditor al cierre.

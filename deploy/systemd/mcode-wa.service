@@ -1,0 +1,49 @@
+[Unit]
+Description=M-Code WhatsApp Web adapter (wa-rs, out-of-process mcd/1 client)
+After=network-online.target mcode-daemon.service
+Wants=network-online.target mcode-daemon.service
+
+[Service]
+Type=simple
+User=mcode
+Group=mcode
+EnvironmentFile=/etc/mcode/mcode-wa.env
+Environment=MCODE_SOCK=/run/mcode/control.sock
+Environment=MCODE_STATE_DIR=/var/lib/mcode
+ExecStart=/usr/local/bin/mcode-wa
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+UMask=0077
+
+# wa-rs/SQLite/tokio live only in this process. Idle QR bootstrap measured
+# ~6.4 MiB USS; paired session expected 15-30 MiB (BENCH.md).
+MemoryMax=32M
+MemorySwapMax=0
+TasksMax=64
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+StateDirectory=mcode
+StateDirectoryMode=0700
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

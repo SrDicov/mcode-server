@@ -1,9 +1,11 @@
 //! Out-of-process integration tests for the real `mcode-http` binary against a
 //! scripted `mcd/1` Unix-socket daemon and real `events.wal` binary files.
 
+use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,15 +17,89 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mcode_core::wal::{HEADER_LEN, RecordKind, WAL_FILE, WalRecordHeader};
 use serde_json::{Value, json};
 
+struct MockMedia {
+    id: u64,
+    name: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
 #[derive(Default)]
 struct MockDaemonState {
     sessions_dir: PathBuf,
     sessions: Vec<(u64, String, String)>,
+    media: Vec<MockMedia>,
     next_sid: u64,
+    next_media: u64,
     next_turn: u64,
-    prompts: Vec<(String, String)>,
+    prompts: Vec<(String, String, Vec<u64>)>,
     replies: Vec<(u64, String)>,
     aborts: Vec<String>,
+}
+
+struct DaemonReader {
+    sock: RawFd,
+    pending: Vec<u8>,
+    fds: VecDeque<OwnedFd>,
+}
+
+impl DaemonReader {
+    fn read_line(&mut self) -> io::Result<Option<String>> {
+        loop {
+            if let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                return Ok(Some(String::from_utf8_lossy(&line).trim().to_string()));
+            }
+            let mut buf = [0u8; 8192];
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let mut cbuf = [0u64; 8];
+            // SAFETY: zeroed msghdr with valid buffers.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = std::mem::size_of_val(&cbuf) as _;
+            // SAFETY: valid socket fd and initialized msghdr.
+            let n = unsafe { libc::recvmsg(self.sock, &raw mut msg, 0) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            // SAFETY: kernel-filled control buffer; CMSG macros walk within bounds.
+            unsafe {
+                let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+                while !cmsg.is_null() {
+                    if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                        && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                    {
+                        let payload_len =
+                            ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                        let count = payload_len / std::mem::size_of::<RawFd>();
+                        let data = libc::CMSG_DATA(cmsg);
+                        for i in 0..count {
+                            let fd = std::ptr::read_unaligned(
+                                data.add(i * std::mem::size_of::<RawFd>()).cast::<RawFd>(),
+                            );
+                            if fd >= 0 {
+                                self.fds.push_back(OwnedFd::from_raw_fd(fd));
+                            }
+                        }
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+                }
+            }
+            self.pending.extend_from_slice(&buf[..n as usize]);
+        }
+    }
 }
 
 fn append_wal(dir: &Path, name: &str, lsn: u64, kind: RecordKind, payload: &[u8]) {
@@ -57,6 +133,7 @@ fn start_mock_daemon(
     let state = Arc::new(Mutex::new(MockDaemonState {
         sessions_dir,
         next_sid: 1,
+        next_media: 1,
         next_turn: 100,
         ..Default::default()
     }));
@@ -89,30 +166,31 @@ fn handle_daemon_client(
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let mut wr = stream.try_clone().unwrap();
-    let mut rd = BufReader::new(stream);
+    let mut reader = DaemonReader {
+        sock: stream.as_raw_fd(),
+        pending: Vec::new(),
+        fds: VecDeque::new(),
+    };
     let mut subscribed: Vec<String> = Vec::new();
-    let mut line = String::new();
 
     while !stop.load(Ordering::Relaxed) {
-        line.clear();
-        match rd.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        let trimmed = match reader.read_line() {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
             Err(e)
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
                 continue;
             }
             Err(_) => break,
-        }
-        let trimmed = line.trim();
+        };
         if trimmed.is_empty() {
             continue;
         }
-        let req: Value = serde_json::from_str(trimmed).unwrap();
+        let req: Value = serde_json::from_str(&trimmed).unwrap();
         let id = req["id"].as_u64().unwrap();
         let method = req["method"].as_str().unwrap();
         let params = &req["params"];
@@ -151,7 +229,8 @@ fn handle_daemon_client(
                 "result": {
                     "models": [
                         {"id": "deepseek-chat", "context_window": 128000, "max_output": 8192, "supports_reasoning": false},
-                        {"id": "deepseek-reasoner", "context_window": 128000, "max_output": 32768, "supports_reasoning": true}
+                        {"id": "deepseek-reasoner", "context_window": 128000, "max_output": 32768, "supports_reasoning": true},
+                        {"id": "deepseek-flash", "context_window": 1048576, "max_output": 393216, "supports_reasoning": false}
                     ]
                 }
             }),
@@ -224,22 +303,87 @@ fn handle_daemon_client(
                 let _ = fs::remove_dir_all(st.sessions_dir.join(name));
                 json!({"id": id, "result": {"removed": st.sessions.len() < before, "name": name}})
             }
+            "model.set" => {
+                let name = params["session"].as_str().unwrap_or("").to_string();
+                let model = params["model"].as_str().unwrap_or("").to_string();
+                let mut st = state.lock().unwrap();
+                if let Some(s) = st.sessions.iter_mut().find(|s| s.1 == name) {
+                    s.2 = model.clone();
+                    json!({"id": id, "result": {"session_id": s.0, "model": model, "effort": "medium"}})
+                } else {
+                    json!({"id": id, "error": {"code": "E_NOT_FOUND", "message": "not found"}})
+                }
+            }
+            "media.ingest" => {
+                let name = params["name"].as_str().unwrap_or("").to_string();
+                let bytes = match reader.fds.pop_front() {
+                    Some(fd) => {
+                        let mut f = fs::File::from(fd);
+                        let mut v = Vec::new();
+                        f.read_to_end(&mut v).unwrap();
+                        v
+                    }
+                    None => Vec::new(),
+                };
+                let mime = if bytes.starts_with(b"%PDF") {
+                    "application/pdf"
+                } else {
+                    "image/png"
+                };
+                let mut st = state.lock().unwrap();
+                let mid = st.next_media;
+                st.next_media += 1;
+                let media_dir = st.sessions_dir.parent().unwrap().join("media");
+                fs::create_dir_all(&media_dir).unwrap();
+                fs::write(media_dir.join(format!("{mid}.bin")), &bytes).unwrap();
+                let size = bytes.len() as u64;
+                st.media.push(MockMedia {
+                    id: mid,
+                    name,
+                    mime: mime.to_string(),
+                    bytes,
+                });
+                json!({"id": id, "result": {"media_id": mid, "mime": mime, "size": size}})
+            }
             "turn.send" => {
                 let name = params["session"].as_str().unwrap().to_string();
                 let prompt = params["prompt"].as_str().unwrap().to_string();
-                let (sid, tid, sdir) = {
+                let media_ids: Vec<u64> = params["media_ids"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                let (sid, tid, sdir, model, media_refs) = {
                     let mut st = state.lock().unwrap();
-                    let sid = st
+                    let session = st
                         .sessions
                         .iter()
                         .find(|s| s.1 == name)
-                        .map(|s| s.0)
-                        .unwrap_or(1);
+                        .cloned()
+                        .unwrap_or((1, name.clone(), "deepseek-chat".to_string()));
+                    let (sid, _, model) = session;
+                    if !media_ids.is_empty() && model != "deepseek-flash" {
+                        let err = json!({
+                            "id": id,
+                            "error": {"code": "E_UNSUPPORTED", "message": format!("model {model} does not support attachments")}
+                        });
+                        let _ = writeln!(wr, "{err}");
+                        let _ = wr.flush();
+                        continue;
+                    }
                     let tid = st.next_turn;
                     st.next_turn += 1;
-                    st.prompts.push((name.clone(), prompt.clone()));
-                    (sid, tid, st.sessions_dir.clone())
+                    st.prompts
+                        .push((name.clone(), prompt.clone(), media_ids.clone()));
+                    let refs: Vec<Value> = media_ids
+                        .iter()
+                        .filter_map(|mid| st.media.iter().find(|m| m.id == *mid))
+                        .map(|m| {
+                            json!({"id": m.id, "mime": m.mime, "name": m.name, "size": m.bytes.len()})
+                        })
+                        .collect();
+                    (sid, tid, st.sessions_dir.clone(), model, refs)
                 };
+                let _ = model;
                 let ack = json!({
                     "id": id,
                     "result": {"session_id": sid, "turn_id": tid, "queued": false, "queue_pos": 0}
@@ -247,8 +391,12 @@ fn handle_daemon_client(
                 writeln!(wr, "{ack}").unwrap();
                 wr.flush().unwrap();
 
-                let umsg =
-                    json!({"seq": tid as u32 * 2, "role": "user", "content": prompt}).to_string();
+                let umsg = if media_refs.is_empty() {
+                    json!({"seq": tid as u32 * 2, "role": "user", "content": prompt}).to_string()
+                } else {
+                    json!({"seq": tid as u32 * 2, "role": "user", "content": prompt, "media": media_refs})
+                        .to_string()
+                };
                 append_wal(&sdir, &name, tid * 2, RecordKind::Msg, umsg.as_bytes());
 
                 if prompt.contains("ask_perm") {
@@ -651,6 +799,85 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     assert_eq!(ses_id, "ses_Mobile-Session");
     assert_eq!(created["data"]["model"]["providerID"], "mcode");
 
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/model"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"model":{"id":"","providerID":"mcode"}}"#,
+    );
+    assert_eq!(s, 400);
+
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        "/api/session/ses_Missing/model",
+        &[("Authorization", &basic_hdr)],
+        r#"{"model":{"id":"deepseek-reasoner","providerID":"mcode"}}"#,
+    );
+    assert_eq!(s, 404);
+
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/agent"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"agent":""}"#,
+    );
+    assert_eq!(s, 400);
+
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/agent"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"agent":"build"}"#,
+    );
+    assert_eq!(s, 204);
+
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/model"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"model":{"id":"deepseek-reasoner","providerID":"mcode","variant":"high"}}"#,
+    );
+    assert_eq!(s, 204);
+
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        &format!("/api/session/{ses_id}"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    let reopened: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(reopened["data"]["model"]["id"], "deepseek-reasoner");
+    assert_eq!(reopened["data"]["agent"], "build");
+
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        &format!("/api/session/{ses_id}/inbox"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    let inbox: Value = serde_json::from_str(&b).unwrap();
+    assert!(inbox["data"].as_array().unwrap().is_empty());
+
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        &format!("/api/session/{ses_id}/diff?from=msg_1"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    let diff: Value = serde_json::from_str(&b).unwrap();
+    assert!(diff["data"].as_array().unwrap().is_empty());
+
     let (s, _, b) = http_call(
         port,
         "POST",
@@ -781,6 +1008,265 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
         "",
     );
     assert_eq!(s, 204);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = daemon_thread.join();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn wait_for_media_history(port: u16, ses_id: &str, auth_hdr: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (s, _, b) = http_call(
+            port,
+            "GET",
+            &format!("/api/session/{ses_id}/message"),
+            &[("Authorization", auth_hdr)],
+            "",
+        );
+        if s == 200
+            && let Ok(v) = serde_json::from_str::<Value>(&b)
+            && v["data"].as_array().is_some_and(|a| a.len() >= 2)
+        {
+            return v;
+        }
+        if Instant::now() > deadline {
+            panic!("media history did not appear; last body: {b}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn attachments_flow_over_scm_rights_and_history_files() {
+    let bin = env!("CARGO_BIN_EXE_mcode-http");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mcode-http-attach-{ts}"));
+    let state_dir = root.join("state");
+    let sessions_dir = state_dir.join("sessions");
+    let workdir = root.join("repo");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    let sock_path = root.join("ctl.sock");
+
+    let (daemon_state, stop, daemon_thread) = start_mock_daemon(&sock_path, sessions_dir);
+
+    let port = free_port();
+    let auth_b64 = "b3BlbmNvZGU6dGVzdHBhc3M=";
+    let basic_hdr = format!("Basic {auth_b64}");
+    let spawn_http = |port: u16| {
+        Command::new(bin)
+            .args([
+                "--bind",
+                &format!("127.0.0.1:{port}"),
+                "--sock",
+                sock_path.to_str().unwrap(),
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--workdir",
+                workdir.to_str().unwrap(),
+            ])
+            .env("MCODE_HTTP_PASSWORD", "testpass")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let guard = ChildGuard(spawn_http(port));
+    wait_for_http_ready(port, &basic_hdr);
+
+    // Model metadata advertises multimodal capabilities from the shared table.
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/api/model",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    let models: Value = serde_json::from_str(&b).unwrap();
+    let flash = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "deepseek-flash")
+        .unwrap();
+    assert!(
+        flash["capabilities"]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "image")
+    );
+    let chat = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "deepseek-chat")
+        .unwrap();
+    assert_eq!(chat["capabilities"]["input"], json!(["text"]));
+
+    // Create a multimodal session and select an image-capable model.
+    let (s, _, b) = http_call(
+        port,
+        "POST",
+        "/api/session",
+        &[("Authorization", &basic_hdr)],
+        r#"{"title":"Media Session"}"#,
+    );
+    assert_eq!(s, 200);
+    let created: Value = serde_json::from_str(&b).unwrap();
+    let ses_id = created["data"]["id"].as_str().unwrap().to_string();
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/model"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"model":{"id":"deepseek-flash","providerID":"mcode"}}"#,
+    );
+    assert_eq!(s, 204);
+
+    // Prompt with an inline data URL attachment.
+    let png_b64 = "iVBORw0KGgo="; // 8-byte PNG signature
+    let body = json!({
+        "text": "look at this",
+        "files": [{"uri": format!("data:image/png;base64,{png_b64}"), "name": "photo.png"}]
+    })
+    .to_string();
+    let (s, _, b) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/prompt"),
+        &[("Authorization", &basic_hdr)],
+        &body,
+    );
+    assert_eq!(s, 200, "prompt failed: {b}");
+    let ack: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(ack["data"]["type"], "user");
+    assert_eq!(ack["data"]["payload"]["text"], "look at this");
+    let files = ack["data"]["payload"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["name"], "photo.png");
+    assert_eq!(files[0]["mime"], "image/png");
+    assert_eq!(files[0]["data"], png_b64);
+    assert_eq!(files[0]["bytes"], 8);
+
+    {
+        let st = daemon_state.lock().unwrap();
+        assert_eq!(st.media.len(), 1);
+        assert_eq!(st.media[0].name, "photo.png");
+        assert_eq!(st.media[0].bytes, b"\x89PNG\r\n\x1a\n");
+        assert_eq!(st.prompts[0].2, vec![1]);
+    }
+
+    // History served through Landlock-confined media reads.
+    let hist = wait_for_media_history(port, &ses_id, &basic_hdr);
+    assert_eq!(hist["data"][0]["text"], "look at this");
+    assert_eq!(hist["data"][0]["files"][0]["name"], "photo.png");
+    assert_eq!(hist["data"][0]["files"][0]["data"], png_b64);
+
+    // Restart mcode-http and verify persisted WAL media refs + blob still render.
+    drop(guard);
+    let port2 = free_port();
+    let _guard2 = ChildGuard(spawn_http(port2));
+    wait_for_http_ready(port2, &basic_hdr);
+    let hist2 = wait_for_media_history(port2, &ses_id, &basic_hdr);
+    assert_eq!(hist2["data"][0]["files"][0]["name"], "photo.png");
+    assert_eq!(hist2["data"][0]["files"][0]["mime"], "image/png");
+    assert_eq!(hist2["data"][0]["files"][0]["data"], png_b64);
+    assert_eq!(hist2["data"][0]["files"][0]["bytes"], 8);
+
+    // Mobile `@file` context mentions ride in `files` with a `mention` object and
+    // must be skipped rather than rejected as attachments.
+    let body = json!({
+        "text": "@src/main.rs explain",
+        "files": [
+            {"uri": "file:///repo/src/main.rs", "name": "src/main.rs", "mention": {"start": 0, "end": 12, "text": "@src/main.rs"}},
+            {"uri": format!("data:image/png;base64,{png_b64}"), "name": "photo.png"}
+        ]
+    })
+    .to_string();
+    let (s, _, b) = http_call(
+        port2,
+        "POST",
+        &format!("/api/session/{ses_id}/prompt"),
+        &[("Authorization", &basic_hdr)],
+        &body,
+    );
+    assert_eq!(s, 200, "mention prompt failed: {b}");
+    let ack: Value = serde_json::from_str(&b).unwrap();
+    let files = ack["data"]["payload"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["name"], "photo.png");
+    {
+        let st = daemon_state.lock().unwrap();
+        assert_eq!(st.media.len(), 2);
+        assert_eq!(st.prompts[1].2, vec![2]);
+    }
+
+    let body = json!({
+        "text": "@src/main.rs explain",
+        "files": [{"uri": "file:///repo/src/main.rs", "name": "src/main.rs", "mention": {"start": 0, "end": 12, "text": "@src/main.rs"}}]
+    })
+    .to_string();
+    let (s, _, b) = http_call(
+        port2,
+        "POST",
+        &format!("/api/session/{ses_id}/prompt"),
+        &[("Authorization", &basic_hdr)],
+        &body,
+    );
+    assert_eq!(s, 200, "mention-only prompt failed: {b}");
+    let ack: Value = serde_json::from_str(&b).unwrap();
+    assert!(ack["data"]["payload"].get("files").is_none(), "ack: {ack}");
+    assert_eq!(daemon_state.lock().unwrap().prompts[2].2, Vec::<u64>::new());
+
+    // Text-only model rejects the attachment with E_UNSUPPORTED -> 501.
+    let (s, _, b) = http_call(
+        port2,
+        "POST",
+        "/api/session",
+        &[("Authorization", &basic_hdr)],
+        r#"{"title":"Text Session"}"#,
+    );
+    assert_eq!(s, 200);
+    let created: Value = serde_json::from_str(&b).unwrap();
+    let text_ses = created["data"]["id"].as_str().unwrap().to_string();
+    let body = json!({
+        "text": "x",
+        "files": [{"uri": format!("data:image/png;base64,{png_b64}"), "name": "photo.png"}]
+    })
+    .to_string();
+    let (s, _, b) = http_call(
+        port2,
+        "POST",
+        &format!("/api/session/{text_ses}/prompt"),
+        &[("Authorization", &basic_hdr)],
+        &body,
+    );
+    assert_eq!(s, 501, "body: {b}");
+    assert!(b.contains("does not support"), "body: {b}");
+
+    // Non-data URLs and empty prompts without files are rejected with 400.
+    let (s, _, _) = http_call(
+        port2,
+        "POST",
+        &format!("/api/session/{text_ses}/prompt"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"text":"x","files":[{"uri":"https://example.com/a.png","name":"a.png"}]}"#,
+    );
+    assert_eq!(s, 400);
+    let (s, _, _) = http_call(
+        port2,
+        "POST",
+        &format!("/api/session/{text_ses}/prompt"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"text":"   "}"#,
+    );
+    assert_eq!(s, 400);
 
     stop.store(true, Ordering::Relaxed);
     let _ = daemon_thread.join();

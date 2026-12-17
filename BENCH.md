@@ -95,3 +95,32 @@ Measured on `x86_64-unknown-linux-musl` (`nightly`, `-Z build-std=std,panic_abor
 | **`mcode-http` ELF size** | **415,880 B** (~406 KiB) | — | Static musl PIE stripped binary (`poll(2)` reactor, zero `tokio`/`hyper`) |
 | **`http_idle` USS / PSS / RSS** | **416 / 416 / 424 KiB** | **<= 8,192 KiB USS** (`MCODE_GATE_HTTP_USS_KB`) | `Private_Clean = 384 KiB`, `Private_Dirty = 32 KiB`, `Shared_Clean = 8 KiB` (20x under 8 MiB ceiling) |
 | **`mcode-daemon` cold / warm real-TLS** | **912 KiB USS** / **1,432 KiB RSS** | `1,228` / `1,689 KiB` | Merged `main` (`1,460,536 B` ELF including `ring` SHA-256/quota/locks); steady-state `0 KiB` spread (`active_delta_uss_kb = 80`); `MEMORY_GATES_PASS` |
+
+## 7. Adapters Telegram/WhatsApp (`mcode-wa`, `mcode-wa-cloud`, `mcode-tg-user`)
+
+Measured 2026-12-17 on `x86_64-unknown-linux-musl` static release
+(`nightly`, `-Z build-std=std,panic_abort`, `-Cpanic=immediate-abort`, ASLR off)
+with `smaps_rollup`; idle/mock values are enforced by `scripts/measure_mem.sh`.
+
+| Binary | ELF bytes | Idle measurement (mock/loopback) | Gate (USS) |
+|---|---:|---|---:|
+| `mcode-wa` (`wa-rs` 0.2 + tokio + diesel/libsqlite) | 7,580,520 B | `wa_idle` mock = 2,084 KiB (script rebuild); real `--stdio` QR bootstrap = 6,436 KiB RSS/VmHWM, QR emitted | `<= 32,768 KiB` |
+| `mcode-wa-cloud` (webhook + HMAC-SHA256 + rustls Graph) | 1,186,072 B | `wa_cloud_idle` = 820 KiB | `<= 8,192 KiB` |
+| `mcode-tg-user` (`grammers` 0.12 + libsql) | 2,821,000 B | `tg_user_idle` mock = 1,196 KiB | `<= 16,384 KiB` |
+
+- `mcode-wa` paired-session expectation remains 15–30 MiB RSS (R-Chat
+  WhatsCom reference 20–23 MiB with 3 platforms; R-Chat sidecar idle QR
+  bootstrap measured 7,412 KiB in this same investigation), so its ceiling is
+  set to 32 MiB USS. It is a separate process; `mcode-daemon` ELF/USS and
+  `mcode-tg <= 8 MiB` are unchanged.
+- `mcode-wa-cloud` listens only on loopback by default (`127.0.0.1:4097`);
+  TLS/public exposure belongs to Tailscale Funnel/Cloudflare Tunnel/reverse proxy.
+  HMAC verification (`X-Hub-Signature-256`) is mandatory on POST.
+- `mcode-tg-user` is the MTProto text baseline (`grammers` 0.12, libsql session);
+  it is not the bot adapter and is disabled unless its env/allowlist is configured.
+  musl link needs a local `__popcountdi2` shim because libsql's bundled SQLite
+  references that compiler builtin and `-nodefaultlibs` omits libgcc.
+
+> Los valores ELF exactos se imprimen en cada ejecución de
+> `scripts/measure_mem.sh` (`wa_elf_bytes`, `wa_cloud_elf_bytes`,
+> `tg_user_elf_bytes`).

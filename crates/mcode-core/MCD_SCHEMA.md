@@ -33,7 +33,7 @@ Stable error codes: `E_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_TIMEOUT`, `E_BUSY`,
 - `session.clear` params: `{"session_id"?:u64,"session"?:str}` -> result: `{"session_id":u64,"wal_bytes":u64,"cleared":bool}`
 
 ### Turns & Streaming
-- `turn.send` params: `{"session_id"?:u64,"session"?:str,"prompt":str}` (fails `E_BUSY` if queue length >= 4)
+- `turn.send` params: `{"session_id"?:u64,"session"?:str,"prompt":str,"media_ids"?:[u64]}` (`media_ids` from `media.ingest`, max 8; model must declare each attachment modality or `E_UNSUPPORTED`) (fails `E_BUSY` if queue length >= 4)
   result: `{"session_id":u64,"turn_id":u64,"queued":bool,"queue_pos":u32}`
 - `turn.cancel` params: `{"session_id"?:u64,"session"?:str,"turn_id"?:u64}`
   result: `{"session_id":u64,"cancelled":bool}`
@@ -50,5 +50,5 @@ Stable error codes: `E_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_TIMEOUT`, `E_BUSY`,
 - `plan.get`, `plan.set`, `permissions.get`, `permissions.reply` (or `E_NOT_FOUND` for stale id). Any upstream LLM `tool_calls` chunk in Phase 1 fails closed with `turn.done { status:"error", error_code:"E_UNSUPPORTED" }` (superseded in Phase 2 by sandboxed tool execution).
 
 ### Media (Phase 4)
-- `media.ingest` params: `{"extract_text"?:bool}` plus one payload fd attached to the request line via `SCM_RIGHTS`. Validates magic bytes (PNG/JPEG/GIF/WEBP/PDF/Ogg/MP3/FLAC/WAV) and 16 MiB cap; rejects non-regular fds and unknown formats with `E_UNSUPPORTED`/`E_BAD_REQUEST`. Result: `{"media_id":u64,"mime":str,"size":u64,"text"?:str}` (`text` only when `extract_text` succeeds through a confined `pdftotext`/`ffmpeg`; missing tool or `extract_text` on an image → actionable `E_UNSUPPORTED`).
+- `media.ingest` params: `{"extract_text"?:bool,"name"?:str}` plus one payload fd attached to the request line via `SCM_RIGHTS`. Validates magic bytes (PNG/JPEG/GIF/WEBP/PDF/Ogg/MP3/FLAC/WAV) and 16 MiB cap; rejects non-regular fds and unknown formats with `E_UNSUPPORTED`/`E_BAD_REQUEST`. Result: `{"media_id":u64,"mime":str,"size":u64,"text"?:str}` (`text` only when `extract_text` succeeds through a confined `pdftotext`/`ffmpeg`; missing tool or `extract_text` on an image → actionable `E_UNSUPPORTED`).
 - `media.fetch` params: `{"media_id":u64}` -> result line `{"id":u64,"result":{"media_id":u64,"mime":str,"size":u64}}` with the bytes delivered as a sealed (`F_SEAL_WRITE|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL`) `memfd` attached to the result via `SCM_RIGHTS`. Multiple pipelined fetches each carry their own fd in order.

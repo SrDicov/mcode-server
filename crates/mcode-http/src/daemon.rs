@@ -6,8 +6,9 @@
 //! exact `session_name`.
 
 use std::collections::VecDeque;
+use std::ffi::CString;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -55,6 +56,7 @@ pub struct DaemonConn {
     rx_buf: Vec<u8>,
     tx_buf: Vec<u8>,
     tx_off: usize,
+    tx_fds: VecDeque<(usize, OwnedFd)>,
     next_id: u64,
     pub closed: bool,
 }
@@ -79,6 +81,7 @@ impl DaemonConn {
             rx_buf: Vec::with_capacity(4096),
             tx_buf: Vec::new(),
             tx_off: 0,
+            tx_fds: VecDeque::new(),
             next_id: 1,
             closed: false,
         };
@@ -89,8 +92,8 @@ impl DaemonConn {
             edit_rate_hz: u16,
             max_message_size: u32,
             size_unit: &'static str,
-            media_in: [&'static str; 1],
-            media_out: [&'static str; 1],
+            media_in: [&'static str; 4],
+            media_out: [&'static str; 3],
             supports_interactive_prompt: bool,
         }
         #[derive(Serialize)]
@@ -110,8 +113,8 @@ impl DaemonConn {
                     edit_rate_hz: 10,
                     max_message_size: 65536,
                     size_unit: "bytes",
-                    media_in: ["text"],
-                    media_out: ["text"],
+                    media_in: ["text", "image", "pdf", "audio"],
+                    media_out: ["text", "image", "file"],
                     supports_interactive_prompt: true,
                 },
             },
@@ -153,6 +156,22 @@ impl DaemonConn {
         self.next_id += 1;
         let line = encode_request(id, method, params)?;
         self.tx_buf.extend_from_slice(line.as_bytes());
+        Ok(id)
+    }
+
+    /// Queues a request line carrying one fd via `SCM_RIGHTS` at the line start.
+    pub fn queue_request_with_fd<P: Serialize>(
+        &mut self,
+        method: &str,
+        params: &P,
+        attached: OwnedFd,
+    ) -> Result<u64, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line = encode_request(id, method, params)?;
+        let off = self.tx_buf.len();
+        self.tx_buf.extend_from_slice(line.as_bytes());
+        self.tx_fds.push_back((off, attached));
         Ok(id)
     }
 
@@ -207,16 +226,70 @@ impl DaemonConn {
 
     pub fn flush_tx(&mut self) {
         while self.tx_off < self.tx_buf.len() {
-            // SAFETY: non-blocking write to our valid connected `UnixStream` fd.
-            let n = unsafe {
-                libc::send(
-                    self.stream.as_raw_fd(),
-                    self.tx_buf[self.tx_off..].as_ptr().cast(),
-                    self.tx_buf.len() - self.tx_off,
+            let sock = self.stream.as_raw_fd();
+            let front_fd = self.tx_fds.front();
+            if let Some(&(fd_off, _)) = front_fd
+                && fd_off > self.tx_off
+            {
+                let upto = fd_off.min(self.tx_buf.len());
+                // SAFETY: non-blocking write to our valid connected `UnixStream` fd.
+                let n = unsafe {
+                    libc::send(
+                        sock,
+                        self.tx_buf[self.tx_off..upto].as_ptr().cast(),
+                        upto - self.tx_off,
+                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                    )
+                };
+                if n > 0 {
+                    self.tx_off += n as usize;
+                    continue;
+                }
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    match err.kind() {
+                        io::ErrorKind::WouldBlock => break,
+                        io::ErrorKind::Interrupted => continue,
+                        _ => {
+                            self.closed = true;
+                            break;
+                        }
+                    }
+                }
+                self.closed = true;
+                break;
+            }
+            let n = if let Some((fd_off, fd)) = front_fd {
+                debug_assert_eq!(*fd_off, self.tx_off);
+                let end = self
+                    .tx_fds
+                    .get(1)
+                    .map_or(self.tx_buf.len(), |(off, _)| (*off).min(self.tx_buf.len()));
+                send_fd_with_bytes(
+                    sock,
+                    &self.tx_buf[self.tx_off..end],
+                    fd.as_raw_fd(),
                     libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
                 )
+            } else {
+                // SAFETY: non-blocking write to our valid connected `UnixStream` fd.
+                unsafe {
+                    libc::send(
+                        sock,
+                        self.tx_buf[self.tx_off..].as_ptr().cast(),
+                        self.tx_buf.len() - self.tx_off,
+                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                    )
+                }
             };
             if n > 0 {
+                if self
+                    .tx_fds
+                    .front()
+                    .is_some_and(|(off, _)| *off == self.tx_off)
+                {
+                    self.tx_fds.pop_front();
+                }
                 self.tx_off += n as usize;
             } else if n < 0 {
                 let err = io::Error::last_os_error();
@@ -462,6 +535,79 @@ impl DaemonPool {
         }
         dead
     }
+}
+
+/// Creates a sealed `memfd` populated with `payload` for `SCM_RIGHTS` transport.
+pub fn create_sealed_memfd(label: &str, payload: &[u8]) -> Result<OwnedFd, String> {
+    let cname = CString::new(label).map_err(|_| "invalid memfd label".to_string())?;
+    // SAFETY: `cname` is NUL-terminated.
+    let raw =
+        unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if raw < 0 {
+        return Err(format!("memfd_create: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: freshly created owning memfd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut written = 0usize;
+    while written < payload.len() {
+        let rem = &payload[written..];
+        // SAFETY: valid open memfd and live slice.
+        let n = unsafe { libc::write(fd.as_raw_fd(), rem.as_ptr().cast(), rem.len()) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("memfd write: {e}"));
+        }
+        if n == 0 {
+            return Err("memfd write zero".into());
+        }
+        written += n as usize;
+    }
+    // SAFETY: rewind owned memfd before sealing.
+    if unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
+        return Err(format!("memfd seek: {}", io::Error::last_os_error()));
+    }
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: data was written via `write(2)`, no writable shared mapping exists.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(format!("memfd seals: {}", io::Error::last_os_error()));
+    }
+    Ok(fd)
+}
+
+fn send_fd_with_bytes(sock_fd: RawFd, payload: &[u8], attached_fd: RawFd, flags: i32) -> isize {
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
+        iov_len: payload.len(),
+    };
+    // SAFETY: `CMSG_SPACE` sizing matches one `RawFd` control header cleanly.
+    let cmsg_len = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+    let mut cbuf = [0u8; 64];
+    if cmsg_len > cbuf.len() {
+        return -1;
+    }
+    // SAFETY: zeroed `msghdr` with valid iovec and control buffer.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_len as _;
+    // SAFETY: control buffer is aligned and large enough for one fd header.
+    unsafe {
+        let hdr = libc::CMSG_FIRSTHDR(&raw mut msg);
+        (*hdr).cmsg_level = libc::SOL_SOCKET;
+        (*hdr).cmsg_type = libc::SCM_RIGHTS;
+        (*hdr).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            (&raw const attached_fd).cast::<u8>(),
+            libc::CMSG_DATA(hdr),
+            std::mem::size_of::<RawFd>(),
+        );
+    }
+    // SAFETY: valid connected socket and initialized `msghdr`.
+    unsafe { libc::sendmsg(sock_fd, &raw const msg, flags) }
 }
 
 fn encode_request<P: Serialize>(id: u64, method: &str, params: &P) -> Result<String, String> {

@@ -13,10 +13,10 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcode_core::MAX_MCD_LINE;
 use mcode_core::caps::SizeUnit;
@@ -37,8 +37,16 @@ const RECONNECT_BASE: Duration = Duration::from_millis(200);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
 const MAX_PENDING_PROMPTS: usize = 8;
 const MAX_HTTP_RESPONSE: usize = 1 << 20;
+const MAX_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
+const MAX_HTTP_DOWNLOAD: usize = MAX_DOWNLOAD_BYTES;
+const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TEXT_FILE_BYTES: usize = 256 * 1024;
 const MAX_RETRY_AFTER_S: u64 = 300;
 const MAX_TURN_BYTES: usize = 512 * 1024;
+const STT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_MESSAGE_AGE_S: i64 = 60;
+const SESSION_BUTTON_PAGE: usize = 8;
+const MODEL_BUTTON_PAGE: usize = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Allowed {
@@ -94,35 +102,39 @@ struct ApiBase {
 
 impl ApiBase {
     fn parse(raw: &str) -> Result<Self, String> {
+        Self::parse_named(raw, "TELEGRAM_API_BASE")
+    }
+
+    fn parse_named(raw: &str, label: &str) -> Result<Self, String> {
         let trimmed = raw.trim().trim_end_matches('/');
         let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
             (true, r)
         } else if let Some(r) = trimmed.strip_prefix("http://") {
             (false, r)
         } else {
-            return Err("TELEGRAM_API_BASE must start with http:// or https://".into());
+            return Err(format!("{label} must start with http:// or https://"));
         };
         let (authority, prefix) = match rest.find('/') {
             Some(i) => (&rest[..i], rest[i..].trim_end_matches('/').to_string()),
             None => (rest, String::new()),
         };
         if authority.is_empty() {
-            return Err("TELEGRAM_API_BASE is missing a host".into());
+            return Err(format!("{label} is missing a host"));
         }
         let default_port = if https { 443 } else { 80 };
         let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
             let end = inner
                 .find(']')
-                .ok_or_else(|| "invalid IPv6 literal in TELEGRAM_API_BASE".to_string())?;
+                .ok_or_else(|| format!("invalid IPv6 literal in {label}"))?;
             let host = inner[..end].to_string();
             let tail = &inner[end + 1..];
             let port = if let Some(p) = tail.strip_prefix(':') {
                 p.parse::<u16>()
-                    .map_err(|_| "invalid port in TELEGRAM_API_BASE".to_string())?
+                    .map_err(|_| format!("invalid port in {label}"))?
             } else if tail.is_empty() {
                 default_port
             } else {
-                return Err("invalid authority in TELEGRAM_API_BASE".into());
+                return Err(format!("invalid authority in {label}"));
             };
             (host, port)
         } else if let Some((h, p)) = authority.rsplit_once(':')
@@ -131,7 +143,7 @@ impl ApiBase {
         {
             let port = p
                 .parse::<u16>()
-                .map_err(|_| "invalid port in TELEGRAM_API_BASE".to_string())?;
+                .map_err(|_| format!("invalid port in {label}"))?;
             (h.to_string(), port)
         } else {
             (authority.to_string(), default_port)
@@ -159,12 +171,21 @@ impl ApiBase {
     }
 }
 
+struct SttConfig {
+    base: ApiBase,
+    api_key: String,
+    model: String,
+    json_format: bool,
+    language: Option<String>,
+}
+
 struct Config {
     sock: PathBuf,
     token: String,
     allowed: Allowed,
     api: ApiBase,
     poll_timeout_s: u32,
+    stt: Option<SttConfig>,
 }
 
 fn default_sock_path() -> PathBuf {
@@ -213,18 +234,52 @@ fn load_config() -> Result<Config, String> {
             .min(60),
         _ => DEFAULT_POLL_TIMEOUT_S,
     };
+    let stt = match (
+        std::env::var("STT_API_URL").ok(),
+        std::env::var("STT_API_KEY").ok(),
+    ) {
+        (Some(url), Some(key)) if !url.trim().is_empty() && !key.trim().is_empty() => {
+            let base = ApiBase::parse_named(&url, "STT_API_URL")?;
+            let model = std::env::var("STT_MODEL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "whisper-large-v3-turbo".to_string());
+            let json_format = std::env::var("STT_REQUEST_FORMAT")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+            let language = std::env::var("STT_LANGUAGE")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            Some(SttConfig {
+                base,
+                api_key: key.trim().to_string(),
+                model,
+                json_format,
+                language,
+            })
+        }
+        _ => None,
+    };
     Ok(Config {
         sock: default_sock_path(),
         token,
         allowed,
         api,
         poll_timeout_s,
+        stt,
     })
 }
 
 struct HttpResponse {
     status: u16,
     body: String,
+}
+
+struct RawHttpResponse {
+    status: u16,
+    body: Vec<u8>,
 }
 
 fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
@@ -239,13 +294,18 @@ fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
         .ok_or_else(|| "resolve returned no addresses".to_string())
 }
 
-fn http_post(
+#[allow(clippy::too_many_arguments)]
+fn http_request(
     api: &ApiBase,
     tls: Option<&Arc<rustls::ClientConfig>>,
+    method: &str,
     path: &str,
-    body: &str,
+    content_type: Option<&str>,
+    authorization: Option<&str>,
+    body: &[u8],
     timeout: Duration,
-) -> Result<HttpResponse, String> {
+    max_body: usize,
+) -> Result<RawHttpResponse, String> {
     let addr = resolve_addr(&api.host, api.port)?;
     let mut tcp = TcpStream::connect_timeout(&addr, HTTP_CONNECT_TIMEOUT)
         .map_err(|e| format!("connect failed: {e}"))?;
@@ -253,11 +313,22 @@ fn http_post(
         .map_err(|e| format!("read timeout setup failed: {e}"))?;
     tcp.set_write_timeout(Some(timeout))
         .map_err(|e| format!("write timeout setup failed: {e}"))?;
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        api.host_header(),
-        body.len()
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\n",
+        api.host_header()
     );
+    if let Some(ct) = content_type {
+        head.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(auth) = authorization {
+        head.push_str(&format!("Authorization: {auth}\r\n"));
+    }
+    head.push_str(&format!(
+        "Accept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    let mut req = head.into_bytes();
+    req.extend_from_slice(body);
     if api.https {
         let cfg = tls.ok_or_else(|| "missing TLS configuration".to_string())?;
         let server_name = rustls::pki_types::ServerName::try_from(api.host.clone())
@@ -265,13 +336,41 @@ fn http_post(
         let conn = rustls::ClientConnection::new(Arc::clone(cfg), server_name)
             .map_err(|e| format!("TLS init failed: {e}"))?;
         let mut stream = rustls::StreamOwned::new(conn, tcp);
-        send_recv(&mut stream, req.as_bytes())
+        send_recv_bytes(&mut stream, &req, max_body)
     } else {
-        send_recv(&mut tcp, req.as_bytes())
+        send_recv_bytes(&mut tcp, &req, max_body)
     }
 }
 
-fn send_recv<S: Read + Write>(stream: &mut S, req: &[u8]) -> Result<HttpResponse, String> {
+fn http_post(
+    api: &ApiBase,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
+    let raw = http_request(
+        api,
+        tls,
+        "POST",
+        path,
+        Some("application/json"),
+        None,
+        body.as_bytes(),
+        timeout,
+        MAX_HTTP_RESPONSE,
+    )?;
+    Ok(HttpResponse {
+        status: raw.status,
+        body: String::from_utf8(raw.body).map_err(|_| "non-UTF-8 HTTP body".to_string())?,
+    })
+}
+
+fn send_recv_bytes<S: Read + Write>(
+    stream: &mut S,
+    req: &[u8],
+    max_body: usize,
+) -> Result<RawHttpResponse, String> {
     stream
         .write_all(req)
         .map_err(|e| format!("write failed: {}", e.kind()))?;
@@ -281,10 +380,10 @@ fn send_recv<S: Read + Write>(stream: &mut S, req: &[u8]) -> Result<HttpResponse
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
     loop {
-        if let Some(resp) = parse_http_response(&buf, false)? {
+        if let Some(resp) = parse_http_response_bytes(&buf, false, max_body)? {
             return Ok(resp);
         }
-        if buf.len() > MAX_HTTP_RESPONSE {
+        if buf.len() > max_body + 64 * 1024 {
             return Err("HTTP response too large".into());
         }
         match stream.read(&mut tmp) {
@@ -292,7 +391,7 @@ fn send_recv<S: Read + Write>(stream: &mut S, req: &[u8]) -> Result<HttpResponse
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                if parse_http_response(&buf, true)?.is_some() {
+                if parse_http_response_bytes(&buf, true, max_body)?.is_some() {
                     break;
                 }
                 if !buf.is_empty() && e.kind() == io::ErrorKind::UnexpectedEof {
@@ -302,10 +401,27 @@ fn send_recv<S: Read + Write>(stream: &mut S, req: &[u8]) -> Result<HttpResponse
             }
         }
     }
-    parse_http_response(&buf, true)?.ok_or_else(|| "empty HTTP response".to_string())
+    parse_http_response_bytes(&buf, true, max_body)
+        .map_err(|e| format!("empty HTTP response: {e}"))
+        .and_then(|v| v.ok_or_else(|| "empty HTTP response".to_string()))
 }
 
+#[cfg(test)]
 fn parse_http_response(buf: &[u8], eof: bool) -> Result<Option<HttpResponse>, String> {
+    let Some(raw) = parse_http_response_bytes(buf, eof, MAX_HTTP_RESPONSE)? else {
+        return Ok(None);
+    };
+    Ok(Some(HttpResponse {
+        status: raw.status,
+        body: String::from_utf8(raw.body).map_err(|_| "non-UTF-8 HTTP body".to_string())?,
+    }))
+}
+
+fn parse_http_response_bytes(
+    buf: &[u8],
+    eof: bool,
+    max_body: usize,
+) -> Result<Option<RawHttpResponse>, String> {
     let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return if eof {
             Err("incomplete HTTP response headers".into())
@@ -341,24 +457,23 @@ fn parse_http_response(buf: &[u8], eof: bool) -> Result<Option<HttpResponse>, St
     }
     let body = &buf[head_end + 4..];
     if chunked {
-        return match decode_chunked(body)? {
-            Some(decoded) => Ok(Some(HttpResponse {
+        return match decode_chunked(body, max_body)? {
+            Some(decoded) => Ok(Some(RawHttpResponse {
                 status,
-                body: String::from_utf8(decoded).map_err(|_| "non-UTF-8 HTTP body".to_string())?,
+                body: decoded,
             })),
             None if eof => Err("incomplete chunked HTTP body".into()),
             None => Ok(None),
         };
     }
     if let Some(len) = content_length {
-        if len > MAX_HTTP_RESPONSE {
+        if len > max_body {
             return Err("HTTP Content-Length too large".into());
         }
         if body.len() >= len {
-            return Ok(Some(HttpResponse {
+            return Ok(Some(RawHttpResponse {
                 status,
-                body: String::from_utf8(body[..len].to_vec())
-                    .map_err(|_| "non-UTF-8 HTTP body".to_string())?,
+                body: body[..len].to_vec(),
             }));
         }
         return if eof {
@@ -368,17 +483,19 @@ fn parse_http_response(buf: &[u8], eof: bool) -> Result<Option<HttpResponse>, St
         };
     }
     if eof {
-        Ok(Some(HttpResponse {
+        if body.len() > max_body {
+            return Err("HTTP body too large".into());
+        }
+        Ok(Some(RawHttpResponse {
             status,
-            body: String::from_utf8(body.to_vec())
-                .map_err(|_| "non-UTF-8 HTTP body".to_string())?,
+            body: body.to_vec(),
         }))
     } else {
         Ok(None)
     }
 }
 
-fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
+fn decode_chunked(mut data: &[u8], max_body: usize) -> Result<Option<Vec<u8>>, String> {
     let mut out = Vec::new();
     loop {
         let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else {
@@ -392,11 +509,11 @@ fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
         if size == 0 {
             return Ok(Some(out));
         }
-        if size > MAX_HTTP_RESPONSE
+        if size > max_body
             || out
                 .len()
                 .checked_add(size)
-                .is_none_or(|total| total > MAX_HTTP_RESPONSE)
+                .is_none_or(|total| total > max_body)
         {
             return Err("chunked HTTP body too large".into());
         }
@@ -409,6 +526,30 @@ fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
         out.extend_from_slice(&rest[..size]);
         data = &rest[needed..];
     }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn build_tls() -> Result<Arc<rustls::ClientConfig>, String> {
@@ -530,11 +671,22 @@ impl BotClient {
     }
 
     fn edit_message(&self, chat_id: i64, message_id: i64, text: &str) -> Result<(), BotError> {
+        self.edit_message_with_markup(chat_id, message_id, text, None)
+    }
+
+    fn edit_message_with_markup(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        markup: Option<&InlineKeyboardMarkup>,
+    ) -> Result<(), BotError> {
         let params = EditMessageParams {
             chat_id,
             message_id,
             text,
             parse_mode: "MarkdownV2",
+            reply_markup: markup,
         };
         match self.call::<IgnoredAny>("editMessageText", &params, HTTP_CALL_TIMEOUT) {
             Ok(_) => Ok(()),
@@ -550,6 +702,148 @@ impl BotClient {
         };
         self.call::<IgnoredAny>("answerCallbackQuery", &params, HTTP_CALL_TIMEOUT)
             .map(|_| ())
+    }
+
+    fn get_file(&self, file_id: &str) -> Result<String, BotError> {
+        #[derive(Serialize)]
+        struct GetFileParams<'a> {
+            file_id: &'a str,
+        }
+        let res: GetFileResult =
+            self.call("getFile", &GetFileParams { file_id }, HTTP_CALL_TIMEOUT)?;
+        res.file_path
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| BotError::Transport("Telegram getFile returned no file_path".into()))
+    }
+
+    fn download_file(&self, file_path: &str) -> Result<Vec<u8>, BotError> {
+        let path = format!(
+            "{}/file/bot{}/{}",
+            self.api.prefix,
+            self.token,
+            file_path.trim_start_matches('/')
+        );
+        let raw = http_request(
+            &self.api,
+            self.tls.as_ref(),
+            "GET",
+            &path,
+            None,
+            None,
+            &[],
+            HTTP_CALL_TIMEOUT,
+            MAX_HTTP_DOWNLOAD,
+        )
+        .map_err(BotError::Transport)?;
+        if !(200..300).contains(&raw.status) {
+            return Err(BotError::Transport(format!(
+                "Telegram file download HTTP {}",
+                raw.status
+            )));
+        }
+        if raw.body.len() > MAX_DOWNLOAD_BYTES {
+            return Err(BotError::Transport("Telegram file too large".into()));
+        }
+        Ok(raw.body)
+    }
+
+    fn transcribe(
+        &self,
+        stt: &SttConfig,
+        audio: &[u8],
+        filename: &str,
+        mime: &str,
+    ) -> Result<String, String> {
+        let path = format!("{}/audio/transcriptions", stt.base.prefix);
+        let auth = format!("Bearer {}", stt.api_key);
+        let (content_type, body): (String, Vec<u8>) = if stt.json_format {
+            let format = audio_format_for(filename);
+            let mut payload = serde_json::json!({
+                "model": stt.model,
+                "input_audio": {
+                    "data": base64_encode(audio),
+                    "format": format,
+                }
+            });
+            if let Some(lang) = &stt.language {
+                payload["language"] = serde_json::json!(lang);
+            }
+            (
+                "application/json".into(),
+                serde_json::to_vec(&payload).map_err(|e| format!("STT encode: {e}"))?,
+            )
+        } else {
+            let boundary = "----mcodeTgBoundary7MA4YWxkTrZu0gW";
+            let clean_name: String = filename
+                .chars()
+                .filter(|c| *c != '"' && *c != '\r' && *c != '\n')
+                .collect();
+            let mut body = Vec::with_capacity(audio.len() + 512);
+            let mut field = |name: &str, value: &str| {
+                body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                body.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+                );
+                body.extend_from_slice(value.as_bytes());
+                body.extend_from_slice(b"\r\n");
+            };
+            field("model", &stt.model);
+            field("response_format", "json");
+            if let Some(lang) = &stt.language {
+                field("language", lang);
+            }
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"{clean_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(audio);
+            body.extend_from_slice(b"\r\n");
+            body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            (format!("multipart/form-data; boundary={boundary}"), body)
+        };
+        let raw = http_request(
+            &stt.base,
+            self.tls.as_ref(),
+            "POST",
+            &path,
+            Some(&content_type),
+            Some(&auth),
+            &body,
+            STT_TIMEOUT,
+            MAX_HTTP_RESPONSE,
+        )?;
+        if !(200..300).contains(&raw.status) {
+            return Err(format!("STT HTTP {}", raw.status));
+        }
+        #[derive(Deserialize)]
+        struct SttResp {
+            text: Option<String>,
+        }
+        let parsed: SttResp =
+            serde_json::from_slice(&raw.body).map_err(|_| "invalid STT JSON".to_string())?;
+        parsed
+            .text
+            .ok_or_else(|| "STT response has no text".to_string())
+    }
+}
+
+fn audio_format_for(filename: &str) -> &'static str {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp3" => "mp3",
+        "wav" => "wav",
+        "m4a" => "m4a",
+        "flac" => "flac",
+        "aac" => "aac",
+        "webm" => "webm",
+        _ => "ogg",
     }
 }
 
@@ -568,6 +862,8 @@ struct EditMessageParams<'a> {
     message_id: i64,
     text: &'a str,
     parse_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_markup: Option<&'a InlineKeyboardMarkup>,
 }
 
 #[derive(Serialize)]
@@ -593,6 +889,12 @@ struct SendMessageResult {
     message_id: i64,
 }
 
+#[derive(Deserialize)]
+struct GetFileResult {
+    #[serde(default)]
+    file_path: Option<String>,
+}
+
 #[derive(Serialize)]
 struct GetUpdatesParams {
     offset: i64,
@@ -615,7 +917,37 @@ struct TgMessage {
     from: Option<TgUser>,
     chat: TgChat,
     #[serde(default)]
+    date: i64,
+    #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    caption: Option<String>,
+    #[serde(default)]
+    photo: Option<Vec<TgPhotoSize>>,
+    #[serde(default)]
+    document: Option<TgFile>,
+    #[serde(default)]
+    audio: Option<TgFile>,
+    #[serde(default)]
+    voice: Option<TgFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TgPhotoSize {
+    file_id: String,
+    #[serde(default)]
+    file_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TgFile {
+    file_id: String,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    file_size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -639,11 +971,84 @@ struct TgCallbackQuery {
     data: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaKind {
+    Photo,
+    Document,
+    Audio,
+    Voice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InboundMedia {
+    kind: MediaKind,
+    file_id: String,
+    file_name: Option<String>,
+    mime: Option<String>,
+    size: Option<u64>,
+}
+
+fn extract_media(msg: &TgMessage) -> Option<InboundMedia> {
+    if let Some(photo) = msg
+        .photo
+        .as_ref()
+        .and_then(|sizes| sizes.last())
+        .filter(|p| !p.file_id.is_empty())
+    {
+        return Some(InboundMedia {
+            kind: MediaKind::Photo,
+            file_id: photo.file_id.clone(),
+            file_name: Some("photo.jpg".into()),
+            mime: Some("image/jpeg".into()),
+            size: photo.file_size,
+        });
+    }
+    if let Some(doc) = msg.document.as_ref().filter(|f| !f.file_id.is_empty()) {
+        return Some(InboundMedia {
+            kind: MediaKind::Document,
+            file_id: doc.file_id.clone(),
+            file_name: doc.file_name.clone(),
+            mime: doc.mime_type.clone(),
+            size: doc.file_size,
+        });
+    }
+    if let Some(voice) = msg.voice.as_ref().filter(|f| !f.file_id.is_empty()) {
+        return Some(InboundMedia {
+            kind: MediaKind::Voice,
+            file_id: voice.file_id.clone(),
+            file_name: voice.file_name.clone().or_else(|| Some("voice.ogg".into())),
+            mime: voice.mime_type.clone().or_else(|| Some("audio/ogg".into())),
+            size: voice.file_size,
+        });
+    }
+    if let Some(audio) = msg.audio.as_ref().filter(|f| !f.file_id.is_empty()) {
+        return Some(InboundMedia {
+            kind: MediaKind::Audio,
+            file_id: audio.file_id.clone(),
+            file_name: audio.file_name.clone().or_else(|| Some("audio.ogg".into())),
+            mime: audio
+                .mime_type
+                .clone()
+                .or_else(|| Some("audio/mpeg".into())),
+            size: audio.file_size,
+        });
+    }
+    None
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Inbound {
     Message {
         chat_id: i64,
         text: String,
+        media: Option<InboundMedia>,
     },
     Callback {
         chat_id: i64,
@@ -660,23 +1065,40 @@ fn parse_updates(
     allowed: &Allowed,
     out: &mut Vec<Inbound>,
 ) {
+    let now = unix_now_secs();
     for update in updates {
         if update.update_id < *offset {
             continue;
         }
         *offset = update.update_id.saturating_add(1);
         if let Some(msg) = update.message {
-            let Some(text) = msg.text else { continue };
-            let Some(from) = msg.from else { continue };
-            if !allowed.permits(from.id) || text.trim().is_empty() {
+            if msg.date > 0 && now.saturating_sub(msg.date) > MAX_MESSAGE_AGE_S {
+                continue;
+            }
+            let Some(from) = msg.from.as_ref() else {
+                continue;
+            };
+            if !allowed.permits(from.id) {
+                continue;
+            }
+            let media = extract_media(&msg);
+            let text = msg
+                .text
+                .clone()
+                .or_else(|| msg.caption.clone())
+                .unwrap_or_default();
+            if text.trim().is_empty() && media.is_none() {
                 continue;
             }
             out.push(Inbound::Message {
                 chat_id: msg.chat.id,
                 text,
+                media,
             });
         } else if let Some(cb) = update.callback_query {
-            let Some(from) = cb.from else { continue };
+            let Some(from) = cb.from.as_ref() else {
+                continue;
+            };
             if !allowed.permits(from.id) {
                 continue;
             }
@@ -1203,6 +1625,78 @@ struct RespLine {
     result: Result<Box<RawValue>, DaemonErrorObj>,
 }
 
+fn create_sealed_memfd(label: &str, payload: &[u8]) -> Result<OwnedFd, String> {
+    let cname = CString::new(label).map_err(|_| "invalid memfd label".to_string())?;
+    // SAFETY: `cname` is NUL-terminated.
+    let raw =
+        unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if raw < 0 {
+        return Err(format!("memfd_create: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: freshly created owning memfd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut written = 0usize;
+    while written < payload.len() {
+        let rem = &payload[written..];
+        // SAFETY: valid open memfd and live slice.
+        let n = unsafe { libc::write(fd.as_raw_fd(), rem.as_ptr().cast(), rem.len()) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("memfd write: {e}"));
+        }
+        if n == 0 {
+            return Err("memfd write zero".into());
+        }
+        written += n as usize;
+    }
+    // SAFETY: rewind owned memfd before sealing.
+    if unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
+        return Err(format!("memfd seek: {}", io::Error::last_os_error()));
+    }
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: data was written via write(2), no writable shared mapping exists.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(format!("memfd seals: {}", io::Error::last_os_error()));
+    }
+    Ok(fd)
+}
+
+fn send_fd_with_bytes(sock_fd: RawFd, payload: &[u8], attached_fd: RawFd) -> isize {
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
+        iov_len: payload.len(),
+    };
+    // SAFETY: CMSG_SPACE sizing matches one RawFd control header cleanly.
+    let cmsg_len = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+    let mut cbuf = [0u64; 8];
+    if cmsg_len > std::mem::size_of_val(&cbuf) {
+        return -1;
+    }
+    // SAFETY: zeroed msghdr with valid iovec and aligned control buffer.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_len as _;
+    // SAFETY: control buffer is aligned and large enough for one fd header.
+    unsafe {
+        let hdr = libc::CMSG_FIRSTHDR(&raw mut msg);
+        (*hdr).cmsg_level = libc::SOL_SOCKET;
+        (*hdr).cmsg_type = libc::SCM_RIGHTS;
+        (*hdr).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            (&raw const attached_fd).cast::<u8>(),
+            libc::CMSG_DATA(hdr),
+            std::mem::size_of::<RawFd>(),
+        );
+    }
+    // SAFETY: valid connected socket and initialized msghdr.
+    unsafe { libc::sendmsg(sock_fd, &raw const msg, libc::MSG_NOSIGNAL) }
+}
+
 struct DaemonConn {
     stream: UnixStream,
     buf: Vec<u8>,
@@ -1222,12 +1716,11 @@ impl DaemonConn {
         }
     }
 
-    fn write_request(
-        &mut self,
+    fn encode_request(
         id: u64,
         method: &str,
         params: &impl Serialize,
-    ) -> Result<(), ConnError> {
+    ) -> Result<Vec<u8>, ConnError> {
         #[derive(Serialize)]
         struct Request<'a, P: Serialize> {
             id: u64,
@@ -1242,10 +1735,42 @@ impl DaemonConn {
             ));
         }
         line.push('\n');
+        Ok(line.into_bytes())
+    }
+
+    fn write_request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: &impl Serialize,
+    ) -> Result<(), ConnError> {
+        let line = Self::encode_request(id, method, params)?;
         self.stream
-            .write_all(line.as_bytes())
+            .write_all(&line)
             .map_err(|_| ConnError::Disconnected)?;
         self.stream.flush().map_err(|_| ConnError::Disconnected)
+    }
+
+    fn call_with_fd(
+        &mut self,
+        method: &str,
+        params: &impl Serialize,
+        fd: OwnedFd,
+        timeout: Duration,
+    ) -> Result<Box<RawValue>, ConnError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let line = Self::encode_request(id, method, params)?;
+        let sent = send_fd_with_bytes(self.stream.as_raw_fd(), &line, fd.as_raw_fd());
+        if sent <= 0 {
+            return Err(ConnError::Disconnected);
+        }
+        if (sent as usize) < line.len() {
+            self.stream
+                .write_all(&line[sent as usize..])
+                .map_err(|_| ConnError::Disconnected)?;
+        }
+        self.wait_response(id, timeout)
     }
 
     fn feed(&mut self) -> Result<(), ConnError> {
@@ -1334,6 +1859,10 @@ impl DaemonConn {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.write_request(id, method, params)?;
+        self.wait_response(id, timeout)
+    }
+
+    fn wait_response(&mut self, id: u64, timeout: Duration) -> Result<Box<RawValue>, ConnError> {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(response) = self.take_response(id) {
@@ -1414,6 +1943,43 @@ struct NameParam<'a> {
 struct TurnSendParam<'a> {
     name: &'a str,
     prompt: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_ids: Option<&'a [u64]>,
+}
+
+#[derive(Serialize)]
+struct SessionParam<'a> {
+    session: &'a str,
+}
+
+#[derive(Serialize)]
+struct SessionModelParam<'a> {
+    session: &'a str,
+    model: &'a str,
+}
+
+#[derive(Serialize)]
+struct SessionRenameParam<'a> {
+    session: &'a str,
+    new_name: &'a str,
+}
+
+#[derive(Serialize)]
+struct PlanSetParam<'a> {
+    session: &'a str,
+    on: bool,
+}
+
+#[derive(Serialize)]
+struct TurnCancelParam<'a> {
+    session: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct MediaIngestParam<'a> {
+    name: &'a str,
 }
 
 #[derive(Serialize)]
@@ -1432,9 +1998,68 @@ struct TurnAcceptedRes {
     turn_id: u64,
 }
 
+#[derive(Deserialize)]
+struct SessionListRes {
+    sessions: Vec<SessionSummaryRes>,
+}
+
+#[derive(Deserialize)]
+struct SessionSummaryRes {
+    name: String,
+    model: String,
+    #[serde(default)]
+    active: bool,
+}
+
+#[derive(Deserialize)]
+struct ModelListRes {
+    models: Vec<ModelEntryRes>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntryRes {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct PlanRes {
+    plan: bool,
+}
+
+#[derive(Deserialize)]
+struct ModelSetRes {
+    model: String,
+}
+
+#[derive(Deserialize)]
+struct SessionRenameRes {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct TurnCancelRes {
+    cancelled: bool,
+}
+
+#[derive(Deserialize)]
+struct MediaIngestRes {
+    media_id: u64,
+}
+
 #[derive(Debug)]
 enum OutboxItem {
     Send {
+        text: String,
+        markup: Option<InlineKeyboardMarkup>,
+    },
+    SendPermission {
+        permission_id: u64,
+        text: String,
+        original: String,
+        markup: InlineKeyboardMarkup,
+    },
+    Edit {
+        message_id: i64,
         text: String,
         markup: Option<InlineKeyboardMarkup>,
     },
@@ -1508,10 +2133,18 @@ fn append_turn_block(turn: &mut TurnState, block: Block) {
     append_block(&mut turn.blocks, block);
 }
 
+#[derive(Debug, Clone)]
+struct PendingPrompt {
+    text: String,
+    media_ids: Vec<u64>,
+}
+
 struct ChatState {
     session: String,
     session_id: Option<u64>,
-    pending_prompts: VecDeque<String>,
+    pending_prompts: VecDeque<PendingPrompt>,
+    session_choices: Vec<String>,
+    model_choices: Vec<String>,
     outbox: VecDeque<OutboxItem>,
     turn: Option<TurnState>,
 }
@@ -1522,10 +2155,61 @@ impl ChatState {
             session: format!("tg-{chat_id}"),
             session_id: None,
             pending_prompts: VecDeque::new(),
+            session_choices: Vec::new(),
+            model_choices: Vec::new(),
             outbox: VecDeque::new(),
             turn: None,
         }
     }
+}
+
+fn render_plain(text: &str) -> String {
+    render_chunks(&[Block::plain(text)], TELEGRAM_MAX_UTF16)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+fn is_text_file(mime: &str, filename: &str) -> bool {
+    if mime.to_ascii_lowercase().starts_with("text/") {
+        return true;
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "rs"
+            | "py"
+            | "js"
+            | "ts"
+            | "sh"
+            | "c"
+            | "h"
+            | "cpp"
+            | "go"
+            | "java"
+            | "xml"
+            | "html"
+            | "css"
+            | "sql"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+    )
 }
 
 fn enqueue_text(chat: &mut ChatState, text: &str, markup: Option<InlineKeyboardMarkup>) {
@@ -1581,6 +2265,17 @@ enum BotPlan {
         text: String,
         markup: Option<InlineKeyboardMarkup>,
     },
+    SendPermission {
+        permission_id: u64,
+        text: String,
+        original: String,
+        markup: InlineKeyboardMarkup,
+    },
+    EditOutbox {
+        message_id: i64,
+        text: String,
+        markup: Option<InlineKeyboardMarkup>,
+    },
     SendTurnFirst {
         chunk: String,
         hash: u64,
@@ -1614,6 +2309,7 @@ struct App {
     next_connect: Instant,
     chats: HashMap<i64, ChatState>,
     perm_owner: HashMap<u64, i64>,
+    perm_msg: HashMap<u64, (i64, i64, String)>,
     pacer: Pacer,
     shared: Arc<SharedQueue>,
     wake_rd: OwnedFd,
@@ -1629,6 +2325,7 @@ impl App {
             next_connect: Instant::now(),
             chats: HashMap::new(),
             perm_owner: HashMap::new(),
+            perm_msg: HashMap::new(),
             pacer: Pacer::new(MIN_BOT_INTERVAL),
             shared,
             wake_rd,
@@ -1686,6 +2383,7 @@ impl App {
             self.reconnect_delay = RECONNECT_BASE;
             self.next_connect = Instant::now();
             self.perm_owner.clear();
+            self.perm_msg.clear();
             for chat in self.chats.values_mut() {
                 chat.session_id = None;
                 if chat.turn.take().is_some() {
@@ -1784,13 +2482,37 @@ impl App {
 
     fn handle_inbound(&mut self, item: Inbound) {
         match item {
-            Inbound::Message { chat_id, text } => self.handle_message(chat_id, &text),
+            Inbound::Message {
+                chat_id,
+                text,
+                media,
+            } => {
+                if let Some(media) = media {
+                    self.handle_media_message(chat_id, &text, media);
+                } else {
+                    self.handle_message(chat_id, &text);
+                }
+            }
             Inbound::Callback {
                 chat_id,
                 callback_id,
                 data,
             } => self.handle_callback(chat_id, callback_id, data),
         }
+    }
+
+    fn enqueue_pending(&mut self, chat_id: i64, text: String, media_ids: Vec<u64>) {
+        let chat = self.chat_mut(chat_id);
+        if chat.pending_prompts.len() >= MAX_PENDING_PROMPTS {
+            enqueue_text(
+                chat,
+                "⏳ Demasiados mensajes en cola; espera a que termine el turno actual.",
+                None,
+            );
+            return;
+        }
+        chat.pending_prompts
+            .push_back(PendingPrompt { text, media_ids });
     }
 
     fn handle_message(&mut self, chat_id: i64, text: &str) {
@@ -1806,16 +2528,178 @@ impl App {
             .split_prefix(trimmed, 4096)
             .0
             .to_string();
-        let chat = self.chat_mut(chat_id);
-        if chat.pending_prompts.len() >= MAX_PENDING_PROMPTS {
-            enqueue_text(
-                chat,
-                "⏳ Demasiados mensajes en cola; espera a que termine el turno actual.",
-                None,
-            );
+        self.enqueue_pending(chat_id, capped, Vec::new());
+    }
+
+    fn rpc_ingest_media(&mut self, name: &str, bytes: &[u8]) -> Result<u64, RpcError> {
+        let fd =
+            create_sealed_memfd("mcode-tg-media", bytes).map_err(|message| RpcError::Daemon {
+                code: "E_INTERNAL".into(),
+                message,
+            })?;
+        let result = match self.daemon.as_mut() {
+            Some(conn) => {
+                conn.call_with_fd("media.ingest", &MediaIngestParam { name }, fd, RPC_TIMEOUT)
+            }
+            None => return Err(RpcError::Disconnected),
+        };
+        let raw = match result {
+            Ok(raw) => raw,
+            Err(ConnError::Daemon { code, message }) => {
+                return Err(RpcError::Daemon { code, message });
+            }
+            Err(ConnError::Disconnected) => {
+                self.drop_daemon();
+                return Err(RpcError::Disconnected);
+            }
+            Err(ConnError::Protocol(error)) => {
+                eprintln!("mcode-tg: daemon protocol error: {error}");
+                self.drop_daemon();
+                return Err(RpcError::Disconnected);
+            }
+        };
+        serde_json::from_str::<MediaIngestRes>(raw.get())
+            .map(|r| r.media_id)
+            .map_err(|error| RpcError::Daemon {
+                code: "E_INTERNAL".into(),
+                message: format!("respuesta media.ingest inválida: {error}"),
+            })
+    }
+
+    fn handle_media_message(&mut self, chat_id: i64, caption: &str, media: InboundMedia) {
+        if media
+            .size
+            .is_some_and(|size| size as usize > MAX_DOWNLOAD_BYTES)
+        {
+            self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                text: render_plain("❌ El archivo supera el límite de 20 MiB."),
+                markup: None,
+            });
             return;
         }
-        chat.pending_prompts.push_back(capped);
+        let file_path = match self.bot.get_file(&media.file_id) {
+            Ok(path) => path,
+            Err(error) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(&format!("❌ No se pudo obtener el archivo: {error}")),
+                    markup: None,
+                });
+                return;
+            }
+        };
+        let bytes = match self.bot.download_file(&file_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(&format!("❌ No se pudo descargar el archivo: {error}")),
+                    markup: None,
+                });
+                return;
+            }
+        };
+        let filename = media
+            .file_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| match media.kind {
+                MediaKind::Photo => "photo.jpg".into(),
+                MediaKind::Voice => "voice.ogg".into(),
+                MediaKind::Audio => "audio.ogg".into(),
+                MediaKind::Document => "document.bin".into(),
+            });
+        let mime = media.mime.clone().unwrap_or_default();
+        let caption = caption.trim();
+
+        if media.kind == MediaKind::Document && is_text_file(&mime, &filename) {
+            if bytes.len() > MAX_TEXT_FILE_BYTES {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ Archivo de texto demasiado grande (máx. 256 KiB)."),
+                    markup: None,
+                });
+                return;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ El archivo de texto no es UTF-8 válido."),
+                    markup: None,
+                });
+                return;
+            };
+            let mut prompt = format!("--- Content of {filename} ---\n{text}\n--- End of file ---");
+            if !caption.is_empty() {
+                prompt.push_str("\n\n");
+                prompt.push_str(caption);
+            }
+            let capped = SizeUnit::Utf16Units
+                .split_prefix(&prompt, 4096)
+                .0
+                .to_string();
+            self.enqueue_pending(chat_id, capped, Vec::new());
+            return;
+        }
+
+        if media.kind == MediaKind::Voice {
+            let Some(stt) = self.cfg.stt.as_ref() else {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(
+                        "❌ Transcripción de voz no configurada (STT_API_URL / STT_API_KEY).",
+                    ),
+                    markup: None,
+                });
+                return;
+            };
+            match self.bot.transcribe(stt, &bytes, &filename, "audio/ogg") {
+                Ok(text) if !text.trim().is_empty() => {
+                    self.enqueue_pending(chat_id, text.trim().to_string(), Vec::new());
+                }
+                Ok(_) => {
+                    self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                        text: render_plain("❌ La transcripción quedó vacía."),
+                        markup: None,
+                    });
+                }
+                Err(error) => {
+                    self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                        text: render_plain(&format!("❌ Error de transcripción: {error}")),
+                        markup: None,
+                    });
+                }
+            }
+            return;
+        }
+
+        if bytes.len() > MAX_MEDIA_BYTES {
+            self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                text: render_plain("❌ El adjunto supera el límite de 16 MiB."),
+                markup: None,
+            });
+            return;
+        }
+        match self.rpc_ingest_media(&filename, &bytes) {
+            Ok(media_id) => {
+                let text = if caption.is_empty() {
+                    String::new()
+                } else {
+                    SizeUnit::Utf16Units
+                        .split_prefix(caption, 4096)
+                        .0
+                        .to_string()
+                };
+                self.enqueue_pending(chat_id, text, vec![media_id]);
+            }
+            Err(RpcError::Disconnected) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ Daemon desconectado; adjunto no enviado."),
+                    markup: None,
+                });
+            }
+            Err(RpcError::Daemon { code, message }) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(&format!("❌ Adjunto rechazado: {code}: {message}")),
+                    markup: None,
+                });
+            }
+        }
     }
 
     fn handle_command(&mut self, chat_id: i64, rest: &str) {
@@ -1823,23 +2707,33 @@ impl App {
         let cmd_full = parts.next().unwrap_or("");
         let cmd = cmd_full.split('@').next().unwrap_or(cmd_full);
         let arg = parts.next().map(str::trim).unwrap_or("");
-        let chat = self.chat_mut(chat_id);
         match cmd {
-            "start" | "help" => enqueue_text(
-                chat,
-                "Comandos:\n/session — muestra la sesión actual\n/session <nombre> — cambia de sesión\nCualquier otro texto se envía como prompt.",
-                None,
-            ),
+            "start" | "help" => {
+                let chat = self.chat_mut(chat_id);
+                enqueue_text(
+                    chat,
+                    "Comandos:\n/sessions — lista y cambia de sesión\n/session <nombre> — cambia de sesión directamente\n/new [nombre] — crea una sesión nueva\n/abort — cancela el turno activo\n/rename <nombre> — renombra la sesión actual\n/model [id] — lista o cambia el modelo\n/plan [on|off] y /build — modo plan/build\nCualquier otro texto, foto, documento o nota de voz se envía como prompt.",
+                    None,
+                );
+            }
             "session" => {
                 if arg.is_empty() {
-                    let msg = format!("Sesión activa: {}", chat.session);
+                    let msg = format!("Sesión activa: {}", self.chat_mut(chat_id).session);
+                    let chat = self.chat_mut(chat_id);
                     enqueue_text(chat, &msg, None);
                 } else if is_valid_session_name(arg) {
+                    if self.chat_mut(chat_id).turn.is_some() {
+                        let chat = self.chat_mut(chat_id);
+                        enqueue_text(chat, "Hay un turno activo; usa /abort primero.", None);
+                        return;
+                    }
+                    let chat = self.chat_mut(chat_id);
                     chat.session = arg.to_string();
                     chat.session_id = None;
                     let msg = format!("Sesión activa: {arg}");
                     enqueue_text(chat, &msg, None);
                 } else {
+                    let chat = self.chat_mut(chat_id);
                     enqueue_text(
                         chat,
                         "Nombre de sesión inválido (1..64 ASCII: A-Z a-z 0-9 . _ -).",
@@ -1847,7 +2741,377 @@ impl App {
                     );
                 }
             }
-            _ => enqueue_text(chat, "Comando no reconocido. Usa /session <nombre>.", None),
+            "sessions" => self.cmd_sessions(chat_id),
+            "new" => self.cmd_new(chat_id, arg),
+            "abort" => self.cmd_abort(chat_id),
+            "rename" => self.cmd_rename(chat_id, arg),
+            "model" => self.cmd_model(chat_id, arg),
+            "plan" => self.cmd_plan(chat_id, arg),
+            "build" => self.cmd_plan(chat_id, "off"),
+            _ => {
+                let chat = self.chat_mut(chat_id);
+                enqueue_text(
+                    chat,
+                    "Comando no reconocido. Usa /help o /session <nombre>.",
+                    None,
+                );
+            }
+        }
+    }
+
+    fn cmd_sessions(&mut self, chat_id: i64) {
+        let result = match self.rpc::<SessionListRes>("session.list", &serde_json::json!({})) {
+            Ok(r) => r,
+            Err(RpcError::Disconnected) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ Daemon desconectado."),
+                    markup: None,
+                });
+                return;
+            }
+            Err(RpcError::Daemon { code, message }) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(&format!("❌ session.list falló: {code}: {message}")),
+                    markup: None,
+                });
+                return;
+            }
+        };
+        if result.sessions.is_empty() {
+            let chat = self.chat_mut(chat_id);
+            enqueue_text(
+                chat,
+                "No hay sesiones todavía. Usa /new para crear una.",
+                None,
+            );
+            return;
+        }
+        let current = self.chat_mut(chat_id).session.clone();
+        let shown: Vec<&SessionSummaryRes> =
+            result.sessions.iter().take(SESSION_BUTTON_PAGE).collect();
+        let mut rows = Vec::new();
+        let mut choices = Vec::with_capacity(shown.len());
+        let mut text = String::from("Sesiones:\n");
+        for (idx, s) in shown.iter().enumerate() {
+            let marker = if s.name == current { " *" } else { "" };
+            let active = if s.active { " (activa)" } else { "" };
+            text.push_str(&format!(
+                "{}. {}{}{} — {}\n",
+                idx + 1,
+                s.name,
+                marker,
+                active,
+                s.model
+            ));
+            let label = if s.name.chars().count() > 28 {
+                format!("{}…", s.name.chars().take(27).collect::<String>())
+            } else {
+                s.name.clone()
+            };
+            rows.push(vec![InlineKeyboardButton {
+                text: label,
+                callback_data: format!("s:{idx}"),
+            }]);
+            choices.push(s.name.clone());
+        }
+        if result.sessions.len() > shown.len() {
+            text.push_str(&format!(
+                "… y {} sesiones más (no mostradas).\n",
+                result.sessions.len() - shown.len()
+            ));
+        }
+        let chat = self.chat_mut(chat_id);
+        chat.session_choices = choices;
+        enqueue_text(
+            chat,
+            text.trim_end(),
+            Some(InlineKeyboardMarkup {
+                inline_keyboard: rows,
+            }),
+        );
+    }
+
+    fn cmd_new(&mut self, chat_id: i64, arg: &str) {
+        if self.chat_mut(chat_id).turn.is_some() {
+            let chat = self.chat_mut(chat_id);
+            enqueue_text(chat, "Hay un turno activo; usa /abort primero.", None);
+            return;
+        }
+        let name = if arg.is_empty() {
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("tg-{chat_id}-{ms}")
+        } else if is_valid_session_name(arg) {
+            arg.to_string()
+        } else {
+            let chat = self.chat_mut(chat_id);
+            enqueue_text(
+                chat,
+                "Nombre de sesión inválido (1..64 ASCII: A-Z a-z 0-9 . _ -).",
+                None,
+            );
+            return;
+        };
+        match self.rpc::<SessionOpenRes>("session.create", &NameParam { name: &name }) {
+            Ok(res) => {
+                let chat = self.chat_mut(chat_id);
+                chat.session = name.clone();
+                chat.session_id = Some(res.session_id);
+                chat.pending_prompts.clear();
+                let msg = format!("Sesión nueva: {name}");
+                enqueue_text(chat, &msg, None);
+            }
+            Err(RpcError::Disconnected) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ Daemon desconectado."),
+                    markup: None,
+                });
+            }
+            Err(RpcError::Daemon { code, message }) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(&format!(
+                        "❌ No se pudo crear la sesión: {code}: {message}"
+                    )),
+                    markup: None,
+                });
+            }
+        }
+    }
+
+    fn cmd_abort(&mut self, chat_id: i64) {
+        let (session, turn_id) = match self.chats.get(&chat_id) {
+            Some(chat) => (chat.session.clone(), chat.turn.as_ref().map(|t| t.turn_id)),
+            None => return,
+        };
+        match self.rpc::<TurnCancelRes>(
+            "turn.cancel",
+            &TurnCancelParam {
+                session: &session,
+                turn_id,
+            },
+        ) {
+            Ok(res) => {
+                let chat = self.chat_mut(chat_id);
+                chat.pending_prompts.clear();
+                let msg = if res.cancelled {
+                    "⏹️ Turno cancelado."
+                } else {
+                    "No hay turno activo."
+                };
+                enqueue_text(chat, msg, None);
+            }
+            Err(RpcError::Disconnected) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ Daemon desconectado."),
+                    markup: None,
+                });
+            }
+            Err(RpcError::Daemon { code, message }) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(&format!("❌ No se pudo cancelar: {code}: {message}")),
+                    markup: None,
+                });
+            }
+        }
+    }
+
+    fn cmd_rename(&mut self, chat_id: i64, arg: &str) {
+        if arg.is_empty() {
+            let chat = self.chat_mut(chat_id);
+            enqueue_text(chat, "Uso: /rename <nuevo_nombre>", None);
+            return;
+        }
+        if !is_valid_session_name(arg) {
+            let chat = self.chat_mut(chat_id);
+            enqueue_text(
+                chat,
+                "Nombre de sesión inválido (1..64 ASCII: A-Z a-z 0-9 . _ -).",
+                None,
+            );
+            return;
+        }
+        let old = self.chat_mut(chat_id).session.clone();
+        match self.rpc::<SessionRenameRes>(
+            "session.rename",
+            &SessionRenameParam {
+                session: &old,
+                new_name: arg,
+            },
+        ) {
+            Ok(res) => {
+                let chat = self.chat_mut(chat_id);
+                chat.session = res.name.clone();
+                let msg = format!("Sesión renombrada: {}", res.name);
+                enqueue_text(chat, &msg, None);
+            }
+            Err(RpcError::Disconnected) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ Daemon desconectado."),
+                    markup: None,
+                });
+            }
+            Err(RpcError::Daemon { code, message }) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(&format!("❌ No se pudo renombrar: {code}: {message}")),
+                    markup: None,
+                });
+            }
+        }
+    }
+
+    fn cmd_model(&mut self, chat_id: i64, arg: &str) {
+        if !arg.is_empty() {
+            let session = self.chat_mut(chat_id).session.clone();
+            if self.ensure_session(chat_id, &session).is_err() {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ No se pudo abrir la sesión."),
+                    markup: None,
+                });
+                return;
+            }
+            match self.rpc::<ModelSetRes>(
+                "model.set",
+                &SessionModelParam {
+                    session: &session,
+                    model: arg,
+                },
+            ) {
+                Ok(res) => {
+                    let chat = self.chat_mut(chat_id);
+                    let msg = format!("Modelo actual: {}", res.model);
+                    enqueue_text(chat, &msg, None);
+                }
+                Err(RpcError::Daemon { code, message }) => {
+                    self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                        text: render_plain(&format!("❌ model.set falló: {code}: {message}")),
+                        markup: None,
+                    });
+                }
+                Err(RpcError::Disconnected) => {
+                    self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                        text: render_plain("❌ Daemon desconectado."),
+                        markup: None,
+                    });
+                }
+            }
+            return;
+        }
+        let result = match self.rpc::<ModelListRes>("model.list", &serde_json::json!({})) {
+            Ok(r) => r,
+            Err(RpcError::Daemon { code, message }) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(&format!("❌ model.list falló: {code}: {message}")),
+                    markup: None,
+                });
+                return;
+            }
+            Err(RpcError::Disconnected) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ Daemon desconectado."),
+                    markup: None,
+                });
+                return;
+            }
+        };
+        if result.models.is_empty() {
+            let chat = self.chat_mut(chat_id);
+            enqueue_text(chat, "No hay modelos disponibles.", None);
+            return;
+        }
+        let shown: Vec<&ModelEntryRes> = result.models.iter().take(MODEL_BUTTON_PAGE).collect();
+        let mut rows = Vec::new();
+        let mut choices = Vec::with_capacity(shown.len());
+        let mut text = String::from("Modelos (toca para cambiar):\n");
+        for (idx, m) in shown.iter().enumerate() {
+            text.push_str(&format!("{}. {}\n", idx + 1, m.id));
+            let label = if m.id.chars().count() > 40 {
+                format!("{}…", m.id.chars().take(39).collect::<String>())
+            } else {
+                m.id.clone()
+            };
+            rows.push(vec![InlineKeyboardButton {
+                text: label,
+                callback_data: format!("m:{idx}"),
+            }]);
+            choices.push(m.id.clone());
+        }
+        let chat = self.chat_mut(chat_id);
+        chat.model_choices = choices;
+        enqueue_text(
+            chat,
+            text.trim_end(),
+            Some(InlineKeyboardMarkup {
+                inline_keyboard: rows,
+            }),
+        );
+    }
+
+    fn cmd_plan(&mut self, chat_id: i64, arg: &str) {
+        let session = self.chat_mut(chat_id).session.clone();
+        if self.ensure_session(chat_id, &session).is_err() {
+            self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                text: render_plain("❌ No se pudo abrir la sesión."),
+                markup: None,
+            });
+            return;
+        }
+        let current = match self.rpc::<PlanRes>("plan.get", &SessionParam { session: &session }) {
+            Ok(r) => r.plan,
+            Err(RpcError::Daemon { code, message }) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(&format!("❌ plan.get falló: {code}: {message}")),
+                    markup: None,
+                });
+                return;
+            }
+            Err(RpcError::Disconnected) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ Daemon desconectado."),
+                    markup: None,
+                });
+                return;
+            }
+        };
+        let on = match arg.to_ascii_lowercase().as_str() {
+            "" | "toggle" => !current,
+            "on" | "plan" => true,
+            "off" | "build" => false,
+            _ => {
+                let chat = self.chat_mut(chat_id);
+                enqueue_text(chat, "Uso: /plan [on|off] o /build", None);
+                return;
+            }
+        };
+        match self.rpc::<PlanRes>(
+            "plan.set",
+            &PlanSetParam {
+                session: &session,
+                on,
+            },
+        ) {
+            Ok(res) => {
+                let chat = self.chat_mut(chat_id);
+                let msg = if res.plan {
+                    "Plan mode: activado"
+                } else {
+                    "Plan mode: desactivado"
+                };
+                enqueue_text(chat, msg, None);
+            }
+            Err(RpcError::Daemon { code, message }) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(&format!("❌ plan.set falló: {code}: {message}")),
+                    markup: None,
+                });
+            }
+            Err(RpcError::Disconnected) => {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain("❌ Daemon desconectado."),
+                    markup: None,
+                });
+            }
         }
     }
 
@@ -1862,9 +3126,80 @@ impl App {
                 decision,
             };
             match self.rpc_ignore("permissions.reply", &params) {
-                Ok(()) => answer_label = label.to_string(),
+                Ok(()) => {
+                    answer_label = label.to_string();
+                    if let Some((cid, message_id, original)) = self.perm_msg.remove(&permission_id)
+                    {
+                        let text = format!("{original}\n\nResultado: {label}");
+                        let chat = self.chat_mut(cid);
+                        chat.outbox.push_back(OutboxItem::Edit {
+                            message_id,
+                            text: render_plain(&text),
+                            markup: Some(InlineKeyboardMarkup {
+                                inline_keyboard: Vec::new(),
+                            }),
+                        });
+                    }
+                }
                 Err(RpcError::Daemon { .. }) => answer_label = "Permiso expirado".into(),
                 Err(RpcError::Disconnected) => answer_label = "Daemon desconectado".into(),
+            }
+        } else if let Some(rest) = data.strip_prefix("s:")
+            && let Ok(idx) = rest.parse::<usize>()
+        {
+            let choice = self
+                .chats
+                .get(&chat_id)
+                .and_then(|c| c.session_choices.get(idx).cloned());
+            if let Some(name) = choice {
+                if self.chat_mut(chat_id).turn.is_some() {
+                    answer_label = "Turno activo".into();
+                } else {
+                    self.chat_mut(chat_id).session = name.clone();
+                    self.chat_mut(chat_id).session_id = None;
+                    match self.ensure_session(chat_id, &name) {
+                        Ok(()) => {
+                            answer_label = "Sesión cambiada".into();
+                            self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                                text: render_plain(&format!("Sesión activa: {name}")),
+                                markup: None,
+                            });
+                        }
+                        Err(RpcError::Daemon { .. }) => answer_label = "No se pudo abrir".into(),
+                        Err(RpcError::Disconnected) => answer_label = "Daemon desconectado".into(),
+                    }
+                }
+            }
+        } else if let Some(rest) = data.strip_prefix("m:")
+            && let Ok(idx) = rest.parse::<usize>()
+        {
+            let choice = self
+                .chats
+                .get(&chat_id)
+                .and_then(|c| c.model_choices.get(idx).cloned());
+            if let Some(model) = choice {
+                let session = self.chat_mut(chat_id).session.clone();
+                if self.ensure_session(chat_id, &session).is_err() {
+                    answer_label = "Sesión no disponible".into();
+                } else {
+                    match self.rpc::<ModelSetRes>(
+                        "model.set",
+                        &SessionModelParam {
+                            session: &session,
+                            model: &model,
+                        },
+                    ) {
+                        Ok(res) => {
+                            answer_label = format!("Modelo: {}", res.model);
+                            self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                                text: render_plain(&format!("Modelo actual: {}", res.model)),
+                                markup: None,
+                            });
+                        }
+                        Err(RpcError::Daemon { .. }) => answer_label = "Modelo rechazado".into(),
+                        Err(RpcError::Disconnected) => answer_label = "Daemon desconectado".into(),
+                    }
+                }
             }
         }
         let chat = self.chat_mut(chat_id);
@@ -1908,8 +3243,14 @@ impl App {
                 },
             ]],
         };
+        let rendered = render_plain(&text);
         let chat = self.chat_mut(chat_id);
-        enqueue_text(chat, &text, Some(markup));
+        chat.outbox.push_back(OutboxItem::SendPermission {
+            permission_id,
+            text: rendered,
+            original: text,
+            markup,
+        });
     }
 
     fn process_daemon_events(&mut self) {
@@ -2050,7 +3391,9 @@ impl App {
                 };
                 let params = TurnSendParam {
                     name: &session_name,
-                    prompt: &prompt,
+                    prompt: &prompt.text,
+                    media_ids: (!prompt.media_ids.is_empty())
+                        .then_some(prompt.media_ids.as_slice()),
                 };
                 match self.rpc::<TurnAcceptedRes>("turn.send", &params) {
                     Ok(accepted) => {
@@ -2101,6 +3444,26 @@ impl App {
                     text: text.clone(),
                 },
                 OutboxItem::Send { text, markup } => BotPlan::SendOutbox {
+                    text: text.clone(),
+                    markup: markup.clone(),
+                },
+                OutboxItem::SendPermission {
+                    permission_id,
+                    text,
+                    original,
+                    markup,
+                } => BotPlan::SendPermission {
+                    permission_id: *permission_id,
+                    text: text.clone(),
+                    original: original.clone(),
+                    markup: markup.clone(),
+                },
+                OutboxItem::Edit {
+                    message_id,
+                    text,
+                    markup,
+                } => BotPlan::EditOutbox {
+                    message_id: *message_id,
                     text: text.clone(),
                     markup: markup.clone(),
                 },
@@ -2225,6 +3588,66 @@ impl App {
                         Err(error) => {
                             self.pacer.note_call(chat_id, done_at, None);
                             eprintln!("mcode-tg: sendMessage failed: {error}");
+                            if let Some(chat) = self.chats.get_mut(&chat_id) {
+                                chat.outbox.pop_front();
+                            }
+                        }
+                    }
+                }
+                BotPlan::SendPermission {
+                    permission_id,
+                    text,
+                    original,
+                    markup,
+                } => {
+                    let result = self.bot.send_message(chat_id, &text, Some(&markup));
+                    let done_at = Instant::now();
+                    match result {
+                        Ok(message_id) => {
+                            self.pacer.note_call(chat_id, done_at, None);
+                            self.perm_msg
+                                .insert(permission_id, (chat_id, message_id, original));
+                            if let Some(chat) = self.chats.get_mut(&chat_id) {
+                                chat.outbox.pop_front();
+                            }
+                        }
+                        Err(BotError::RateLimited(retry_after)) => {
+                            self.pacer.note_call(chat_id, done_at, Some(retry_after));
+                        }
+                        Err(error) => {
+                            self.pacer.note_call(chat_id, done_at, None);
+                            eprintln!("mcode-tg: sendMessage (permiso) failed: {error}");
+                            if let Some(chat) = self.chats.get_mut(&chat_id) {
+                                chat.outbox.pop_front();
+                            }
+                        }
+                    }
+                }
+                BotPlan::EditOutbox {
+                    message_id,
+                    text,
+                    markup,
+                } => {
+                    let result = self.bot.edit_message_with_markup(
+                        chat_id,
+                        message_id,
+                        &text,
+                        markup.as_ref(),
+                    );
+                    let done_at = Instant::now();
+                    match result {
+                        Ok(()) => {
+                            self.pacer.note_call(chat_id, done_at, None);
+                            if let Some(chat) = self.chats.get_mut(&chat_id) {
+                                chat.outbox.pop_front();
+                            }
+                        }
+                        Err(BotError::RateLimited(retry_after)) => {
+                            self.pacer.note_call(chat_id, done_at, Some(retry_after));
+                        }
+                        Err(error) => {
+                            self.pacer.note_call(chat_id, done_at, None);
+                            eprintln!("mcode-tg: editMessageText (permiso) failed: {error}");
                             if let Some(chat) = self.chats.get_mut(&chat_id) {
                                 chat.outbox.pop_front();
                             }
@@ -2469,6 +3892,7 @@ mod tests {
             allowed: Allowed::Anyone,
             api: ApiBase::parse("http://127.0.0.1:1").unwrap(),
             poll_timeout_s: 1,
+            stt: None,
         };
         let bot = Arc::new(BotClient::new(cfg.api.clone(), cfg.token.clone()).unwrap());
         let (wake_rd, wake_wr) = make_pipe().unwrap();
@@ -2496,32 +3920,33 @@ mod tests {
 
     #[test]
     fn offset_is_monotonic_and_confirms_unauthorized_updates() {
+        fn text_msg(user: i64, chat: i64, text: &str) -> TgMessage {
+            TgMessage {
+                from: Some(TgUser { id: user }),
+                chat: TgChat { id: chat },
+                date: 0,
+                text: Some(text.into()),
+                caption: None,
+                photo: None,
+                document: None,
+                audio: None,
+                voice: None,
+            }
+        }
         let updates = vec![
             TgUpdate {
                 update_id: 10,
-                message: Some(TgMessage {
-                    from: Some(TgUser { id: 99 }),
-                    chat: TgChat { id: 99 },
-                    text: Some("unauthorized".into()),
-                }),
+                message: Some(text_msg(99, 99, "unauthorized")),
                 callback_query: None,
             },
             TgUpdate {
                 update_id: 11,
-                message: Some(TgMessage {
-                    from: Some(TgUser { id: 7 }),
-                    chat: TgChat { id: 7 },
-                    text: Some("/start".into()),
-                }),
+                message: Some(text_msg(7, 7, "/start")),
                 callback_query: None,
             },
             TgUpdate {
                 update_id: 12,
-                message: Some(TgMessage {
-                    from: Some(TgUser { id: 99 }),
-                    chat: TgChat { id: 99 },
-                    text: Some("still unauthorized".into()),
-                }),
+                message: Some(text_msg(99, 99, "still unauthorized")),
                 callback_query: None,
             },
         ];
@@ -2537,7 +3962,8 @@ mod tests {
             out,
             vec![Inbound::Message {
                 chat_id: 7,
-                text: "/start".into()
+                text: "/start".into(),
+                media: None,
             }]
         );
         // Replayed older update is ignored and cannot move the offset backwards.
@@ -2545,11 +3971,7 @@ mod tests {
         parse_updates(
             vec![TgUpdate {
                 update_id: 11,
-                message: Some(TgMessage {
-                    from: Some(TgUser { id: 7 }),
-                    chat: TgChat { id: 7 },
-                    text: Some("dup".into()),
-                }),
+                message: Some(text_msg(7, 7, "dup")),
                 callback_query: None,
             }],
             &mut offset,
@@ -2683,6 +4105,167 @@ mod tests {
             turn.blocks.last().map(|b| &b.kind),
             Some(Kind::Notice)
         ));
+    }
+
+    #[test]
+    fn media_extraction_and_stale_updates_are_filtered() {
+        let now = unix_now_secs();
+        let photo = TgMessage {
+            from: Some(TgUser { id: 7 }),
+            chat: TgChat { id: 7 },
+            date: now,
+            text: None,
+            caption: Some("mira".into()),
+            photo: Some(vec![
+                TgPhotoSize {
+                    file_id: "small".into(),
+                    file_size: Some(10),
+                },
+                TgPhotoSize {
+                    file_id: "large".into(),
+                    file_size: Some(99),
+                },
+            ]),
+            document: None,
+            audio: None,
+            voice: None,
+        };
+        let media = extract_media(&photo).expect("photo media");
+        assert_eq!(media.kind, MediaKind::Photo);
+        assert_eq!(media.file_id, "large");
+        assert_eq!(media.mime.as_deref(), Some("image/jpeg"));
+
+        let voice = TgMessage {
+            from: Some(TgUser { id: 7 }),
+            chat: TgChat { id: 7 },
+            date: now,
+            text: None,
+            caption: None,
+            photo: None,
+            document: None,
+            audio: None,
+            voice: Some(TgFile {
+                file_id: "voice-1".into(),
+                file_name: None,
+                mime_type: None,
+                file_size: Some(123),
+            }),
+        };
+        let media = extract_media(&voice).expect("voice media");
+        assert_eq!(media.kind, MediaKind::Voice);
+        assert_eq!(media.mime.as_deref(), Some("audio/ogg"));
+
+        let allowed = Allowed::Users(vec![7]);
+        let mut offset = 0;
+        let mut out = Vec::new();
+        parse_updates(
+            vec![
+                TgUpdate {
+                    update_id: 1,
+                    message: Some(TgMessage {
+                        from: Some(TgUser { id: 7 }),
+                        chat: TgChat { id: 7 },
+                        date: now - 120,
+                        text: Some("viejo".into()),
+                        caption: None,
+                        photo: None,
+                        document: None,
+                        audio: None,
+                        voice: None,
+                    }),
+                    callback_query: None,
+                },
+                TgUpdate {
+                    update_id: 2,
+                    message: Some(photo),
+                    callback_query: None,
+                },
+            ],
+            &mut offset,
+            &allowed,
+            &mut out,
+        );
+        assert_eq!(offset, 3);
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            Inbound::Message {
+                chat_id,
+                text,
+                media,
+            } => {
+                assert_eq!(*chat_id, 7);
+                assert_eq!(text, "mira");
+                assert_eq!(media.as_ref().unwrap().kind, MediaKind::Photo);
+            }
+            other => panic!("unexpected inbound: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_file_detection_by_mime_and_extension() {
+        assert!(is_text_file("text/plain; charset=utf-8", "a.bin"));
+        assert!(is_text_file("application/octet-stream", "notes.md"));
+        assert!(!is_text_file("application/pdf", "doc.pdf"));
+        assert!(!is_text_file("image/png", "pic.png"));
+    }
+
+    #[test]
+    fn stt_multipart_posts_file_and_parses_text() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut head_end = None;
+            while head_end.is_none() {
+                let n = sock.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                head_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+            }
+            let head_end = head_end.unwrap();
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            assert!(head.starts_with("POST /v1/audio/transcriptions HTTP/1.1"));
+            assert!(head.contains("Authorization: Bearer stt-key"));
+            assert!(head.contains("multipart/form-data; boundary="));
+            let content_length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap();
+            while buf.len() < head_end + 4 + content_length {
+                let n = sock.read(&mut tmp).unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = &buf[head_end + 4..head_end + 4 + content_length];
+            assert!(body.windows(5).any(|w| w == b"audio"));
+            assert!(body.windows(4).any(|w| w == b"OGG!"));
+            let body = r#"{"text":"hola voz"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+        let stt = SttConfig {
+            base: ApiBase::parse(&format!("http://127.0.0.1:{port}/v1")).unwrap(),
+            api_key: "stt-key".into(),
+            model: "whisper-test".into(),
+            json_format: false,
+            language: None,
+        };
+        let bot = BotClient::new(
+            ApiBase::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+            "token".into(),
+        )
+        .unwrap();
+        let text = bot
+            .transcribe(&stt, b"OGG!audio", "v.ogg", "audio/ogg")
+            .unwrap();
+        assert_eq!(text, "hola voz");
+        handle.join().unwrap();
     }
 
     #[test]

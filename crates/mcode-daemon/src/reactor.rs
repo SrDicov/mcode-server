@@ -28,8 +28,9 @@ use mcode_core::mcd::{
     write_session_wal_action_result, write_turn_accepted_result, write_turn_cancel_result,
     write_turn_delta, write_turn_done,
 };
+use mcode_core::model_caps::supports_mime;
 use mcode_core::slot::{FdEntry, FdKind, SessionState};
-use mcode_core::{MAX_MCD_LINE, MAX_QUEUE, SHUTDOWN_DRAIN_MS, TURN_BUF_TTL_MS, Usage};
+use mcode_core::{MAX_MCD_LINE, MAX_QUEUE, Role, SHUTDOWN_DRAIN_MS, TURN_BUF_TTL_MS, Usage};
 
 use crate::config::{Decision, RuntimeConfig, load_config};
 use crate::error::{Error, Result};
@@ -42,10 +43,13 @@ use crate::mcp::McpManager;
 use crate::media::{MAX_MEDIA_BYTES, MediaStore, read_regular_fd_capped};
 use crate::memory::{DiagLog, IoSlot, IoSlotPool, read_smaps_rollup};
 use crate::provider::{
-    TurnDriver, TurnStep, UpstreamPhase, build_chat_http_request_with_tools, clip_utf8_slice,
+    TurnDriver, TurnStep, UpstreamPhase, build_chat_http_request_with_media, clip_utf8_slice,
 };
 use crate::sandbox::SandboxPlan;
-use crate::session::{QueuedTurn, SessionManager, ToolCallMsg, is_valid_effort, is_valid_model_id};
+use crate::session::{
+    MediaRef, QueuedTurn, SessionManager, ToolCallMsg, TranscriptMsg, is_valid_effort,
+    is_valid_model_id,
+};
 use crate::tls::{BaseUrl, LazyTlsConfig};
 use crate::tools::{
     Ext, McpTool, PluginSpec, ToolEnv, discover_plugins, discover_skills_in,
@@ -219,8 +223,21 @@ pub struct DaemonConfig {
     pub default_model: String,
     pub default_effort: String,
     pub api_key: Option<String>,
+    pub official_base_url: BaseUrl,
+    pub official_api_key: Option<String>,
+    pub official_models: Vec<String>,
     pub version: &'static str,
     pub workdir: PathBuf,
+}
+
+impl DaemonConfig {
+    fn upstream_for_model(&self, model: &str) -> (&BaseUrl, Option<&str>) {
+        if self.official_api_key.is_some() && self.official_models.iter().any(|m| m == model) {
+            (&self.official_base_url, self.official_api_key.as_deref())
+        } else {
+            (&self.base_url, self.api_key.as_deref())
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -961,8 +978,15 @@ impl DaemonReactor {
             Method::TurnCancel => self.handle_turn_cancel(req_id, env.params_raw, out),
             Method::ModelList => {
                 let env_models = std::env::var("MCODE_MODELS").ok();
-                let catalog =
+                let mut catalog =
                     crate::session::model_catalog(env_models.as_deref(), &self.cfg.default_model);
+                if self.cfg.official_api_key.is_some() {
+                    for id in &self.cfg.official_models {
+                        if !catalog.iter().any(|(known, ..)| known == id) {
+                            catalog.push((id.clone(), 1_048_576, 393_216, true));
+                        }
+                    }
+                }
                 let entries: Vec<ModelEntry<'_>> = catalog
                     .iter()
                     .map(
@@ -1019,7 +1043,17 @@ impl DaemonReactor {
                     )
                 })?;
                 let bytes = read_regular_fd_capped(fd, MAX_MEDIA_BYTES)?;
-                let meta = self.media.insert(&bytes)?;
+                let mut name_buf = [0u8; 256];
+                let name = match p.name {
+                    Some(n) => Some(n.unescape_into(&mut name_buf).map_err(|_| {
+                        Error::Mcd(
+                            ErrorCode::BadRequest,
+                            "media name is invalid or too long".into(),
+                        )
+                    })?),
+                    None => None,
+                };
+                let meta = self.media.insert_named(&bytes, name)?;
                 let text = if p.extract_text {
                     Some(crate::media::extract_text(
                         meta.kind,
@@ -1437,12 +1471,16 @@ impl DaemonReactor {
         };
         let tools = self.tools_json_for_session(pt.session_id);
         let model = self.sessions.sessions[sidx].model.clone();
-        let req_bytes = match build_chat_http_request_with_tools(
-            &self.cfg.base_url,
-            self.cfg.api_key.as_deref(),
+        let (base_url, api_key) = self.cfg.upstream_for_model(&model);
+        let req_bytes = match build_chat_http_request_with_media(
+            base_url,
+            api_key,
             &model,
             &self.sessions.sessions[sidx].messages,
+            None,
             Some(&tools),
+            Some(&mut self.media),
+            &self.cfg.workdir,
         ) {
             Ok(b) => b,
             Err(e) => {
@@ -1450,6 +1488,7 @@ impl DaemonReactor {
                 return;
             }
         };
+        let base_url = base_url.clone();
         let io_slot = match self.pool.acquire() {
             Ok(s) => s,
             Err(e) => {
@@ -1462,13 +1501,7 @@ impl DaemonReactor {
         if let Some(slot) = self.sessions.slab.slots.get_mut(slot_idx as usize) {
             slot.state = SessionState::Connect;
         }
-        let mut drv = TurnDriver::new(
-            pt.turn_id,
-            pt.session_id,
-            self.cfg.base_url.clone(),
-            req_bytes,
-            io_slot,
-        );
+        let mut drv = TurnDriver::new(pt.turn_id, pt.session_id, base_url, req_bytes, io_slot);
         drv.reasoning_buf = pt.reasoning_buf;
         drv.content_buf = pt.content_buf;
         drv.seq = pt.seq;
@@ -1833,16 +1866,32 @@ impl DaemonReactor {
             .unescape_into(&mut prompt_buf)
             .map_err(|_| Error::Mcd(ErrorCode::BadRequest, "invalid prompt encoding".into()))?
             .to_string();
-        if prompt.trim().is_empty() {
+        let sidx = self.sessions.resolve_idx(p.selector.session_id, name)?;
+        let sid = self.sessions.sessions[sidx].session_id;
+        self.clients[cidx].subscribed_sessions.insert(sid);
+        let model = self.sessions.sessions[sidx].model.clone();
+        let mut media = Vec::with_capacity(p.media_slice().len());
+        for &mid in p.media_slice() {
+            let (_, meta) = self.media.fetch(mid)?;
+            if !supports_mime(&model, meta.mime) {
+                return Err(Error::Mcd(
+                    ErrorCode::Unsupported,
+                    format!("model {model} does not support {} attachments", meta.mime),
+                ));
+            }
+            media.push(MediaRef {
+                id: meta.id,
+                mime: meta.mime.to_string(),
+                name: self.media.name_of(mid),
+                size: meta.size as u64,
+            });
+        }
+        if prompt.trim().is_empty() && media.is_empty() {
             return Err(Error::Mcd(
                 ErrorCode::BadRequest,
                 "prompt cannot be empty".into(),
             ));
         }
-
-        let sidx = self.sessions.resolve_idx(p.selector.session_id, name)?;
-        let sid = self.sessions.sessions[sidx].session_id;
-        self.clients[cidx].subscribed_sessions.insert(sid);
 
         let turn_id = self.sessions.next_turn_id();
         let active = self.sessions.sessions[sidx].active_turn_id.is_some();
@@ -1853,41 +1902,63 @@ impl DaemonReactor {
                     format!("session queue full (MAX_QUEUE = {MAX_QUEUE})"),
                 ));
             }
-            self.sessions.sessions[sidx]
-                .queue
-                .push_back(QueuedTurn { turn_id, prompt });
+            self.sessions.sessions[sidx].queue.push_back(QueuedTurn {
+                turn_id,
+                prompt,
+                media,
+            });
             let pos = self.sessions.sessions[sidx].queue.len() as u32;
             self.clients[cidx].ensure_turn_cursor(turn_id);
             return write_turn_accepted_result(out, req_id, sid, turn_id, true, pos)
                 .map_err(|c| Error::Mcd(c, "turn.send response overflow".into()));
         }
 
-        self.start_turn_now(sidx, turn_id, &prompt)?;
+        self.start_turn_now(sidx, turn_id, &prompt, &media)?;
         self.clients[cidx].ensure_turn_cursor(turn_id);
         write_turn_accepted_result(out, req_id, sid, turn_id, false, 0)
             .map_err(|c| Error::Mcd(c, "turn.send response overflow".into()))
     }
 
-    fn start_turn_now(&mut self, sidx: usize, turn_id: u64, prompt: &str) -> Result<()> {
+    fn start_turn_now(
+        &mut self,
+        sidx: usize,
+        turn_id: u64,
+        prompt: &str,
+        media: &[MediaRef],
+    ) -> Result<()> {
         let wal_max = self.sessions.wal_max_bytes;
         let slot_idx = self.sessions.sessions[sidx].slot_idx;
         let generation = self.sessions.sessions[sidx].generation;
         let sid = self.sessions.sessions[sidx].session_id;
-        let seq = self.sessions.sessions[sidx].begin_user_turn(turn_id, prompt, wal_max)?;
         let tools_json = self.tools_json_for_session(sid);
-        let req_bytes = build_chat_http_request_with_tools(
-            &self.cfg.base_url,
-            self.cfg.api_key.as_deref(),
-            &self.sessions.sessions[sidx].model,
+        let model = self.sessions.sessions[sidx].model.clone();
+        let (base_url, api_key) = self.cfg.upstream_for_model(&model);
+        let extra = TranscriptMsg {
+            seq: self.sessions.sessions[sidx].next_seq,
+            role: Role::User,
+            content: prompt.to_string(),
+            media: media.to_vec(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        let req_bytes = build_chat_http_request_with_media(
+            base_url,
+            api_key,
+            &model,
             &self.sessions.sessions[sidx].messages,
+            Some(&extra),
             Some(&tools_json),
+            Some(&mut self.media),
+            &self.cfg.workdir,
         )?;
+        let base_url = base_url.clone();
+        let seq = self.sessions.sessions[sidx].begin_user_turn(turn_id, prompt, media, wal_max)?;
         let io_slot = self.pool.acquire()?;
         if let Some(slot) = self.sessions.slab.slots.get_mut(slot_idx as usize) {
             slot.turn_seq = u64::from(seq);
             slot.state = SessionState::Connect;
         }
-        let mut drv = TurnDriver::new(turn_id, sid, self.cfg.base_url.clone(), req_bytes, io_slot);
+        let mut drv = TurnDriver::new(turn_id, sid, base_url, req_bytes, io_slot);
         let step = drv.start_connect(&mut self.tls);
         for c in &mut self.clients {
             if c.subscribed_sessions.contains(&sid) {
@@ -2245,7 +2316,7 @@ impl DaemonReactor {
         }
         let next = self.sessions.sessions[sidx].queue.pop_front();
         if let Some(q) = next
-            && let Err(e) = self.start_turn_now(sidx, q.turn_id, &q.prompt)
+            && let Err(e) = self.start_turn_now(sidx, q.turn_id, &q.prompt, &q.media)
         {
             let sid = self.sessions.sessions[sidx].session_id;
             self.sessions.sessions[sidx].active_turn_id = None;
@@ -2590,7 +2661,7 @@ fn emit_slices_into_client(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{DEFAULT_EFFORT, DEFAULT_MODEL, now_ms};
+    use crate::session::{DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_OFFICIAL_BASE_URL, now_ms};
     use std::fs::File;
     use std::io::{BufRead, Read};
     use std::net::TcpListener;
@@ -2622,6 +2693,9 @@ mod tests {
             default_model: DEFAULT_MODEL.to_string(),
             default_effort: DEFAULT_EFFORT.to_string(),
             api_key: Some("test-key".into()),
+            official_base_url: BaseUrl::parse(DEFAULT_OFFICIAL_BASE_URL).unwrap(),
+            official_api_key: None,
+            official_models: Vec::new(),
             version: "0.1.0",
             workdir: std::env::current_dir().unwrap(),
         };
@@ -2813,6 +2887,9 @@ mod tests {
             default_model: DEFAULT_MODEL.to_string(),
             default_effort: DEFAULT_EFFORT.to_string(),
             api_key: Some("test-key".into()),
+            official_base_url: BaseUrl::parse(DEFAULT_OFFICIAL_BASE_URL).unwrap(),
+            official_api_key: None,
+            official_models: Vec::new(),
             version: "0.1.0",
             workdir: std::env::current_dir().unwrap(),
         };
@@ -2915,6 +2992,9 @@ mod tests {
             default_model: DEFAULT_MODEL.to_string(),
             default_effort: DEFAULT_EFFORT.to_string(),
             api_key: Some("test-key".into()),
+            official_base_url: BaseUrl::parse(DEFAULT_OFFICIAL_BASE_URL).unwrap(),
+            official_api_key: None,
+            official_models: Vec::new(),
             version: "0.1.0",
             workdir,
         };
@@ -3414,6 +3494,46 @@ mod tests {
     }
 
     #[test]
+    fn turn_send_rejects_attachment_for_text_only_model() {
+        let (sock_path, sig_w, daemon) =
+            spawn_daemon_with_mock("media_unsupported", "http://127.0.0.1:1");
+        let mut stream = UnixStream::connect(&sock_path).unwrap();
+        let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+
+        writeln!(
+            stream,
+            "{{\"id\":1,\"method\":\"session.open\",\"params\":{{\"name\":\"media\"}}}}"
+        )
+        .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"session_id\":1"), "{line}");
+
+        let png = b"\x89PNG\r\n\x1a\nunsupported-model-payload";
+        let in_fd = crate::ipc::create_sealed_memfd("test-media-unsupported", png).unwrap();
+        let ingest = "{\"id\":2,\"method\":\"media.ingest\",\"params\":{\"name\":\"pic.png\"}}\n";
+        crate::ipc::send_fd_with_bytes(stream.as_raw_fd(), ingest.as_bytes(), in_fd.as_raw_fd())
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"media_id\":1"), "{line}");
+
+        writeln!(
+            stream,
+            "{{\"id\":3,\"method\":\"turn.send\",\"params\":{{\"session\":\"media\",\"prompt\":\"\",\"media_ids\":[1]}}}}"
+        )
+        .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("E_UNSUPPORTED"), "{line}");
+        assert!(line.contains("does not support"), "{line}");
+
+        drop(reader);
+        drop(stream);
+        shutdown_daemon(sig_w, daemon);
+    }
+
+    #[test]
     fn two_pipelined_media_fetches_return_both_memfds() {
         let (sock_path, sig_w, daemon) = spawn_daemon_with_mock("media2", "http://127.0.0.1:1");
         let mut stream = UnixStream::connect(&sock_path).unwrap();
@@ -3473,5 +3593,38 @@ mod tests {
         }
         drop(stream);
         shutdown_daemon(sig_w, daemon);
+    }
+
+    #[test]
+    fn official_models_route_to_official_upstream_only_with_key() {
+        let mut cfg = DaemonConfig {
+            sock_path: PathBuf::new(),
+            state_dir: PathBuf::new(),
+            standalone: true,
+            yolo: false,
+            base_url: BaseUrl::parse("http://127.0.0.1:8090/v1").unwrap(),
+            default_model: DEFAULT_MODEL.to_string(),
+            default_effort: DEFAULT_EFFORT.to_string(),
+            api_key: Some("relay-key".into()),
+            official_base_url: BaseUrl::parse(DEFAULT_OFFICIAL_BASE_URL).unwrap(),
+            official_api_key: Some("official-key".into()),
+            official_models: vec!["deepseek-flash".into(), "deepseek-v4-pro".into()],
+            version: "0.1.0",
+            workdir: PathBuf::new(),
+        };
+        let (url, key) = cfg.upstream_for_model("deepseek-flash");
+        assert_eq!(url.host_header(), "api.deepseek.com");
+        assert_eq!(key, Some("official-key"));
+        let (url, key) = cfg.upstream_for_model("deepseek-v4-pro");
+        assert_eq!(url.host_header(), "api.deepseek.com");
+        assert_eq!(key, Some("official-key"));
+        let (url, key) = cfg.upstream_for_model("deepseek-v4.1-flash-free");
+        assert!(url.host_header().contains("127.0.0.1"));
+        assert_eq!(key, Some("relay-key"));
+
+        cfg.official_api_key = None;
+        let (url, key) = cfg.upstream_for_model("deepseek-flash");
+        assert!(url.host_header().contains("127.0.0.1"));
+        assert_eq!(key, Some("relay-key"));
     }
 }

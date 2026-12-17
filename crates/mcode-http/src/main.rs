@@ -1,6 +1,7 @@
 //! `mcode-http`: out-of-process HTTP/SSE adapter exposing the OpenCode API (`v1` + `v2`)
 //! over `mcd/1` Unix sockets and read-only WAL inspection.
 
+mod attach;
 mod auth;
 mod daemon;
 mod sse;
@@ -21,27 +22,28 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use attach::{MAX_FILES_PER_PROMPT, UploadFile, encode_base64, parse_file_input};
 use auth::{AuthConfig, should_send_www_authenticate};
-use daemon::{DaemonEvent, DaemonPool, DaemonResponse};
+use daemon::{DaemonEvent, DaemonPool, DaemonResponse, create_sealed_memfd};
 use sse::{EncodedEvent, SseFormat, SseTranslator, now_ms};
 use types::{
     CreateSessionReq, DEFAULT_AGENT_ID, DEFAULT_PROVIDER_ID, LocationProjectRef, LocationPublicRef,
-    McdHealthResult, McdModelListResult, McdPermissionsGetResult, McdSessionListResult,
-    McdSessionRemovedResult, McdSessionSummary, McdTurnAcceptedResult, ModelRefOut, MsgTimeCreated,
-    PROJECT_ID, PatchSessionReq, TokenUsageOut, V1HealthResp, V1PathResp, V1PermissionReplyReq,
-    V1ProjectInfo, V1PromptReq, V1ProvidersResp, V1SessionInfo, V1SessionTime, V2ConfigEntry,
-    V2Cursor, V2DataResp, V2ListResp, V2LocationInfo, V2ModelCapabilities, V2ModelInfo,
-    V2ModelLimit, V2ModelTime, V2PermissionReplyReq, V2PermissionReqView, V2ProjectInfo,
-    V2ProjectTime, V2PromptReq, V2ProviderInfo, V2ServerCaps, V2ServerInfoResp, V2ServerPaths,
-    V2SessionInfo, V2SessionTime, build_v1_messages, build_v2_messages, live_user_msg_id,
-    map_reply_decision, parse_perm_id, perm_request_id, session_id_to_name, session_name_to_id,
-    slugify_title, split_model_ref,
+    McdHealthResult, McdMediaIngestResult, McdModelListResult, McdPermissionsGetResult,
+    McdSessionListResult, McdSessionRemovedResult, McdSessionSummary, McdTurnAcceptedResult,
+    ModelRefInput, ModelRefOut, MsgTimeCreated, PROJECT_ID, PatchSessionReq, TokenUsageOut,
+    V1HealthResp, V1PathResp, V1PermissionReplyReq, V1ProjectInfo, V1PromptReq, V1ProvidersResp,
+    V1SessionInfo, V1SessionTime, V2ConfigEntry, V2Cursor, V2DataResp, V2ListResp, V2LocationInfo,
+    V2ModelCapabilities, V2ModelInfo, V2ModelLimit, V2ModelTime, V2PermissionReplyReq,
+    V2PermissionReqView, V2ProjectInfo, V2ProjectTime, V2PromptReq, V2ProviderInfo, V2ServerCaps,
+    V2ServerInfoResp, V2ServerPaths, V2SessionInfo, V2SessionTime, V2UserFile, build_v1_messages,
+    build_v2_messages, live_user_msg_id, map_reply_decision, parse_perm_id, perm_request_id,
+    session_id_to_name, session_name_to_id, slugify_title, split_model_ref,
 };
 use wal_read::{WalCache, WalMessage, WalRole};
 
 const DEFAULT_BIND: &str = "127.0.0.1:4096";
 const MAX_HTTP_HEAD: usize = 16 * 1024;
-const MAX_HTTP_BODY: usize = 1024 * 1024;
+const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
 const MAX_TCP_CLIENTS: usize = 64;
 const MAX_SSE_TX_BYTES: usize = 2 * 1024 * 1024;
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -74,6 +76,7 @@ struct Config {
     bind: SocketAddr,
     sock: PathBuf,
     sessions_dir: PathBuf,
+    media_dir: PathBuf,
     workdir: String,
     auth: AuthConfig,
     rate_limit_per_min: u32,
@@ -165,6 +168,7 @@ fn load_config() -> Result<Config, String> {
     let sock = sock_override.unwrap_or_else(default_sock_path);
     let state_dir = state_override.unwrap_or_else(default_state_dir);
     let sessions_dir = state_dir.join("sessions");
+    let media_dir = state_dir.join("media");
 
     let workdir_path = workdir_override
         .or_else(|| {
@@ -188,10 +192,18 @@ fn load_config() -> Result<Config, String> {
         bind,
         sock,
         sessions_dir,
+        media_dir,
         workdir,
         auth,
         rate_limit_per_min,
     })
+}
+
+fn ensure_private_dir(dir: &Path) {
+    if !dir.exists() {
+        let _ = fs::create_dir_all(dir);
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
 }
 
 fn ensure_sessions_dir(sessions_dir: &Path) {
@@ -201,10 +213,7 @@ fn ensure_sessions_dir(sessions_dir: &Path) {
         let _ = fs::create_dir_all(parent);
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
-    if !sessions_dir.exists() {
-        let _ = fs::create_dir_all(sessions_dir);
-        let _ = fs::set_permissions(sessions_dir, fs::Permissions::from_mode(0o700));
-    }
+    ensure_private_dir(sessions_dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -311,7 +320,7 @@ fn add_landlock_path(rs_fd: RawFd, path: &Path, access: u64) -> Result<(), Strin
     Ok(())
 }
 
-fn apply_self_landlock(sessions_dir: &Path) -> Result<(), String> {
+fn apply_self_landlock(sessions_dir: &Path, media_dir: &Path) -> Result<(), String> {
     let abi = query_landlock_abi();
     if abi == 0 {
         return Err("Landlock is unavailable on this kernel".into());
@@ -361,9 +370,14 @@ fn apply_self_landlock(sessions_dir: &Path) -> Result<(), String> {
             }
         }
     }
-    // Grant read-only access ONLY to `sessions/` (never parent `state_dir` or `auth`).
+    // Grant read-only access ONLY to `sessions/` and `media/` (never parent `state_dir` or `auth`).
     if failure.is_none()
         && let Err(e) = add_landlock_path(rs_fd, sessions_dir, LL_READ_FILE | LL_READ_DIR)
+    {
+        failure = Some(e);
+    }
+    if failure.is_none()
+        && let Err(e) = add_landlock_path(rs_fd, media_dir, LL_READ_FILE | LL_READ_DIR)
     {
         failure = Some(e);
     }
@@ -493,7 +507,7 @@ fn apply_self_seccomp() -> Result<(), String> {
     Ok(())
 }
 
-fn self_confine(sessions_dir: &Path) -> Result<(), String> {
+fn self_confine(sessions_dir: &Path, media_dir: &Path) -> Result<(), String> {
     // SAFETY: `PR_SET_NO_NEW_PRIVS` has no preconditions.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(format!(
@@ -501,7 +515,7 @@ fn self_confine(sessions_dir: &Path) -> Result<(), String> {
             io::Error::last_os_error()
         ));
     }
-    apply_self_landlock(sessions_dir)?;
+    apply_self_landlock(sessions_dir, media_dir)?;
     apply_self_seccomp()?;
     Ok(())
 }
@@ -844,6 +858,9 @@ enum PendingOpKind {
         ver: ApiVer,
         summary: McdSessionSummary,
     },
+    SessionSwitchModel {
+        name: String,
+    },
     SessionGet {
         ver: ApiVer,
         name: String,
@@ -857,12 +874,16 @@ enum PendingOpKind {
         name: String,
         target_msg_id: Option<String>,
     },
+    MediaIngest {
+        job: Box<PromptJob>,
+    },
     TurnSendAsync {
         ver: ApiVer,
         name: String,
         prompt: String,
         model: String,
         req_msg_id: Option<String>,
+        files: Vec<V2UserFile>,
     },
     TurnSendSync {
         name: String,
@@ -891,6 +912,19 @@ struct PendingRpc {
     keep_alive: bool,
     deadline: Instant,
     kind: PendingOpKind,
+}
+
+struct PromptJob {
+    ver: ApiVer,
+    sync: bool,
+    name: String,
+    prompt: String,
+    model: String,
+    req_msg_id: Option<String>,
+    uploads: VecDeque<UploadFile>,
+    current: Option<UploadFile>,
+    media_ids: Vec<u64>,
+    files: Vec<V2UserFile>,
 }
 
 struct SyncMessageWaiter {
@@ -966,6 +1000,7 @@ struct HttpServer {
     pending_rpcs: Vec<PendingRpc>,
     sync_waiters: Vec<SyncMessageWaiter>,
     titles: HashMap<String, String>,
+    session_models: HashMap<String, String>,
     sid_to_name: HashMap<u64, String>,
     cached_default_model: String,
     cached_default_effort: String,
@@ -989,6 +1024,7 @@ impl HttpServer {
             pending_rpcs: Vec::new(),
             sync_waiters: Vec::new(),
             titles: HashMap::new(),
+            session_models: HashMap::new(),
             sid_to_name: HashMap::new(),
             cached_default_model: "deepseek-chat".into(),
             cached_default_effort: "medium".into(),
@@ -1794,7 +1830,14 @@ impl HttpServer {
                     return;
                 };
                 let prompt = req.extract_text();
-                if prompt.trim().is_empty() {
+                let files = match self.parse_uploads(req.extract_files()) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.send_client_error(client_id, ka, 400, &e);
+                        return;
+                    }
+                };
+                if prompt.trim().is_empty() && files.is_empty() {
                     self.send_client_error(client_id, ka, 400, "Prompt text is empty");
                     return;
                 }
@@ -1802,8 +1845,18 @@ impl HttpServer {
                     .model
                     .as_ref()
                     .map(|m| m.model_id().to_string())
-                    .unwrap_or_else(|| self.cached_default_model.clone());
-                self.start_turn_send_sync(client_id, ka, name, prompt, model);
+                    .unwrap_or_else(|| self.session_model(&name));
+                self.start_prompt(
+                    client_id,
+                    ka,
+                    ApiVer::V1,
+                    true,
+                    name,
+                    prompt,
+                    model,
+                    None,
+                    files,
+                );
             }
             ("POST", [_, "prompt_async"]) if ver == ApiVer::V1 => {
                 let Ok(req) = serde_json::from_slice::<V1PromptReq>(body) else {
@@ -1811,7 +1864,14 @@ impl HttpServer {
                     return;
                 };
                 let prompt = req.extract_text();
-                if prompt.trim().is_empty() {
+                let files = match self.parse_uploads(req.extract_files()) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.send_client_error(client_id, ka, 400, &e);
+                        return;
+                    }
+                };
+                if prompt.trim().is_empty() && files.is_empty() {
                     self.send_client_error(client_id, ka, 400, "Prompt text is empty");
                     return;
                 }
@@ -1819,28 +1879,110 @@ impl HttpServer {
                     .model
                     .as_ref()
                     .map(|m| m.model_id().to_string())
-                    .unwrap_or_else(|| self.cached_default_model.clone());
-                self.start_turn_send_async(client_id, ka, ApiVer::V1, name, prompt, model, None);
+                    .unwrap_or_else(|| self.session_model(&name));
+                self.start_prompt(
+                    client_id,
+                    ka,
+                    ApiVer::V1,
+                    false,
+                    name,
+                    prompt,
+                    model,
+                    None,
+                    files,
+                );
             }
             ("POST", [_, "prompt"]) if ver == ApiVer::V2 => {
                 let Ok(req) = serde_json::from_slice::<V2PromptReq>(body) else {
                     self.send_client_error(client_id, ka, 400, "Invalid prompt JSON");
                     return;
                 };
-                if req.text.trim().is_empty() {
+                let files = match self.parse_uploads(req.files) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.send_client_error(client_id, ka, 400, &e);
+                        return;
+                    }
+                };
+                if req.text.trim().is_empty() && files.is_empty() {
                     self.send_client_error(client_id, ka, 400, "Prompt text is empty");
                     return;
                 }
-                let model = self.cached_default_model.clone();
-                self.start_turn_send_async(
+                let model = self.session_model(&name);
+                self.start_prompt(
                     client_id,
                     ka,
                     ApiVer::V2,
+                    false,
                     name,
                     req.text,
                     model,
                     req.id,
+                    files,
                 );
+            }
+            ("POST", [_, "agent"]) if ver == ApiVer::V2 => {
+                #[derive(serde::Deserialize)]
+                struct SwitchAgentReq {
+                    agent: Option<String>,
+                }
+                let Ok(req) = serde_json::from_slice::<SwitchAgentReq>(body) else {
+                    self.send_client_error(client_id, ka, 400, "Invalid agent JSON");
+                    return;
+                };
+                if req.agent.as_deref().is_none_or(|a| a.trim().is_empty()) {
+                    self.send_client_error(client_id, ka, 400, "Agent is empty");
+                    return;
+                }
+                self.send_no_content(client_id, ka);
+            }
+            ("POST", [_, "model"]) if ver == ApiVer::V2 => {
+                #[derive(serde::Deserialize)]
+                struct SwitchModelReq {
+                    model: Option<ModelRefInput>,
+                }
+                let Ok(req) = serde_json::from_slice::<SwitchModelReq>(body) else {
+                    self.send_client_error(client_id, ka, 400, "Invalid model JSON");
+                    return;
+                };
+                let Some(model) = req
+                    .model
+                    .as_ref()
+                    .map(|m| m.model_id().trim())
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+                else {
+                    self.send_client_error(client_id, ka, 400, "Model is empty");
+                    return;
+                };
+                if let Err(e) = self.pool.ensure_session_stream(&name) {
+                    let status = if e.contains("E_NOT_FOUND") { 404 } else { 503 };
+                    self.send_client_error(client_id, ka, status, &e);
+                    return;
+                }
+                #[derive(Serialize)]
+                struct SetModel<'a> {
+                    session: &'a str,
+                    model: &'a str,
+                }
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "model.set",
+                    &SetModel {
+                        session: &name,
+                        model: &model,
+                    },
+                    PendingOpKind::SessionSwitchModel { name: name.clone() },
+                );
+            }
+            ("GET", [_, "inbox"]) if ver == ApiVer::V2 => {
+                let empty: [(); 0] = [];
+                self.send_json(client_id, 200, &V2DataResp { data: empty }, ka);
+            }
+            ("GET", [_, "diff"]) if ver == ApiVer::V2 => {
+                let empty: [(); 0] = [];
+                self.send_json(client_id, 200, &V2DataResp { data: empty }, ka);
             }
             ("POST", [_, "abort"]) | ("POST", [_, "interrupt"]) => {
                 self.start_control_rpc(
@@ -1980,6 +2122,13 @@ impl HttpServer {
         );
     }
 
+    fn session_model(&self, name: &str) -> String {
+        self.session_models
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| self.cached_default_model.clone())
+    }
+
     fn start_control_rpc<P: Serialize>(
         &mut self,
         client_id: u64,
@@ -2016,6 +2165,135 @@ impl HttpServer {
         });
     }
 
+    fn parse_uploads(&self, files: Vec<types::V2FileInput>) -> Result<Vec<UploadFile>, String> {
+        let attachments: Vec<&types::V2FileInput> =
+            files.iter().filter(|f| !f.is_context_mention()).collect();
+        if attachments.len() > MAX_FILES_PER_PROMPT {
+            return Err(format!("too many attachments (max {MAX_FILES_PER_PROMPT})"));
+        }
+        attachments.into_iter().map(parse_file_input).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_prompt(
+        &mut self,
+        client_id: u64,
+        keep_alive: bool,
+        ver: ApiVer,
+        sync: bool,
+        name: String,
+        prompt: String,
+        model: String,
+        req_msg_id: Option<String>,
+        files: Vec<UploadFile>,
+    ) {
+        if files.is_empty() {
+            if sync {
+                self.start_turn_send_sync(client_id, keep_alive, name, prompt, model, &[]);
+            } else {
+                self.start_turn_send_async(
+                    client_id,
+                    keep_alive,
+                    ver,
+                    name,
+                    prompt,
+                    model,
+                    req_msg_id,
+                    &[],
+                    Vec::new(),
+                );
+            }
+            return;
+        }
+        let job = Box::new(PromptJob {
+            ver,
+            sync,
+            name,
+            prompt,
+            model,
+            req_msg_id,
+            uploads: VecDeque::from(files),
+            current: None,
+            media_ids: Vec::new(),
+            files: Vec::new(),
+        });
+        self.queue_next_ingest(client_id, keep_alive, job);
+    }
+
+    fn queue_next_ingest(&mut self, client_id: u64, keep_alive: bool, mut job: Box<PromptJob>) {
+        let Some(upload) = job.uploads.pop_front() else {
+            if job.sync {
+                self.start_turn_send_sync(
+                    client_id,
+                    keep_alive,
+                    job.name,
+                    job.prompt,
+                    job.model,
+                    &job.media_ids,
+                );
+            } else {
+                self.start_turn_send_async(
+                    client_id,
+                    keep_alive,
+                    job.ver,
+                    job.name,
+                    job.prompt,
+                    job.model,
+                    job.req_msg_id,
+                    &job.media_ids,
+                    job.files,
+                );
+            }
+            return;
+        };
+        let fd = match create_sealed_memfd("mcode-upload", &upload.bytes) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.send_client_error(client_id, keep_alive, 500, &e);
+                return;
+            }
+        };
+        let conn = match self.pool.ensure_session_stream(&job.name) {
+            Ok(c) => c,
+            Err(e) => {
+                let status = if e.contains("E_NOT_FOUND") { 404 } else { 503 };
+                self.send_client_error(client_id, keep_alive, status, &e);
+                return;
+            }
+        };
+        let conn_id = conn.conn_id;
+        if let Some(sid) = conn.daemon_sid {
+            self.sid_to_name.insert(sid, job.name.clone());
+        }
+        #[derive(Serialize)]
+        struct IngestParams<'a> {
+            name: &'a str,
+        }
+        let req_id = match conn.queue_request_with_fd(
+            "media.ingest",
+            &IngestParams { name: &upload.name },
+            fd,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                self.send_client_error(client_id, keep_alive, 500, &e);
+                return;
+            }
+        };
+        job.current = Some(upload);
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
+            c.waiting_response = true;
+        }
+        self.pending_rpcs.push(PendingRpc {
+            conn_id,
+            req_id,
+            client_id,
+            keep_alive,
+            deadline: Instant::now() + RPC_TIMEOUT,
+            kind: PendingOpKind::MediaIngest { job },
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_turn_send_async(
         &mut self,
@@ -2026,6 +2304,8 @@ impl HttpServer {
         prompt: String,
         model: String,
         req_msg_id: Option<String>,
+        media_ids: &[u64],
+        files: Vec<V2UserFile>,
     ) {
         let conn = match self.pool.ensure_session_stream(&name) {
             Ok(c) => c,
@@ -2043,12 +2323,16 @@ impl HttpServer {
         struct SendParams<'a> {
             session: &'a str,
             prompt: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            media_ids: Option<&'a [u64]>,
         }
+        let media_ids = (!media_ids.is_empty()).then_some(media_ids);
         let req_id = match conn.queue_request(
             "turn.send",
             &SendParams {
                 session: &name,
                 prompt: &prompt,
+                media_ids,
             },
         ) {
             Ok(id) => id,
@@ -2072,6 +2356,7 @@ impl HttpServer {
                 prompt,
                 model,
                 req_msg_id,
+                files,
             },
         });
     }
@@ -2083,6 +2368,7 @@ impl HttpServer {
         name: String,
         prompt: String,
         model: String,
+        media_ids: &[u64],
     ) {
         let conn = match self.pool.ensure_session_stream(&name) {
             Ok(c) => c,
@@ -2100,12 +2386,16 @@ impl HttpServer {
         struct SendParams<'a> {
             session: &'a str,
             prompt: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            media_ids: Option<&'a [u64]>,
         }
+        let media_ids = (!media_ids.is_empty()).then_some(media_ids);
         let req_id = match conn.queue_request(
             "turn.send",
             &SendParams {
                 session: &name,
                 prompt: &prompt,
+                media_ids,
             },
         ) {
             Ok(id) => id,
@@ -2394,6 +2684,8 @@ impl HttpServer {
                 if let Some(title) = title_override {
                     self.titles.insert(name.clone(), title);
                 }
+                self.session_models
+                    .insert(name.clone(), summary.model.clone());
                 let _ = self.pool.ensure_session_stream(&name);
                 if let Some(model) = requested_model.filter(|m| m != &summary.model) {
                     #[derive(Serialize)]
@@ -2429,11 +2721,23 @@ impl HttpServer {
                     summary.model = ms.model;
                     summary.effort = ms.effort;
                 }
+                self.session_models
+                    .insert(summary.name.clone(), summary.model.clone());
                 let ev = self
                     .sse
                     .session_created(&summary.name, &summary.model, now_ms());
                 self.broadcast_sse(&ev);
                 self.reply_session_info(cid, ka, ver, &summary);
+            }
+            PendingOpKind::SessionSwitchModel { name } => {
+                #[derive(serde::Deserialize)]
+                struct ModelState {
+                    model: String,
+                }
+                if let Ok(ms) = serde_json::from_str::<ModelState>(&raw) {
+                    self.session_models.insert(name, ms.model);
+                }
+                self.send_no_content(cid, ka);
             }
             PendingOpKind::SessionGet { ver, name } => {
                 let Ok(summary) = serde_json::from_str::<McdSessionSummary>(&raw) else {
@@ -2446,6 +2750,8 @@ impl HttpServer {
                 }
                 self.cached_default_model = summary.model.clone();
                 self.cached_default_effort = summary.effort.clone();
+                self.session_models
+                    .insert(name.clone(), summary.model.clone());
                 let _ = name;
                 self.reply_session_info(cid, ka, ver, &summary);
             }
@@ -2461,6 +2767,7 @@ impl HttpServer {
                 self.pool.drop_session_stream(&name);
                 self.wal.invalidate(&name);
                 self.titles.remove(&name);
+                self.session_models.remove(&name);
                 let ev = self.sse.session_deleted(&name);
                 self.broadcast_sse(&ev);
                 match ver {
@@ -2502,6 +2809,7 @@ impl HttpServer {
                             content: active.prompt.clone(),
                             reasoning: String::new(),
                             tool_calls: Vec::new(),
+                            media: Vec::new(),
                             model: active.model.clone(),
                         });
                         seq += 1;
@@ -2514,6 +2822,7 @@ impl HttpServer {
                             content: active.content_text.clone(),
                             reasoning: active.reasoning_text.clone(),
                             tool_calls: Vec::new(),
+                            media: Vec::new(),
                             model: active.model.clone(),
                         });
                     }
@@ -2521,7 +2830,12 @@ impl HttpServer {
 
                 match ver {
                     ApiVer::V1 => {
-                        let msgs = build_v1_messages(&name, &self.cfg.workdir, &loaded.messages);
+                        let msgs = build_v1_messages(
+                            &name,
+                            &self.cfg.workdir,
+                            &loaded.messages,
+                            &self.cfg.media_dir,
+                        );
                         if let Some(tid) = target_msg_id {
                             if let Some(one) = msgs.into_iter().find(|m| match &m.info {
                                 types::V1MessageInfo::User { id, .. }
@@ -2536,7 +2850,7 @@ impl HttpServer {
                         }
                     }
                     ApiVer::V2 => {
-                        let msgs = build_v2_messages(&name, &loaded.messages);
+                        let msgs = build_v2_messages(&name, &loaded.messages, &self.cfg.media_dir);
                         if let Some(tid) = target_msg_id {
                             if let Some(one) = msgs.into_iter().find(|m| match m {
                                 types::V2Message::User { id, .. }
@@ -2560,12 +2874,31 @@ impl HttpServer {
                     }
                 }
             }
+            PendingOpKind::MediaIngest { mut job } => {
+                let Ok(res) = serde_json::from_str::<McdMediaIngestResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad media.ingest result");
+                    return;
+                };
+                let Some(upload) = job.current.take() else {
+                    self.send_client_error(cid, ka, 500, "Internal upload state error");
+                    return;
+                };
+                job.media_ids.push(res.media_id);
+                job.files.push(V2UserFile {
+                    mime: res.mime,
+                    name: upload.name,
+                    data: Some(encode_base64(&upload.bytes)),
+                    bytes: Some(res.size),
+                });
+                self.queue_next_ingest(cid, ka, job);
+            }
             PendingOpKind::TurnSendAsync {
                 ver,
                 name,
                 prompt,
                 model,
                 req_msg_id,
+                files,
             } => {
                 let Ok(acc) = serde_json::from_str::<McdTurnAcceptedResult>(&raw) else {
                     self.send_client_error(cid, ka, 502, "Bad turn.send result");
@@ -2587,7 +2920,10 @@ impl HttpServer {
                                 completed: None,
                             },
                             kind: "user",
-                            payload: types::V2InboxPayload { text: prompt },
+                            payload: types::V2InboxPayload {
+                                text: prompt,
+                                files,
+                            },
                             delivery: "queue",
                         };
                         self.send_json(cid, 200, &V2DataResp { data: inbox }, ka);
@@ -2919,6 +3255,7 @@ fn build_v1_session_info<'a>(
 }
 
 fn v2_model_info<'a>(id: &'a str, context: u32, output: u32) -> V2ModelInfo<'a> {
+    let caps = mcode_core::model_caps::model_caps(id);
     V2ModelInfo {
         id,
         model_id: id,
@@ -2926,8 +3263,8 @@ fn v2_model_info<'a>(id: &'a str, context: u32, output: u32) -> V2ModelInfo<'a> 
         name: id,
         capabilities: V2ModelCapabilities {
             tools: true,
-            input: &["text"],
-            output: &["text"],
+            input: caps.input,
+            output: caps.output,
         },
         variants: &[],
         time: V2ModelTime { released: 0 },
@@ -3085,6 +3422,7 @@ fn run_main() -> Result<(), String> {
     install_signal_handlers();
     let mut cfg = load_config()?;
     ensure_sessions_dir(&cfg.sessions_dir);
+    ensure_private_dir(&cfg.media_dir);
     let listener = TcpListener::bind(cfg.bind).map_err(|e| format!("bind {}: {e}", cfg.bind))?;
     if let Ok(actual) = listener.local_addr() {
         cfg.bind = actual;
@@ -3092,7 +3430,7 @@ fn run_main() -> Result<(), String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking listener: {e}"))?;
-    self_confine(&cfg.sessions_dir)?;
+    self_confine(&cfg.sessions_dir, &cfg.media_dir)?;
     let mut server = HttpServer::new(cfg, listener);
     server.run();
     Ok(())
@@ -3154,12 +3492,16 @@ mod tests {
             .as_nanos();
         let state_dir = std::env::temp_dir().join(format!("mcode-http-confine-{now_ns}"));
         let sessions_dir = state_dir.join("sessions");
+        let media_dir = state_dir.join("media");
         let sdir = sessions_dir.join("demo");
         fs::create_dir_all(&sdir).unwrap();
+        fs::create_dir_all(&media_dir).unwrap();
         let auth_file = state_dir.join("auth");
         let wal_file = sdir.join("events.wal");
+        let media_file = media_dir.join("7.bin");
         fs::write(&auth_file, b"secret-key").unwrap();
         fs::write(&wal_file, b"wal-bytes").unwrap();
+        fs::write(&media_file, b"png-bytes").unwrap();
 
         let sock_path = state_dir.join("ctl.sock");
         let _listener = UnixListener::bind(&sock_path).unwrap();
@@ -3169,11 +3511,14 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
-            if self_confine(&sessions_dir).is_err() {
+            if self_confine(&sessions_dir, &media_dir).is_err() {
                 unsafe { libc::_exit(2) };
             }
             if fs::read(&wal_file).ok().as_deref() != Some(b"wal-bytes".as_slice()) {
                 unsafe { libc::_exit(3) };
+            }
+            if fs::read(&media_file).ok().as_deref() != Some(b"png-bytes".as_slice()) {
+                unsafe { libc::_exit(7) };
             }
             if fs::read(&auth_file).is_ok() {
                 unsafe { libc::_exit(4) };

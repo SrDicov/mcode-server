@@ -1,0 +1,1469 @@
+//! `mcode-wa`: out-of-process WhatsApp Web adapter (`wa-rs`) speaking `mcd/1`.
+//!
+//! `wa-rs`/`tokio`/SQLite live only in this binary; `mcode-daemon` and
+//! `mcode-core` stay dependency-clean. Inbound messages are downloaded and
+//! bridged via `media.ingest` (`SCM_RIGHTS`) + `turn.send`; replies are sent
+//! back as plain WhatsApp text messages.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
+use std::io::{self, BufRead, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
+use tokio::sync::{RwLock, mpsc};
+use wa_rs::bot::Bot;
+use wa_rs::store::SqliteStore;
+use wa_rs::wa_rs_proto::whatsapp as wa;
+use wa_rs::{Client, Jid};
+use wa_rs_core::types::events::Event;
+use wa_rs_tokio_transport::TokioWebSocketTransportFactory;
+use wa_rs_ureq_http::UreqHttpClient;
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TEXT_FILE_BYTES: usize = 256 * 1024;
+const MAX_MESSAGE_CHARS: usize = 4000;
+const MAX_BACKLOG_AGE_S: i64 = 300;
+const MAX_SEEN_IDS: usize = 1024;
+const READ_POLL_MS: u64 = 50;
+const MAX_MCD_LINE: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AllowedJids {
+    Anyone,
+    List(Vec<String>),
+}
+
+impl AllowedJids {
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let s = raw.map(str::trim).unwrap_or("");
+        if s.is_empty() {
+            return Err(
+                "WA_ALLOWED_JIDS is required (comma-separated numbers/JIDs, or explicit *)".into(),
+            );
+        }
+        if s == "*" {
+            return Ok(Self::Anyone);
+        }
+        let mut list = Vec::new();
+        for part in s.split(',') {
+            let part = normalize_jid_entry(part);
+            if part.is_empty() {
+                return Err("WA_ALLOWED_JIDS contains an empty entry".into());
+            }
+            list.push(part);
+        }
+        if list.is_empty() {
+            return Err("WA_ALLOWED_JIDS has no valid entries".into());
+        }
+        Ok(Self::List(list))
+    }
+
+    fn permits(&self, candidates: &[String]) -> bool {
+        match self {
+            Self::Anyone => true,
+            Self::List(entries) => entries.iter().any(|entry| {
+                candidates.iter().any(|cand| {
+                    let raw = cand.trim();
+                    let raw = raw.strip_prefix('+').unwrap_or(raw);
+                    let local = raw
+                        .split('@')
+                        .next()
+                        .unwrap_or(raw)
+                        .split(':')
+                        .next()
+                        .unwrap_or(raw);
+                    entry == raw || entry == local
+                })
+            }),
+        }
+    }
+}
+
+fn normalize_jid_entry(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s.strip_prefix('+').unwrap_or(s);
+    if let Some((local, server)) = s.split_once('@') {
+        let local = local.split(':').next().unwrap_or(local);
+        format!("{local}@{server}")
+    } else {
+        s.split(':').next().unwrap_or(s).to_string()
+    }
+}
+
+fn default_sock_path() -> PathBuf {
+    if let Ok(v) = std::env::var("MCODE_SOCK")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    let run_sock = PathBuf::from("/run/mcode/control.sock");
+    if run_sock.exists() {
+        return run_sock;
+    }
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR")
+        && !rt.trim().is_empty()
+    {
+        return PathBuf::from(rt.trim()).join("mcode/control.sock");
+    }
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!("/tmp/mcode-{uid}/control.sock"))
+}
+
+fn default_state_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("MCODE_STATE_DIR")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".mcode")
+}
+
+struct Config {
+    sock: PathBuf,
+    db_path: PathBuf,
+    allowed: AllowedJids,
+}
+
+fn load_config() -> Result<Config, String> {
+    let allowed = AllowedJids::parse(std::env::var("WA_ALLOWED_JIDS").ok().as_deref())?;
+    let db_path = match std::env::var("MCODE_WA_DB") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => default_state_dir().join("wa").join("session.db"),
+    };
+    Ok(Config {
+        sock: default_sock_path(),
+        db_path,
+        allowed,
+    })
+}
+
+fn ensure_private_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct WaMedia {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+enum WaInbound {
+    Message {
+        from: String,
+        text: String,
+        media: Option<WaMedia>,
+    },
+}
+
+struct Outbound {
+    to: String,
+    body: String,
+}
+
+enum DaemonCmd {
+    Inbound {
+        from: String,
+        text: String,
+        media: Option<WaMedia>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum DaemonEvent {
+    TurnDelta {
+        turn_id: u64,
+        text: String,
+    },
+    TurnDone {
+        turn_id: u64,
+        status: String,
+        error_code: Option<String>,
+        message: Option<String>,
+    },
+    PermissionsPrompt {
+        permission_id: u64,
+        session_id: u64,
+        tool: String,
+        subject: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrObj {
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct LineHead {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    result: Option<Box<RawValue>>,
+    #[serde(default)]
+    error: Option<ErrObj>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    params: Option<Box<RawValue>>,
+}
+
+struct RespLine {
+    id: u64,
+    result: Result<Box<RawValue>, ErrObj>,
+}
+
+#[derive(Debug)]
+enum ConnError {
+    Disconnected,
+    Daemon { code: String, message: String },
+    Protocol(String),
+    Timeout,
+}
+
+fn rpc_err_text(err: &ConnError) -> String {
+    match err {
+        ConnError::Disconnected => "daemon desconectado".into(),
+        ConnError::Daemon { code, message } => format!("{code}: {message}"),
+        ConnError::Protocol(e) => format!("protocolo: {e}"),
+        ConnError::Timeout => "timeout del daemon".into(),
+    }
+}
+
+fn create_sealed_memfd(label: &str, payload: &[u8]) -> Result<OwnedFd, String> {
+    let cname = CString::new(label).map_err(|_| "invalid memfd label".to_string())?;
+    // SAFETY: cname is NUL-terminated.
+    let raw =
+        unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if raw < 0 {
+        return Err(format!("memfd_create: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: freshly created owning memfd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut written = 0usize;
+    while written < payload.len() {
+        let rem = &payload[written..];
+        // SAFETY: valid open memfd and live slice.
+        let n = unsafe { libc::write(fd.as_raw_fd(), rem.as_ptr().cast(), rem.len()) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("memfd write: {e}"));
+        }
+        if n == 0 {
+            return Err("memfd write zero".into());
+        }
+        written += n as usize;
+    }
+    // SAFETY: rewind owned memfd before sealing.
+    if unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
+        return Err(format!("memfd seek: {}", io::Error::last_os_error()));
+    }
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: data written via write(2), no writable shared mapping exists.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(format!("memfd seals: {}", io::Error::last_os_error()));
+    }
+    Ok(fd)
+}
+
+fn send_fd_with_bytes(sock_fd: RawFd, payload: &[u8], attached_fd: RawFd) -> isize {
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
+        iov_len: payload.len(),
+    };
+    // SAFETY: CMSG_SPACE sizing matches one RawFd control header cleanly.
+    let cmsg_len = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+    let mut cbuf = [0u64; 8];
+    if cmsg_len > std::mem::size_of_val(&cbuf) {
+        return -1;
+    }
+    // SAFETY: zeroed msghdr with valid iovec and aligned control buffer.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_len as _;
+    // SAFETY: control buffer is aligned and large enough for one fd header.
+    unsafe {
+        let hdr = libc::CMSG_FIRSTHDR(&raw mut msg);
+        (*hdr).cmsg_level = libc::SOL_SOCKET;
+        (*hdr).cmsg_type = libc::SCM_RIGHTS;
+        (*hdr).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            (&raw const attached_fd).cast::<u8>(),
+            libc::CMSG_DATA(hdr),
+            std::mem::size_of::<RawFd>(),
+        );
+    }
+    // SAFETY: valid connected socket and initialized msghdr.
+    unsafe { libc::sendmsg(sock_fd, &raw const msg, libc::MSG_NOSIGNAL) }
+}
+
+struct Daemon {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    next_id: u64,
+    responses: VecDeque<RespLine>,
+    events: VecDeque<DaemonEvent>,
+}
+
+impl Daemon {
+    fn connect(sock: &Path) -> Result<Self, String> {
+        let stream = UnixStream::connect(sock).map_err(|e| format!("connect: {e}"))?;
+        stream
+            .set_read_timeout(Some(Duration::from_millis(READ_POLL_MS)))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+        let mut d = Self {
+            stream,
+            buf: Vec::with_capacity(4096),
+            next_id: 1,
+            responses: VecDeque::new(),
+            events: VecDeque::new(),
+        };
+        let hello = json!({
+            "proto": "mcd/1",
+            "adapter": "whatsapp",
+            "prompt_timeout_s": 300,
+            "caps": {
+                "supports_edit": false,
+                "edit_rate_hz": 1,
+                "max_message_size": 4096,
+                "size_unit": "utf8_chars",
+                "media_in": ["image", "pdf", "audio", "file"],
+                "media_out": ["text"],
+                "supports_interactive_prompt": true,
+            }
+        });
+        d.call("hello", &hello, RPC_TIMEOUT)
+            .map_err(|e| format!("hello: {}", rpc_err_text(&e)))?;
+        Ok(d)
+    }
+
+    fn write_request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: &Value,
+    ) -> Result<Vec<u8>, ConnError> {
+        let mut line = serde_json::to_string(&json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|e| ConnError::Protocol(format!("encode request: {e}")))?;
+        if line.len() + 1 > MAX_MCD_LINE {
+            return Err(ConnError::Protocol(
+                "mcd/1 request exceeds line limit".into(),
+            ));
+        }
+        line.push('\n');
+        let bytes = line.into_bytes();
+        self.stream
+            .write_all(&bytes)
+            .map_err(|_| ConnError::Disconnected)?;
+        self.stream.flush().map_err(|_| ConnError::Disconnected)?;
+        Ok(bytes)
+    }
+
+    fn feed(&mut self) -> Result<(), ConnError> {
+        let mut tmp = [0u8; 8192];
+        loop {
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err(ConnError::Disconnected),
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(ConnError::Disconnected),
+            }
+        }
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let text = std::str::from_utf8(&line[..line.len() - 1])
+                .map_err(|_| ConnError::Protocol("non-UTF-8 daemon line".into()))?;
+            if text.trim().is_empty() {
+                continue;
+            }
+            let head: LineHead = serde_json::from_str(text)
+                .map_err(|_| ConnError::Protocol("invalid daemon JSON line".into()))?;
+            if let Some(method) = head.method {
+                if let Some(params) = head.params
+                    && let Some(ev) = parse_daemon_event(&method, &params)
+                {
+                    self.events.push_back(ev);
+                }
+                continue;
+            }
+            if let Some(id) = head.id {
+                let result = match head.error {
+                    Some(err) => Err(err),
+                    None => match head.result {
+                        Some(raw) => Ok(raw),
+                        None => Err(ErrObj {
+                            code: "E_INTERNAL".into(),
+                            message: "missing mcd/1 result".into(),
+                        }),
+                    },
+                };
+                self.responses.push_back(RespLine { id, result });
+            }
+        }
+        if self.buf.len() > MAX_MCD_LINE * 4 {
+            return Err(ConnError::Protocol("daemon line buffer overflow".into()));
+        }
+        Ok(())
+    }
+
+    fn take_response(&mut self, id: u64) -> Option<Result<Box<RawValue>, ConnError>> {
+        let pos = self.responses.iter().position(|r| r.id == id)?;
+        let response = self.responses.remove(pos)?;
+        Some(match response.result {
+            Ok(raw) => Ok(raw),
+            Err(err) => Err(ConnError::Daemon {
+                code: err.code,
+                message: err.message,
+            }),
+        })
+    }
+
+    fn wait_response(&mut self, id: u64, timeout: Duration) -> Result<Box<RawValue>, ConnError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(response) = self.take_response(id) {
+                return response;
+            }
+            self.feed()?;
+            if let Some(response) = self.take_response(id) {
+                return response;
+            }
+            if Instant::now() >= deadline {
+                return Err(ConnError::Timeout);
+            }
+        }
+    }
+
+    fn call(
+        &mut self,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<Box<RawValue>, ConnError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.write_request(id, method, params)?;
+        self.wait_response(id, timeout)
+    }
+}
+
+fn parse_daemon_event(method: &str, params: &RawValue) -> Option<DaemonEvent> {
+    match method {
+        "turn.delta" => {
+            #[derive(Deserialize)]
+            struct Delta {
+                turn_id: u64,
+                block: Block,
+            }
+            #[derive(Deserialize)]
+            struct Block {
+                kind: String,
+                #[serde(default)]
+                lang: Option<String>,
+                #[serde(default)]
+                spans: Vec<Span>,
+            }
+            #[derive(Deserialize)]
+            struct Span {
+                #[serde(default)]
+                text: String,
+            }
+            let parsed: Delta = serde_json::from_str(params.get()).ok()?;
+            if parsed.block.kind == "reasoning" {
+                return None;
+            }
+            let joined = parsed
+                .block
+                .spans
+                .into_iter()
+                .map(|s| s.text)
+                .collect::<String>();
+            if joined.is_empty() {
+                return None;
+            }
+            let text = if parsed.block.kind == "code" {
+                format!(
+                    "\n```{}\n{}\n```\n",
+                    parsed.block.lang.unwrap_or_default(),
+                    joined
+                )
+            } else {
+                joined
+            };
+            Some(DaemonEvent::TurnDelta {
+                turn_id: parsed.turn_id,
+                text,
+            })
+        }
+        "turn.done" => {
+            #[derive(Deserialize)]
+            struct Done {
+                turn_id: u64,
+                status: String,
+                #[serde(default)]
+                error_code: Option<String>,
+                #[serde(default)]
+                message: Option<String>,
+            }
+            let parsed: Done = serde_json::from_str(params.get()).ok()?;
+            Some(DaemonEvent::TurnDone {
+                turn_id: parsed.turn_id,
+                status: parsed.status,
+                error_code: parsed.error_code,
+                message: parsed.message,
+            })
+        }
+        "permissions.prompt" => {
+            #[derive(Deserialize)]
+            struct Perm {
+                permission_id: u64,
+                session_id: u64,
+                tool: String,
+                subject: String,
+            }
+            let parsed: Perm = serde_json::from_str(params.get()).ok()?;
+            Some(DaemonEvent::PermissionsPrompt {
+                permission_id: parsed.permission_id,
+                session_id: parsed.session_id,
+                tool: parsed.tool,
+                subject: parsed.subject,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn session_name_for_jid(jid: &str) -> String {
+    let raw = jid.split('@').next().unwrap_or(jid);
+    let mut slug = String::new();
+    for ch in raw.chars() {
+        if slug.len() >= 40 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            slug.push(ch);
+        } else {
+            slug.push('_');
+        }
+    }
+    if slug.is_empty() {
+        slug.push_str("chat");
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in jid.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let name = format!("wa-{slug}-{hash:08x}");
+    if name.len() > 64 {
+        name.chars().take(64).collect()
+    } else {
+        name
+    }
+}
+
+fn split_text(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if current.chars().count() >= max_chars {
+            out.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn is_text_file(mime: &str, filename: &str) -> bool {
+    if mime.to_ascii_lowercase().starts_with("text/") {
+        return true;
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "rs"
+            | "py"
+            | "js"
+            | "ts"
+            | "sh"
+            | "c"
+            | "h"
+            | "cpp"
+            | "go"
+            | "java"
+            | "xml"
+            | "html"
+            | "css"
+            | "sql"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+    )
+}
+
+fn parse_daemon_result<T: serde::de::DeserializeOwned>(raw: &RawValue) -> Result<T, ConnError> {
+    serde_json::from_str(raw.get()).map_err(|e| ConnError::Protocol(format!("invalid result: {e}")))
+}
+
+#[derive(Deserialize)]
+struct SessionOpenRes {
+    session_id: u64,
+}
+
+#[derive(Deserialize)]
+struct TurnAcceptedRes {
+    turn_id: u64,
+}
+
+#[derive(Deserialize)]
+struct MediaIngestRes {
+    media_id: u64,
+}
+
+#[derive(Deserialize)]
+struct TurnCancelRes {
+    cancelled: bool,
+}
+
+fn ensure_session(conn: &mut Daemon, jid: &str) -> Result<(String, u64), ConnError> {
+    let name = session_name_for_jid(jid);
+    let opened = match conn.call("session.open", &json!({"name": name}), RPC_TIMEOUT) {
+        Err(ConnError::Daemon { code, .. }) if code == "E_NOT_FOUND" => {
+            conn.call("session.create", &json!({"name": name}), RPC_TIMEOUT)
+        }
+        other => other,
+    }?;
+    let res: SessionOpenRes = parse_daemon_result(&opened)?;
+    Ok((name, res.session_id))
+}
+
+fn send_out(out_tx: &mpsc::UnboundedSender<Outbound>, to: &str, body: impl Into<String>) {
+    let _ = out_tx.send(Outbound {
+        to: to.to_string(),
+        body: body.into(),
+    });
+}
+
+fn handle_daemon_cmd(
+    conn: &mut Daemon,
+    cmd: DaemonCmd,
+    out_tx: &mpsc::UnboundedSender<Outbound>,
+    turn_owner: &mut HashMap<u64, String>,
+    session_owner: &mut HashMap<u64, String>,
+    permission_owner: &mut HashMap<u64, String>,
+    active_turn: &mut HashMap<String, u64>,
+) -> Result<(), ConnError> {
+    let DaemonCmd::Inbound { from, text, media } = cmd;
+    let trimmed = text.trim();
+    if media.is_none() && trimmed.starts_with('/') {
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("").trim();
+        match cmd {
+            "/help" | "/start" => {
+                send_out(
+                    out_tx,
+                    &from,
+                    "Comandos:\n/allow <id> — permitir una vez\n/always <id> — permitir sesión\n/deny <id> — denegar\n/cancel — cancelar turno activo\nCualquier otro mensaje se envía como prompt.",
+                );
+                return Ok(());
+            }
+            "/allow" | "/always" | "/deny" => {
+                let Ok(permission_id) = arg.parse::<u64>() else {
+                    send_out(out_tx, &from, "Uso: /allow <id>, /always <id> o /deny <id>");
+                    return Ok(());
+                };
+                if permission_owner.get(&permission_id) != Some(&from) {
+                    send_out(out_tx, &from, "Permiso desconocido o de otro chat.");
+                    return Ok(());
+                }
+                let decision = match cmd {
+                    "/allow" => "allow_once",
+                    "/always" => "allow_session",
+                    _ => "deny",
+                };
+                match conn.call(
+                    "permissions.reply",
+                    &json!({"permission_id": permission_id, "decision": decision}),
+                    RPC_TIMEOUT,
+                ) {
+                    Ok(_) => {
+                        permission_owner.remove(&permission_id);
+                        send_out(
+                            out_tx,
+                            &from,
+                            format!("Permiso {permission_id}: {decision}"),
+                        );
+                    }
+                    Err(ConnError::Daemon { code, message }) => {
+                        send_out(out_tx, &from, format!("Permiso falló: {code}: {message}"));
+                    }
+                    Err(e) => return Err(e),
+                }
+                return Ok(());
+            }
+            "/cancel" | "/abort" => {
+                let name = session_name_for_jid(&from);
+                let turn_id = active_turn.get(&from).copied();
+                match conn.call(
+                    "turn.cancel",
+                    &json!({"session": name, "turn_id": turn_id}),
+                    RPC_TIMEOUT,
+                ) {
+                    Ok(raw) => {
+                        let res: TurnCancelRes = parse_daemon_result(&raw)?;
+                        send_out(
+                            out_tx,
+                            &from,
+                            if res.cancelled {
+                                "⏹️ Turno cancelado."
+                            } else {
+                                "No hay turno activo."
+                            },
+                        );
+                    }
+                    Err(ConnError::Daemon { code, message }) => {
+                        send_out(
+                            out_tx,
+                            &from,
+                            format!("No se pudo cancelar: {code}: {message}"),
+                        );
+                    }
+                    Err(e) => return Err(e),
+                }
+                return Ok(());
+            }
+            _ => {
+                send_out(out_tx, &from, "Comando no reconocido. Usa /help.");
+                return Ok(());
+            }
+        }
+    }
+
+    let (session_name, session_id) = ensure_session(conn, &from)?;
+    session_owner.insert(session_id, from.clone());
+
+    let mut media_ids: Vec<u64> = Vec::new();
+    if let Some(media) = media {
+        if media.bytes.len() > MAX_MEDIA_BYTES {
+            send_out(out_tx, &from, "❌ El adjunto supera el límite de 16 MiB.");
+            return Ok(());
+        }
+        let fd = match create_sealed_memfd("mcode-wa-media", &media.bytes) {
+            Ok(fd) => fd,
+            Err(e) => {
+                send_out(
+                    out_tx,
+                    &from,
+                    format!("❌ No se pudo preparar adjunto: {e}"),
+                );
+                return Ok(());
+            }
+        };
+        let id = conn.next_id;
+        conn.next_id = conn.next_id.saturating_add(1);
+        let mut line = match serde_json::to_string(&json!({
+            "id": id,
+            "method": "media.ingest",
+            "params": {"name": media.name},
+        })) {
+            Ok(line) => line,
+            Err(e) => return Err(ConnError::Protocol(format!("encode media.ingest: {e}"))),
+        };
+        if line.len() + 1 > MAX_MCD_LINE {
+            return Err(ConnError::Protocol(
+                "media.ingest request exceeds line limit".into(),
+            ));
+        }
+        line.push('\n');
+        let sent = send_fd_with_bytes(conn.stream.as_raw_fd(), line.as_bytes(), fd.as_raw_fd());
+        if sent <= 0 {
+            return Err(ConnError::Disconnected);
+        }
+        if (sent as usize) < line.len() {
+            conn.stream
+                .write_all(&line.as_bytes()[sent as usize..])
+                .map_err(|_| ConnError::Disconnected)?;
+        }
+        match conn.wait_response(id, RPC_TIMEOUT) {
+            Ok(raw) => match parse_daemon_result::<MediaIngestRes>(&raw) {
+                Ok(res) => media_ids.push(res.media_id),
+                Err(e) => {
+                    send_out(out_tx, &from, format!("❌ media.ingest inválido: {e:?}"));
+                    return Ok(());
+                }
+            },
+            Err(ConnError::Disconnected) => return Err(ConnError::Disconnected),
+            Err(ConnError::Daemon { code, message }) => {
+                send_out(
+                    out_tx,
+                    &from,
+                    format!("❌ Adjunto rechazado: {code}: {message}"),
+                );
+                return Ok(());
+            }
+            Err(ConnError::Protocol(e)) => {
+                send_out(out_tx, &from, format!("❌ media.ingest error: {e}"));
+                return Ok(());
+            }
+            Err(ConnError::Timeout) => {
+                send_out(out_tx, &from, "❌ media.ingest timeout.");
+                return Ok(());
+            }
+        }
+    }
+
+    if trimmed.is_empty() && media_ids.is_empty() {
+        return Ok(());
+    }
+    let params = if media_ids.is_empty() {
+        json!({
+            "name": session_name,
+            "prompt": text,
+        })
+    } else {
+        json!({
+            "name": session_name,
+            "prompt": text,
+            "media_ids": media_ids,
+        })
+    };
+    match conn.call("turn.send", &params, RPC_TIMEOUT) {
+        Ok(raw) => {
+            let acc: TurnAcceptedRes = parse_daemon_result(&raw)?;
+            turn_owner.insert(acc.turn_id, from.clone());
+            active_turn.insert(from, acc.turn_id);
+            Ok(())
+        }
+        Err(ConnError::Daemon { code, message }) => {
+            send_out(
+                out_tx,
+                &from,
+                format!("❌ turn.send falló: {code}: {message}"),
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn handle_daemon_event(
+    ev: DaemonEvent,
+    out_tx: &mpsc::UnboundedSender<Outbound>,
+    turn_owner: &mut HashMap<u64, String>,
+    turn_buf: &mut HashMap<u64, String>,
+    session_owner: &HashMap<u64, String>,
+    permission_owner: &mut HashMap<u64, String>,
+    active_turn: &mut HashMap<String, u64>,
+) {
+    match ev {
+        DaemonEvent::TurnDelta { turn_id, text } => {
+            turn_buf.entry(turn_id).or_default().push_str(&text);
+        }
+        DaemonEvent::TurnDone {
+            turn_id,
+            status,
+            error_code,
+            message,
+        } => {
+            let partial = turn_buf.remove(&turn_id).unwrap_or_default();
+            let Some(to) = turn_owner.remove(&turn_id) else {
+                return;
+            };
+            if active_turn.get(&to) == Some(&turn_id) {
+                active_turn.remove(&to);
+            }
+            let body = match status.as_str() {
+                "ok" => {
+                    if partial.trim().is_empty() {
+                        "(sin respuesta de texto)".to_string()
+                    } else {
+                        partial
+                    }
+                }
+                "cancelled" => {
+                    if partial.trim().is_empty() {
+                        "⏹️ Turno cancelado.".to_string()
+                    } else {
+                        format!("{partial}\n\n⏹️ Turno cancelado.")
+                    }
+                }
+                _ => {
+                    let mut s = format!("⚠️ turno {status}");
+                    if let Some(code) = error_code {
+                        s.push_str(&format!(" ({code})"));
+                    }
+                    if let Some(msg) = message {
+                        s.push_str(&format!(": {msg}"));
+                    }
+                    s
+                }
+            };
+            for chunk in split_text(&body, MAX_MESSAGE_CHARS) {
+                send_out(out_tx, &to, chunk);
+            }
+        }
+        DaemonEvent::PermissionsPrompt {
+            permission_id,
+            session_id,
+            tool,
+            subject,
+        } => {
+            let Some(to) = session_owner.get(&session_id).cloned() else {
+                return;
+            };
+            permission_owner.insert(permission_id, to.clone());
+            let body = format!(
+                "⚠️ Permiso requerido\nID: {permission_id}\nHerramienta: {tool}\nObjeto: {subject}\n\nResponde:\n/allow {permission_id} (una vez)\n/always {permission_id} (sesión)\n/deny {permission_id}"
+            );
+            send_out(out_tx, &to, body);
+        }
+    }
+}
+
+fn spawn_daemon_thread(
+    sock: PathBuf,
+    cmd_rx: std_mpsc::Receiver<DaemonCmd>,
+    out_tx: mpsc::UnboundedSender<Outbound>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut daemon: Option<Daemon> = None;
+        let mut turn_owner: HashMap<u64, String> = HashMap::new();
+        let mut turn_buf: HashMap<u64, String> = HashMap::new();
+        let mut session_owner: HashMap<u64, String> = HashMap::new();
+        let mut permission_owner: HashMap<u64, String> = HashMap::new();
+        let mut active_turn: HashMap<String, u64> = HashMap::new();
+        loop {
+            if daemon.is_none() {
+                while let Ok(DaemonCmd::Inbound { from, .. }) = cmd_rx.try_recv() {
+                    send_out(&out_tx, &from, "❌ Daemon desconectado.");
+                }
+                match Daemon::connect(&sock) {
+                    Ok(d) => {
+                        eprintln!("[mcode-wa] daemon conectado");
+                        daemon = Some(d);
+                    }
+                    Err(e) => {
+                        eprintln!("[mcode-wa] daemon connect falló: {e}");
+                        thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                }
+            }
+            let mut drop_conn = false;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                let from = match &cmd {
+                    DaemonCmd::Inbound { from, .. } => from.clone(),
+                };
+                let conn = daemon.as_mut().unwrap();
+                match handle_daemon_cmd(
+                    conn,
+                    cmd,
+                    &out_tx,
+                    &mut turn_owner,
+                    &mut session_owner,
+                    &mut permission_owner,
+                    &mut active_turn,
+                ) {
+                    Ok(()) => {}
+                    Err(ConnError::Disconnected) => {
+                        send_out(&out_tx, &from, "❌ Daemon desconectado.");
+                        drop_conn = true;
+                        break;
+                    }
+                    Err(e) => {
+                        send_out(&out_tx, &from, format!("❌ {}", rpc_err_text(&e)));
+                    }
+                }
+            }
+            if !drop_conn {
+                let conn = daemon.as_mut().unwrap();
+                if conn.feed().is_err() {
+                    drop_conn = true;
+                }
+                if !drop_conn {
+                    while let Some(ev) = conn.events.pop_front() {
+                        handle_daemon_event(
+                            ev,
+                            &out_tx,
+                            &mut turn_owner,
+                            &mut turn_buf,
+                            &session_owner,
+                            &mut permission_owner,
+                            &mut active_turn,
+                        );
+                    }
+                }
+            }
+            if drop_conn {
+                eprintln!("[mcode-wa] daemon desconectado; reintentando");
+                daemon = None;
+                turn_owner.clear();
+                turn_buf.clear();
+                session_owner.clear();
+                permission_owner.clear();
+                active_turn.clear();
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+    })
+}
+
+fn render_qr(code: &str, timeout_secs: u64) {
+    eprintln!("[mcode-wa] QR de emparejamiento ({timeout_secs}s):");
+    match qrcode::QrCode::new(code.as_bytes()) {
+        Ok(qr) => {
+            let rendered = qr
+                .render::<qrcode::render::unicode::Dense1x2>()
+                .quiet_zone(true)
+                .build();
+            eprintln!("{rendered}");
+        }
+        Err(e) => eprintln!("[mcode-wa] QR raw (error render {e}): {code}"),
+    }
+}
+
+async fn download_media(
+    client: &Arc<Client>,
+    msg: &wa::Message,
+) -> Option<(Option<String>, WaMedia)> {
+    const MAX: u64 = MAX_MEDIA_BYTES as u64;
+    if let Some(m) = &msg.image_message
+        && m.file_length.unwrap_or(0) <= MAX
+        && let Ok(bytes) = client.download(&**m).await
+    {
+        return Some((
+            Some("image/jpeg".into()),
+            WaMedia {
+                name: "image.jpg".into(),
+                bytes,
+            },
+        ));
+    }
+    if let Some(m) = &msg.audio_message
+        && m.file_length.unwrap_or(0) <= MAX
+        && let Ok(bytes) = client.download(&**m).await
+    {
+        let mime = m.mimetype.clone().unwrap_or_else(|| "audio/ogg".into());
+        let ptt = m.ptt.unwrap_or(false);
+        return Some((
+            Some(mime.clone()),
+            WaMedia {
+                name: if ptt {
+                    "voice.ogg".into()
+                } else {
+                    "audio.ogg".into()
+                },
+                bytes,
+            },
+        ));
+    }
+    if let Some(m) = &msg.document_message
+        && m.file_length.unwrap_or(0) <= MAX
+        && let Ok(bytes) = client.download(&**m).await
+    {
+        let mime = m
+            .mimetype
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let name = m.file_name.clone().unwrap_or_else(|| "document.bin".into());
+        return Some((Some(mime), WaMedia { name, bytes }));
+    }
+    None
+}
+
+async fn send_whatsapp(client_slot: &Arc<RwLock<Option<Arc<Client>>>>, out: Outbound) {
+    let client = client_slot.read().await.clone();
+    let Some(client) = client else {
+        eprintln!("[mcode-wa] sin conexión WhatsApp; respuesta descartada");
+        return;
+    };
+    let jid: Jid = out
+        .to
+        .parse()
+        .unwrap_or_else(|_| Jid::new(&out.to, "s.whatsapp.net"));
+    for chunk in split_text(&out.body, MAX_MESSAGE_CHARS) {
+        let msg = wa::Message {
+            conversation: Some(chunk),
+            ..Default::default()
+        };
+        match client.send_message(jid.clone(), msg).await {
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("[mcode-wa] error enviando respuesta: {e}");
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+async fn run_wa(cfg: Config) -> Result<(), String> {
+    ensure_private_parent(&cfg.db_path)?;
+    let db_url = cfg
+        .db_path
+        .to_str()
+        .ok_or_else(|| "MCODE_WA_DB is not valid UTF-8".to_string())?;
+    let backend = Arc::new(
+        SqliteStore::new(db_url)
+            .await
+            .map_err(|e| format!("abriendo SqliteStore: {e}"))?,
+    );
+    let client_slot: Arc<RwLock<Option<Arc<Client>>>> = Arc::new(RwLock::new(None));
+    let (wa_tx, mut wa_rx) = mpsc::unbounded_channel::<WaInbound>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
+    let (cmd_tx, cmd_rx) = std_mpsc::channel::<DaemonCmd>();
+    let _daemon_thread = spawn_daemon_thread(cfg.sock.clone(), cmd_rx, out_tx.clone());
+    drop(out_tx);
+    let allowed = cfg.allowed.clone();
+    let handler_slot = Arc::clone(&client_slot);
+    let handler_tx = wa_tx.clone();
+    let seen: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let mut bot = Bot::builder()
+        .with_backend(backend)
+        .with_transport_factory(TokioWebSocketTransportFactory::new())
+        .with_http_client(UreqHttpClient::new())
+        .on_event(move |event, client| {
+            let slot = Arc::clone(&handler_slot);
+            let tx = handler_tx.clone();
+            let allowed = allowed.clone();
+            let seen = Arc::clone(&seen);
+            async move {
+                *slot.write().await = Some(client.clone());
+                match event {
+                    Event::PairingQrCode { code, timeout } => {
+                        render_qr(&code, timeout.as_secs());
+                    }
+                    Event::Connected(_) => eprintln!("[mcode-wa] WhatsApp conectado"),
+                    Event::Message(msg, info) => {
+                        if info.source.is_from_me || info.source.is_group {
+                            return;
+                        }
+                        let sender = info.source.sender.to_non_ad().to_string();
+                        let sender_alt = info
+                            .source
+                            .sender_alt
+                            .as_ref()
+                            .map(|j| j.to_non_ad().to_string());
+                        let chat = info.source.chat.to_non_ad().to_string();
+                        let mut candidates = vec![sender.clone(), chat.clone()];
+                        if let Some(alt) = sender_alt {
+                            candidates.push(alt);
+                        }
+                        if !allowed.permits(&candidates) {
+                            return;
+                        }
+                        let age = chrono::Utc::now()
+                            .signed_duration_since(info.timestamp)
+                            .num_seconds();
+                        if age > MAX_BACKLOG_AGE_S {
+                            eprintln!("[mcode-wa] mensaje antiguo ignorado ({age}s)");
+                            return;
+                        }
+                        let msg_id = info.id.to_string();
+                        {
+                            let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.contains(&msg_id) {
+                                return;
+                            }
+                            if guard.len() >= MAX_SEEN_IDS {
+                                let first = guard.iter().next().cloned();
+                                if let Some(id) = first {
+                                    guard.remove(&id);
+                                }
+                            }
+                            guard.insert(msg_id);
+                        }
+                        let raw_text = msg
+                            .conversation
+                            .clone()
+                            .or_else(|| {
+                                msg.extended_text_message
+                                    .as_ref()
+                                    .and_then(|e| e.text.clone())
+                            })
+                            .or_else(|| msg.image_message.as_ref().and_then(|m| m.caption.clone()))
+                            .or_else(|| msg.video_message.as_ref().and_then(|m| m.caption.clone()))
+                            .or_else(|| {
+                                msg.document_message
+                                    .as_ref()
+                                    .and_then(|m| m.caption.clone())
+                            })
+                            .unwrap_or_default();
+                        let mut text = raw_text;
+                        let (mime, media) = match download_media(&client, &msg).await {
+                            Some((mime, media)) => (mime, Some(media)),
+                            None => (None, None),
+                        };
+                        let media = if let Some(media) = media {
+                            if is_text_file(mime.as_deref().unwrap_or(""), &media.name) {
+                                if media.bytes.len() <= MAX_TEXT_FILE_BYTES
+                                    && let Ok(content) = std::str::from_utf8(&media.bytes)
+                                {
+                                    let mut prompt = format!(
+                                        "--- Content of {} ---\n{}\n--- End of file ---",
+                                        media.name, content
+                                    );
+                                    if !text.trim().is_empty() {
+                                        prompt.push_str("\n\n");
+                                        prompt.push_str(text.trim());
+                                    }
+                                    text = prompt;
+                                    None
+                                } else {
+                                    Some(media)
+                                }
+                            } else {
+                                Some(media)
+                            }
+                        } else {
+                            None
+                        };
+                        if text.trim().is_empty() && media.is_none() {
+                            return;
+                        }
+                        let _ = tx.send(WaInbound::Message {
+                            from: chat,
+                            text,
+                            media,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .build()
+        .await
+        .map_err(|e| format!("build bot: {e}"))?;
+    let _handle = bot.run().await.map_err(|e| format!("run bot: {e}"))?;
+    drop(wa_tx);
+    loop {
+        tokio::select! {
+            Some(item) = wa_rx.recv() => {
+                match item {
+                    WaInbound::Message { from, text, media } => {
+                        let _ = cmd_tx.send(DaemonCmd::Inbound { from, text, media });
+                    }
+                }
+            }
+            Some(out) = out_rx.recv() => {
+                send_whatsapp(&client_slot, out).await;
+            }
+            else => break,
+        }
+    }
+    Ok(())
+}
+
+async fn run_mock_stdio(cfg: Config) -> Result<(), String> {
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
+    let (cmd_tx, cmd_rx) = std_mpsc::channel::<DaemonCmd>();
+    let _daemon_thread = spawn_daemon_thread(cfg.sock, cmd_rx, out_tx);
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<DaemonCmd>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(from) = v["from"].as_str() else {
+                continue;
+            };
+            let text = v["text"].as_str().unwrap_or("").to_string();
+            let media = v["media_path"].as_str().and_then(|p| {
+                let bytes = std::fs::read(p).ok()?;
+                let name = Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment.bin")
+                    .to_string();
+                Some(WaMedia { name, bytes })
+            });
+            if in_tx
+                .send(DaemonCmd::Inbound {
+                    from: from.to_string(),
+                    text,
+                    media,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    loop {
+        tokio::select! {
+            Some(cmd) = in_rx.recv() => {
+                if cmd_tx.send(cmd).is_err() { break; }
+            }
+            Some(out) = out_rx.recv() => {
+                println!("{}", json!({"to": out.to, "body": out.body}));
+                let _ = io::stdout().flush();
+            }
+            else => break,
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let cfg = match load_config() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("mcode-wa: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mock = std::env::args().any(|a| a == "--mock-stdio");
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("mcode-wa: runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+    let result = if mock {
+        rt.block_on(run_mock_stdio(cfg))
+    } else {
+        rt.block_on(run_wa(cfg))
+    };
+    if let Err(e) = result {
+        eprintln!("mcode-wa: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_jids_requires_explicit_allowlist_and_matches_normalized() {
+        assert!(AllowedJids::parse(None).is_err());
+        assert!(AllowedJids::parse(Some("")).is_err());
+        let list = AllowedJids::parse(Some("+5491112345678, 123@lid")).unwrap();
+        assert!(list.permits(&["5491112345678@s.whatsapp.net".into()]));
+        assert!(list.permits(&["123@lid".into()]));
+        assert!(!list.permits(&["999@s.whatsapp.net".into()]));
+        assert!(
+            AllowedJids::parse(Some("*"))
+                .unwrap()
+                .permits(&["x".into()])
+        );
+    }
+
+    #[test]
+    fn session_names_are_valid_and_deterministic() {
+        let a = session_name_for_jid("5491112345678@s.whatsapp.net");
+        let b = session_name_for_jid("5491112345678@s.whatsapp.net");
+        assert_eq!(a, b);
+        assert!(a.starts_with("wa-"));
+        assert!(a.len() <= 64);
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        );
+        assert_ne!(a, session_name_for_jid("123@lid"));
+    }
+
+    #[test]
+    fn split_text_preserves_all_characters_and_limits_chunks() {
+        let text = "a".repeat(MAX_MESSAGE_CHARS) + "ñ😀fin";
+        let chunks = split_text(&text, MAX_MESSAGE_CHARS);
+        assert_eq!(chunks.concat(), text);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.chars().count() <= MAX_MESSAGE_CHARS)
+        );
+        assert!(split_text("", MAX_MESSAGE_CHARS).is_empty());
+    }
+
+    #[test]
+    fn sealed_memfd_holds_payload_and_rejects_writes() {
+        let payload = b"\x89PNG\r\n\x1a\npayload";
+        let fd = create_sealed_memfd("mcode-wa-test", payload).unwrap();
+        // SAFETY: fd is an open memfd; F_GET_SEALS has no preconditions.
+        let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+        let expected =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        assert_eq!(seals & expected, expected);
+        let mut f = std::fs::File::from(fd);
+        let mut got = Vec::new();
+        f.read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
+        let err = f.write_all(b"x").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[test]
+    fn text_file_detection_by_mime_and_extension() {
+        assert!(is_text_file("text/plain", "a.bin"));
+        assert!(is_text_file("application/octet-stream", "notes.md"));
+        assert!(!is_text_file("application/pdf", "doc.pdf"));
+        assert!(!is_text_file("image/png", "pic.png"));
+    }
+}

@@ -758,11 +758,24 @@ pub fn parse_session_rename<'a>(
     })
 }
 
+/// Maximum media attachments accepted on one `turn.send`.
+pub const MAX_TURN_MEDIA: usize = 8;
+
 /// Parameters for `turn.send`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TurnSendParams<'a> {
     pub selector: SessionSelector<'a>,
     pub prompt: JsonStr<'a>,
+    pub media_ids: [u64; MAX_TURN_MEDIA],
+    pub media_count: u8,
+}
+
+impl TurnSendParams<'_> {
+    /// Borrows the parsed media ids in request order.
+    #[must_use]
+    pub fn media_slice(&self) -> &[u64] {
+        &self.media_ids[..usize::from(self.media_count)]
+    }
 }
 
 /// Parses `turn.send` parameters (`prompt` must be non-empty).
@@ -770,6 +783,8 @@ pub fn parse_turn_send<'a>(params_raw: &'a [u8]) -> Result<TurnSendParams<'a>, E
     let mut cur = JsonCursor::new(params_raw);
     let mut selector = SessionSelector::default();
     let mut prompt = None;
+    let mut media_ids = [0u64; MAX_TURN_MEDIA];
+    let mut media_count = 0usize;
     cur.for_each_object_field(|key, c| {
         if parse_selector_field(&mut selector, key, c)? {
             return Ok(());
@@ -779,15 +794,34 @@ pub fn parse_turn_send<'a>(params_raw: &'a [u8]) -> Result<TurnSendParams<'a>, E
                 prompt = Some(c.next_str()?);
                 Ok(())
             }
+            "media_ids" => {
+                if c.try_null() {
+                    return Ok(());
+                }
+                c.for_each_array_elem(|_, ec| {
+                    let id = ec.next_u64()?;
+                    if id == 0 || media_count >= MAX_TURN_MEDIA {
+                        return Err(JsonError::Syntax);
+                    }
+                    media_ids[media_count] = id;
+                    media_count += 1;
+                    Ok(())
+                })
+            }
             _ => c.skip_value(),
         }
     })?;
     cur.expect_eof()?;
     let prompt = prompt.ok_or(ErrorCode::BadRequest)?;
-    if prompt.raw.is_empty() {
+    if prompt.raw.is_empty() && media_count == 0 {
         return Err(ErrorCode::BadRequest);
     }
-    Ok(TurnSendParams { selector, prompt })
+    Ok(TurnSendParams {
+        selector,
+        prompt,
+        media_ids,
+        media_count: media_count as u8,
+    })
 }
 
 /// Parameters for `turn.cancel`.
@@ -822,23 +856,31 @@ pub fn parse_turn_cancel<'a>(params_raw: &'a [u8]) -> Result<TurnCancelParams<'a
 
 /// Parameters for `media.ingest` (`{"extract_text"?:bool}`; payload fd travels via `SCM_RIGHTS`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct MediaIngestParams {
+pub struct MediaIngestParams<'a> {
     pub extract_text: bool,
+    pub name: Option<JsonStr<'a>>,
 }
 
 /// Parses `media.ingest` parameters.
-pub fn parse_media_ingest(params_raw: &[u8]) -> Result<MediaIngestParams, ErrorCode> {
+pub fn parse_media_ingest<'a>(params_raw: &'a [u8]) -> Result<MediaIngestParams<'a>, ErrorCode> {
     let mut cur = JsonCursor::new(params_raw);
     let mut extract_text = false;
+    let mut name = None;
     cur.for_each_object_field(|key, c| match key {
         "extract_text" => {
             extract_text = c.next_bool()?;
             Ok(())
         }
+        "name" => {
+            if !c.try_null() {
+                name = Some(c.next_str()?);
+            }
+            Ok(())
+        }
         _ => c.skip_value(),
     })?;
     cur.expect_eof()?;
-    Ok(MediaIngestParams { extract_text })
+    Ok(MediaIngestParams { extract_text, name })
 }
 
 /// Parameters for `media.fetch` (`{"media_id":u64}`).
@@ -1564,8 +1606,17 @@ mod tests {
         assert_eq!(ts.selector.name.unwrap().as_unescaped_str(), Some("alpha"));
         assert_eq!(ts.prompt.as_unescaped_str(), None);
         assert_eq!(ts.prompt.unescape_into(&mut scratch).unwrap(), "hi\n\"m\"");
+        assert_eq!(ts.media_slice(), &[] as &[u64]);
         assert_eq!(
             parse_turn_send(br#"{"prompt":""}"#),
+            Err(ErrorCode::BadRequest)
+        );
+        let with_media =
+            parse_turn_send(br#"{"session":"alpha","prompt":"","media_ids":[7,9]}"#).unwrap();
+        assert_eq!(with_media.media_slice(), &[7, 9]);
+        assert_eq!(with_media.prompt.unescape_into(&mut scratch).unwrap(), "");
+        assert_eq!(
+            parse_turn_send(br#"{"prompt":"x","media_ids":[0]}"#),
             Err(ErrorCode::BadRequest)
         );
 

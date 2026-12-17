@@ -36,6 +36,8 @@ This document states the trust boundaries and fail-closed guarantees of `mcode-d
      `CRED`, `AUTH`, `DSN`, `DATABASE_URL`, etc.) (`H-3`).
    - Sandbox: `Landlock` (ABI up to v4, minimum v1 fail-closed), `seccomp-BPF` (`Seccomp: 2`),
      `PR_SET_NO_NEW_PRIVS`, `RLIMIT_FSIZE`, `RLIMIT_NPROC`/`RLIMIT_NOFILE`. Confinement failure exits `126`.
+     `MCODE_NO_SANDBOX=1` is an explicit unsafe opt-out that skips Landlock/seccomp/no-new-privs/`RLIMIT_FSIZE`
+     while keeping process-group creation and tree reaping; never enable it on untrusted tool input.
    - Process tree reaping: writable `cgroup.kill` when delegated (systemd), otherwise `pidfd_open` +
      `killpg(-pgid, SIGTERM -> 200ms -> SIGKILL)`; grandchildren do not survive (`c1`/`c2`).
    - Permissions are evaluated on `tool:subject` globs: `deny` always wins, `ask` prompts with bounded timeout.
@@ -52,7 +54,20 @@ This document states the trust boundaries and fail-closed guarantees of `mcode-d
    non-loopback binds unless `MCODE_HTTP_PASSWORD` or `MCODE_HTTP_PASSWORD_FILE` (`0600`) is set; checks
    HTTP Basic / `?auth_token` credentials via constant-time SHA-256 comparison, emitting `WWW-Authenticate`
    only on missing or `navigate` `Sec-Fetch-Mode`. Self-confines after binding with seccomp (no exec) and
-   Landlock read-only strictly on `<state_dir>/sessions/` + Unix socket connect (never `<state_dir>/auth`).
+   Landlock read-only strictly on `<state_dir>/sessions/` and `<state_dir>/media/` + Unix socket connect
+   (never `<state_dir>/auth`). Attachment uploads are capped at 8 files × 16 MiB per prompt, decoded
+   only from `data:` URLs, and passed to the daemon as sealed `memfd`s via `media.ingest` (`SCM_RIGHTS`).
+
+   **4c. Additional adapters.** `mcode-wa` (WhatsApp Web via `wa-rs`), `mcode-wa-cloud` (WhatsApp
+   Cloud API webhook) and `mcode-tg-user` (Telegram MTProto via `grammers`) are separate processes
+   speaking only `mcd/1`; `tokio`/`wa-rs`/`grammers`/libsql never enter `mcode-daemon` or
+   `mcode-core`. All require an explicit allowlist (`WA_ALLOWED_JIDS`, `WA_CLOUD_ALLOWED_NUMBERS`,
+   `TG_USER_ALLOWED_PEERS`; `*` is explicit allow-all) and ignore groups/outgoing messages.
+   `mcode-wa-cloud` binds loopback by default, requires `X-Hub-Signature-256` HMAC-SHA256 over the raw
+   body with `META_APP_SECRET` on POST, and constant-time compares the verification token; public TLS
+   exposure is delegated to Tailscale Funnel/Cloudflare Tunnel/reverse proxy. Its media fetches are
+   Graph API only with the configured access token. Permission prompts in non-inline adapters use text
+   commands (`/allow`, `/always`, `/deny`) bound to the requesting conversation; no auto-approval.
 
 5. **Artifact IPC (`memfd_create` + `SCM_RIGHTS`).** Large artifacts (`> 16 KiB`) spill to `results/` and are
    passed as sealed memfds. Payloads are written with `write(2)` (never a live writable shared mapping) before

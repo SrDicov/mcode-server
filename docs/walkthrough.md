@@ -231,3 +231,10 @@ User chose to implement all four serious reservations instead of only documentin
   - `git branch -d hardening/media-locks feat/mcode-http`
   - `git worktree list` → solo `/mnt/disk-c/Proyectos/mcode-server ... [main]`; `git branch -a` → solo `* main`.
 - Pendiente fuera de host local: prueba manual desde teléfono físico (`alvarolorentedev/opencode-mobile` en `http://<tailscale-ip>:4096` o túnel SSH con usuario `opencode` y `MCODE_HTTP_PASSWORD`), ejecución real de unidades systemd/nftables en VPS, y rebuild `aarch64` con CI pin `zig 0.13.0` (host tiene `0.17.1`).
+
+## Opción 3: CLI `permissions.prompt` + rate limiting HTTP
+
+- CLI (`crates/mcode-cli/src/main.rs`, test `crates/mcode-cli/tests/ask_permissions.rs`): `StreamEvent::PermissionsPrompt` + `permissions.reply` (`y`=allow_once, `s`=allow_session, resto/EOF=deny fail-closed); `--yolo` auto-aprueba sin TTY y el daemon registra `KIND_AUDIT` `yolo_allow` (test `yolo_auto_approves_ask_and_records_audit`); sin `--yolo` exige TTY. Cobertura daemon: `permission_broker_is_idempotent_and_rejects_unknown_ids`, `permissions_prompt_timeout_auto_denies_and_writes_audit`.
+- HTTP (`crates/mcode-http/src/main.rs`): `RateLimiter` ventana deslizante por IP de peer, `MCODE_HTTP_RATE_LIMIT` (default `60` req/min), `429 Too Many Requests` + `Retry-After` (segundos), `GET /event|/global/event|/api/event` exentos. Test unitario `rate_limiter_slides_per_ip_and_reports_retry_after` + e2e `rate_limit_returns_429_retry_after_and_exempts_sse`.
+- Evidencia curl (instancia efímera `MCODE_HTTP_RATE_LIMIT=2` contra daemon real): req1 `200 OK`, req2 `200 OK`, req3 `429 Too Many Requests` + `Retry-After: 60` + `{"error":"Too Many Requests","message":"rate limit exceeded"}`.
+- Gates verdes: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo test --release -p mcode-core -- --ignored` (3 fuzzers), cross-checks `mcode-core` (`host`, `x86_64-unknown-none`, `aarch64-unknown-linux-musl`), `tear-mbt` → `TEAR_MBT_PASS`.

@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -46,6 +46,8 @@ const MAX_TCP_CLIENTS: usize = 64;
 const MAX_SSE_TX_BYTES: usize = 2 * 1024 * 1024;
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 60;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -74,6 +76,7 @@ struct Config {
     sessions_dir: PathBuf,
     workdir: String,
     auth: AuthConfig,
+    rate_limit_per_min: u32,
 }
 
 fn default_sock_path() -> PathBuf {
@@ -175,6 +178,11 @@ fn load_config() -> Result<Config, String> {
         .unwrap_or(workdir_path)
         .to_string_lossy()
         .into_owned();
+    let rate_limit_per_min = std::env::var("MCODE_HTTP_RATE_LIMIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_RATE_LIMIT_PER_MIN);
 
     Ok(Config {
         bind,
@@ -182,6 +190,7 @@ fn load_config() -> Result<Config, String> {
         sessions_dir,
         workdir,
         auth,
+        rate_limit_per_min,
     })
 }
 
@@ -678,6 +687,7 @@ struct SseSub {
 
 struct TcpClient {
     id: u64,
+    peer_ip: IpAddr,
     stream: TcpStream,
     rx_buf: Vec<u8>,
     tx_buf: Vec<u8>,
@@ -691,9 +701,10 @@ struct TcpClient {
 }
 
 impl TcpClient {
-    fn new(id: u64, stream: TcpStream) -> Self {
+    fn new(id: u64, stream: TcpStream, peer_ip: IpAddr) -> Self {
         Self {
             id,
+            peer_ip,
             stream,
             rx_buf: Vec::new(),
             tx_buf: Vec::new(),
@@ -890,6 +901,60 @@ struct SyncMessageWaiter {
     turn_id: u64,
 }
 
+struct RateLimiter {
+    limit: u32,
+    window: Duration,
+    hits: HashMap<IpAddr, VecDeque<Instant>>,
+    last_prune: Instant,
+}
+
+impl RateLimiter {
+    fn new(limit: u32, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            hits: HashMap::new(),
+            last_prune: Instant::now(),
+        }
+    }
+
+    /// Sliding-window check per peer IP; `Err(retry_after_s)` on overflow.
+    fn check(&mut self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        if now.saturating_duration_since(self.last_prune) >= self.window {
+            for q in self.hits.values_mut() {
+                while q
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+                {
+                    q.pop_front();
+                }
+            }
+            self.hits.retain(|_, q| !q.is_empty());
+            self.last_prune = now;
+        }
+        let q = self.hits.entry(ip).or_default();
+        while q
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+        {
+            q.pop_front();
+        }
+        if q.len() >= self.limit as usize {
+            let oldest = *q.front().unwrap_or(&now);
+            let remaining = self
+                .window
+                .saturating_sub(now.saturating_duration_since(oldest));
+            let secs = remaining.as_millis().div_ceil(1000).max(1) as u64;
+            return Err(secs);
+        }
+        q.push_back(now);
+        Ok(())
+    }
+}
+
 struct HttpServer {
     cfg: Config,
     listener: TcpListener,
@@ -905,12 +970,14 @@ struct HttpServer {
     cached_default_model: String,
     cached_default_effort: String,
     start_instant: Instant,
+    rate_limiter: RateLimiter,
 }
 
 impl HttpServer {
     fn new(cfg: Config, listener: TcpListener) -> Self {
         let pool = DaemonPool::new(cfg.sock.clone());
         let sse = SseTranslator::new(cfg.workdir.clone());
+        let rate_limiter = RateLimiter::new(cfg.rate_limit_per_min, RATE_LIMIT_WINDOW);
         Self {
             cfg,
             listener,
@@ -926,6 +993,7 @@ impl HttpServer {
             cached_default_model: "deepseek-chat".into(),
             cached_default_effort: "medium".into(),
             start_instant: Instant::now(),
+            rate_limiter,
         }
     }
 
@@ -941,7 +1009,7 @@ impl HttpServer {
     fn accept_clients(&mut self) {
         loop {
             match self.listener.accept() {
-                Ok((stream, _)) => {
+                Ok((stream, peer)) => {
                     if self.clients.len() >= MAX_TCP_CLIENTS {
                         drop(stream);
                         continue;
@@ -949,7 +1017,7 @@ impl HttpServer {
                     let _ = stream.set_nonblocking(true);
                     let id = self.next_client_id;
                     self.next_client_id += 1;
-                    self.clients.push(TcpClient::new(id, stream));
+                    self.clients.push(TcpClient::new(id, stream, peer.ip()));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
@@ -1256,6 +1324,20 @@ impl HttpServer {
         let m = req.method.as_str();
         let p = req.path.as_str();
         let ka = req.keep_alive;
+
+        let is_sse = m == "GET" && matches!(p, "/event" | "/global/event" | "/api/event");
+        if !is_sse {
+            let peer_ip = self
+                .clients
+                .iter()
+                .find(|c| c.id == client_id)
+                .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |c| c.peer_ip);
+            if let Err(retry_after) = self.rate_limiter.check(peer_ip, Instant::now()) {
+                let resp = http_too_many_requests(retry_after, ka);
+                self.send_raw_http(client_id, &resp, ka);
+                return;
+            }
+        }
 
         // Route matching: v1 & v2
         match (m, p) {
@@ -2944,6 +3026,7 @@ fn reason_phrase(status: u16) -> &'static str {
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -2959,6 +3042,19 @@ fn build_http_response(status: u16, content_type: &str, body: &[u8], keep_alive:
     let conn = if keep_alive { "keep-alive" } else { "close" };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn}\r\n\r\n",
+        body.len()
+    );
+    let mut out = Vec::with_capacity(head.len() + body.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn http_too_many_requests(retry_after_s: u64, keep_alive: bool) -> Vec<u8> {
+    let body = br#"{"error":"Too Many Requests","message":"rate limit exceeded"}"#;
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let head = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: {retry_after_s}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
     let mut out = Vec::with_capacity(head.len() + body.len());
@@ -3029,6 +3125,22 @@ mod tests {
             }
             _ => panic!("expected complete request"),
         }
+    }
+
+    #[test]
+    fn rate_limiter_slides_per_ip_and_reports_retry_after() {
+        let t0 = Instant::now();
+        let mut rl = RateLimiter::new(2, Duration::from_secs(60));
+        let a = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        let b = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        assert!(rl.check(a, t0).is_ok());
+        assert!(rl.check(a, t0 + Duration::from_secs(10)).is_ok());
+        let retry = rl.check(a, t0 + Duration::from_secs(20)).unwrap_err();
+        assert_eq!(retry, 40);
+        assert!(rl.check(b, t0 + Duration::from_secs(20)).is_ok());
+        assert!(rl.check(a, t0 + Duration::from_secs(60)).is_ok());
+        assert!(rl.check(a, t0 + Duration::from_secs(61)).is_err());
+        assert!(rl.check(a, t0 + Duration::from_secs(71)).is_ok());
     }
 
     #[test]

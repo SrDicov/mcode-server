@@ -786,3 +786,103 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     let _ = daemon_thread.join();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rate_limit_returns_429_retry_after_and_exempts_sse() {
+    let bin = env!("CARGO_BIN_EXE_mcode-http");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mcode-http-ratelimit-{ts}"));
+    let state_dir = root.join("state");
+    let sessions_dir = state_dir.join("sessions");
+    let workdir = root.join("repo");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    let sock_path = root.join("ctl.sock");
+
+    let (_daemon_state, stop, daemon_thread) = start_mock_daemon(&sock_path, sessions_dir);
+
+    let port = free_port();
+    let auth_b64 = "b3BlbmNvZGU6dGVzdHBhc3M=";
+    let basic_hdr = format!("Basic {auth_b64}");
+    let http_child = Command::new(bin)
+        .args([
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--sock",
+            sock_path.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--workdir",
+            workdir.to_str().unwrap(),
+        ])
+        .env("MCODE_HTTP_PASSWORD", "testpass")
+        .env("MCODE_HTTP_RATE_LIMIT", "4")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _guard = ChildGuard(http_child);
+    wait_for_http_ready(port, &basic_hdr);
+
+    let mut saw_ok = false;
+    let mut retry_ok = false;
+    for _ in 0..8 {
+        let (s, h, b) = http_call(
+            port,
+            "GET",
+            "/global/health",
+            &[("Authorization", &basic_hdr)],
+            "",
+        );
+        if s == 200 {
+            saw_ok = true;
+        } else if s == 429 {
+            assert!(b.contains("Too Many Requests"), "body: {b}");
+            let ra = h
+                .lines()
+                .find_map(|l| l.strip_prefix("Retry-After: "))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            assert!(ra >= 1, "bad Retry-After in headers: {h}");
+            retry_ok = true;
+            break;
+        } else {
+            panic!("unexpected status {s}: {b}");
+        }
+    }
+    assert!(saw_ok, "never saw a 200 within limit");
+    assert!(retry_ok, "never saw 429 after exceeding limit");
+
+    // SSE must bypass the rate limiter even while the IP is already limited.
+    let sse = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sse.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    {
+        let mut s = &sse;
+        write!(
+            s,
+            "GET /api/event HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {basic_hdr}\r\n\r\n"
+        )
+        .unwrap();
+    }
+    let mut rd = BufReader::new(sse);
+    let init = read_sse_until(&mut rd, "server.connected");
+    assert!(init.contains("\"type\":\"server.connected\""));
+
+    let (s, h, _) = http_call(
+        port,
+        "GET",
+        "/global/health",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 429);
+    assert!(h.contains("Retry-After:"));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = daemon_thread.join();
+    let _ = fs::remove_dir_all(&root);
+}

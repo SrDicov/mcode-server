@@ -118,12 +118,23 @@ struct TurnDoneParams {
 }
 
 #[derive(Deserialize)]
+struct PermissionsPromptParams {
+    permission_id: u64,
+    #[serde(default)]
+    tool: String,
+    #[serde(default)]
+    subject: String,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "method", content = "params")]
 enum StreamEvent {
     #[serde(rename = "turn.delta")]
     TurnDelta(TurnDeltaParams),
     #[serde(rename = "turn.done")]
     TurnDone(TurnDoneParams),
+    #[serde(rename = "permissions.prompt")]
+    PermissionsPrompt(PermissionsPromptParams),
 }
 
 #[derive(Deserialize)]
@@ -279,6 +290,15 @@ impl Client {
         Ok(serde_json::from_str::<StreamEvent>(&raw).ok())
     }
 
+    fn reply_permission(&mut self, permission_id: u64, decision: &str) -> Result<(), String> {
+        let id = self.alloc_id();
+        let line = format!(
+            "{{\"id\":{id},\"method\":\"permissions.reply\",\"params\":{{\"permission_id\":{permission_id},\"decision\":\"{decision}\"}}}}\n"
+        );
+        self.send_raw_line(line.as_bytes())
+            .map_err(|e| e.to_string())
+    }
+
     fn hello(&mut self) -> io::Result<()> {
         let id = self.alloc_id();
         let req = format!(
@@ -299,6 +319,27 @@ fn json_quote(s: &str) -> String {
     let mut fb = FixedBuf::new(&mut buf);
     fb.write_json_str(s).expect("sized json buffer");
     String::from_utf8_lossy(fb.as_bytes()).into_owned()
+}
+
+fn parse_permission_answer(answer: &str) -> &'static str {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" | "allow" | "allow_once" => "allow_once",
+        "s" | "session" | "allow_session" => "allow_session",
+        _ => "deny",
+    }
+}
+
+fn permission_decision(yolo: bool, tool: &str, subject: &str) -> &'static str {
+    if yolo {
+        return "allow_once";
+    }
+    eprint!("allow tool {tool} ({subject})? [y/N/s=session]: ");
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    match io::stdin().read_line(&mut answer) {
+        Ok(_) => parse_permission_answer(&answer),
+        Err(_) => "deny",
+    }
 }
 
 fn cmd_ask(sock: &Path, args: &[String]) -> Result<(), String> {
@@ -419,6 +460,14 @@ fn cmd_ask(sock: &Path, args: &[String]) -> Result<(), String> {
                     return Err(format!("{code}: {msg}"));
                 }
                 return Ok(());
+            }
+            Some(StreamEvent::PermissionsPrompt(p)) => {
+                if in_reasoning {
+                    eprintln!();
+                    in_reasoning = false;
+                }
+                let decision = permission_decision(yolo, &p.tool, &p.subject);
+                client.reply_permission(p.permission_id, decision)?;
             }
             _ => {}
         }
@@ -754,6 +803,26 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_prompt_parses_and_answer_maps_fail_closed() {
+        let ev: StreamEvent = serde_json::from_str(
+            r#"{"method":"permissions.prompt","params":{"permission_id":7,"session_id":1,"tool":"bash","subject":"ls","expires_at_ms":99}}"#,
+        )
+        .unwrap();
+        match ev {
+            StreamEvent::PermissionsPrompt(p) => {
+                assert_eq!(p.permission_id, 7);
+                assert_eq!(p.tool, "bash");
+                assert_eq!(p.subject, "ls");
+            }
+            _ => panic!("expected permissions.prompt"),
+        }
+        assert_eq!(parse_permission_answer(" y\n"), "allow_once");
+        assert_eq!(parse_permission_answer("s"), "allow_session");
+        assert_eq!(parse_permission_answer(""), "deny");
+        assert_eq!(parse_permission_answer("nope"), "deny");
+    }
 
     #[test]
     fn migrate_jsonl_streams_atomically_and_drops_torn_tail() {

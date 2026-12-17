@@ -92,6 +92,7 @@ over plain HTTP/SSE for `opencode-mobile` and `opencode --server <url>`:
 
 ```sh
 export MCODE_HTTP_PASSWORD=...   # optional on 127.0.0.1; mandatory on non-loopback binds
+# optional: MCODE_HTTP_RATE_LIMIT (default 60 req/min per peer IP; SSE /api/event exempt)
 cargo run -p mcode-http -- --bind 127.0.0.1:4096 --sock /tmp/mcode.sock --workdir "$PWD"
 ```
 

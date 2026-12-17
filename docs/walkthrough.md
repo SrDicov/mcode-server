@@ -220,3 +220,14 @@ User chose to implement all four serious reservations instead of only documentin
   - OpenCode CLI `2.6.0`: `OPENCODE_SERVER_PASSWORD=testpass opencode --server http://127.0.0.1:<port> models` y `http://opencode:testpass@...` listaron `mcode/deepseek-chat` y `mcode/deepseek-reasoner`; `opencode --server http://127.0.0.1:<port> .` abrió la TUI en PTY contra `mcode-http` (`BYTES_READ=11551` + prompt renderizado). Nota: `opencode 2.6.0` no tiene flag `--password`; autentica vía `OPENCODE_SERVER_PASSWORD` o userinfo en URL.
 - Limitaciones conocidas / faltantes documentadas en `docs/opencode-compat.md` y `deploy/README.md`: sin assets Rune Web UI, sin QR `opencode pair` / OpenTunnel, sin progreso intermedio de tools auto-aprobadas (`BlockKind::ToolStatus` no emitido aún por `mcode-daemon`), prueba con teléfono físico `alvarolorentedev/opencode-mobile` pendiente fuera del sandbox local.
 - Deploy actualizado: `deploy/systemd/mcode-http.service` con `MemoryMax=64M` y hardening completo, `deploy/nftables/mcode.nft` documenta acceso únicamente local / `tailscale0`, `deploy/README.md` añade sección `## OpenCode Mobile`.
+
+## Cierre final (`Fase F`)
+
+- Veredictos independientes finales sobre `main` (`ab8c5bf`):
+  - `mcode-http-verifier` (read-only): **APROBADO** (`0` bloqueantes; `112 passed / 0 failed / 3 ignored`, `3` fuzzers `--ignored`, `3` cross-checks `mcode-core`, `TEAR_MBT_PASS`, `MEMORY_SHOT_PASS`, `shellcheck`/`bash -n` `0`, `/mnt/disk-c/Proyectos/clarkode` intacto, `0` dependencias prohibidas, `0` `serde_json::Value` en rutas calientes).
+  - `mcode-http-mem-auditor` (`MCODE_SKIP_BUILD=1 ./scripts/measure_mem.sh`, 2 corridas sin procesos concurrentes, `0` divergencias `>5%` vs `BENCH.md` §6 y `AGENTS.md`): **APROBADO** (`MEMORY_GATES_PASS`; `http_elf_bytes=415,880 B`, `http_idle: uss_kb=416 rss_kb=424 pss_kb=416 dirty_kb=32 shared_clean_kb=8` vs `8,192 KiB`; `daemon_elf_bytes=1,460,536 B`, `cold_idle uss_kb=912`, `warm_idle loopback rss_kb=1,348`, `warm_idle_real_tls rss_kb=1,432–1,436`, `active_delta_uss_kb=80`, `tg_idle uss_kb=736`).
+- Limpieza aplicada tras aprobar ambos subagentes:
+  - `git worktree remove /mnt/disk-c/Proyectos/mcode-server-hardening`
+  - `git branch -d hardening/media-locks feat/mcode-http`
+  - `git worktree list` → solo `/mnt/disk-c/Proyectos/mcode-server ... [main]`; `git branch -a` → solo `* main`.
+- Pendiente fuera de host local: prueba manual desde teléfono físico (`alvarolorentedev/opencode-mobile` en `http://<tailscale-ip>:4096` o túnel SSH con usuario `opencode` y `MCODE_HTTP_PASSWORD`), ejecución real de unidades systemd/nftables en VPS, y rebuild `aarch64` con CI pin `zig 0.13.0` (host tiene `0.17.1`).

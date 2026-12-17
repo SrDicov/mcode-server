@@ -286,3 +286,7 @@ User chose to implement all four serious reservations instead of only documentin
   `deepseek-flash` para modelos solo texto); validado en vivo contra
   `api.deepseek.com` (WAV flite transcrito y `red.png` descrito) y con tests
   unitarios de request/parseo.
+- `mcode-tg` MarkdownV2: razonamiento streamed fusiona sus spans en una sola
+  entidad `_..._` (antes `_a__b_` hacía que Telegram interpretara `__`/entidad
+  italic inválida y rechazara `sendMessage`/`editMessageText` en producción);
+  test `adjacent_reasoning_spans_render_one_italic_entity`.

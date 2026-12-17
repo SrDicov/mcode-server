@@ -223,12 +223,18 @@ pub fn render_block(block: &Block) -> String {
             }
         }
         Kind::Reasoning => {
-            for sp in &block.spans {
-                let italic = Span {
-                    style: SpanStyle::Italic,
-                    text: sp.text.clone(),
-                };
-                push_span(&italic, &mut out);
+            // Streamed reasoning deltas get merged into multiple plain spans; wrap
+            // them in one italic entity. Adjacent `_a__b_` entities make Telegram
+            // mis-parse `__` as underline and reject the message.
+            let joined = block
+                .spans
+                .iter()
+                .map(|sp| sp.text.as_str())
+                .collect::<String>();
+            if !joined.is_empty() {
+                out.push('_');
+                push_escaped(&mut out, &joined, Esc::Md);
+                out.push('_');
             }
         }
         Kind::Text | Kind::Notice => {
@@ -287,8 +293,22 @@ fn split_oversized(block: &Block, max_units: usize, chunks: &mut Vec<String>) {
     let mut cur = String::from(prefix);
     let mut cur_units = utf16_len(prefix);
     let mut has_content = false;
+    let joined_reasoning;
+    let spans: &[Span] = if reasoning {
+        joined_reasoning = vec![Span {
+            style: SpanStyle::Plain,
+            text: block
+                .spans
+                .iter()
+                .map(|sp| sp.text.as_str())
+                .collect::<String>(),
+        }];
+        &joined_reasoning
+    } else {
+        &block.spans
+    };
 
-    for sp in &block.spans {
+    for sp in spans {
         let effective_style = if reasoning {
             SpanStyle::Italic
         } else {
@@ -533,6 +553,48 @@ mod tests {
         let cr = render_block(&code);
         assert!(cr.starts_with("```rustx\n"), "{cr}");
         assert!(cr.contains("let x = \\`a\\\\b\\`; // _*"), "{cr}");
+    }
+
+    #[test]
+    fn adjacent_reasoning_spans_render_one_italic_entity() {
+        let block = Block {
+            kind: Kind::Reasoning,
+            spans: vec![
+                Span {
+                    style: SpanStyle::Plain,
+                    text: "pienso ".into(),
+                },
+                Span {
+                    style: SpanStyle::Plain,
+                    text: "y respondo ".into(),
+                },
+                Span {
+                    style: SpanStyle::Plain,
+                    text: "con calma".into(),
+                },
+            ],
+        };
+        let rendered = render_block(&block);
+        assert_eq!(rendered, "_pienso y respondo con calma_");
+        let oversized = Block {
+            kind: Kind::Reasoning,
+            spans: vec![
+                Span {
+                    style: SpanStyle::Plain,
+                    text: "a".repeat(2500),
+                },
+                Span {
+                    style: SpanStyle::Plain,
+                    text: "b".repeat(2500),
+                },
+            ],
+        };
+        let chunks = render_chunks(&[oversized], 2000);
+        assert!(chunks.len() >= 3);
+        for c in &chunks {
+            assert!(c.starts_with('_') && c.ends_with('_'));
+            assert!(!c.contains("__"), "adjacent italic entities: {c}");
+        }
     }
 
     #[test]

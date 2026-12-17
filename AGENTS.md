@@ -102,8 +102,7 @@ default for determinism (`MCODE_ASLR=1` samples ASLR on). Never run a second
 `mcode-daemon` concurrently during measurement — shared clean ELF pages depress
 USS. Ceilings are met with nightly `build-std` + `panic=immediate-abort`; a
 stable-toolchain build may exceed them. Full history, `smaps` breakdown, and
-per-phase budgets: `BENCH.md`. Accepted limitations (no media disk quota/TTL,
-no content checksum, per-session flock, same-UID TOCTOU): `SECURITY.md`.
+per-phase budgets: `BENCH.md`. Remaining accepted limitations: `SECURITY.md`.
 
 ```sh
 ./scripts/measure_shot.sh                 # musl mcode-shot: VmHWM/no-display gates
@@ -123,6 +122,13 @@ prints `CGROUP_DELEGATED_PASS`.
 - `mcode-core` stays `#![no_std]` + `#![deny(unsafe_code)]` with zero runtime
   deps. Never add `extern crate alloc` or import `alloc::*`; test-only `std` and
   `tear-pbt` live behind `#[cfg(test)]`.
+- Media (`mcode-daemon/src/media.rs`): `MAX_MEDIA_BYTES = 16 MiB` per blob, global
+  `<state_dir>/media/` accounting cap `256 MiB` (blob + `32 B` sidecar allowance,
+  not blocks/inodes/RAM), `24 h` TTL by mtime, SHA-256 in a `0600` `<id>.sha256`
+  sidecar verified on fetch (missing sidecar fails closed), extractor temp dir
+  `0700` under system temp (not workdir). File tools take per-path `flock` on
+  `<state_dir>/locks/<sha256(root+rel)>.lock` (5 s retry timeout) across edit
+  read-modify-write; lock scope is per `state_dir`.
 - POD layouts are fixed-width (`u8`/`u16`/`u32`/`u64`/`i32`, never `usize`):
   `SessionSlot` 128 B `align(64)`, `FdEntry` 8 B, `WalRecordHeader` 32 B. Size
   asserts in `slot.rs`/`wal.rs` must keep passing.

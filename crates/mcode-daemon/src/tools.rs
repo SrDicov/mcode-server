@@ -897,7 +897,7 @@ mod tests {
         }
         let base = tmpdir("scrub");
         let plan = SandboxPlan::prepare(&base, false).unwrap();
-        let wd = WorkdirHandle::open(&base, false).unwrap();
+        let wd = WorkdirHandle::open(&base, false, &base.join("locks")).unwrap();
         let ext = Ext::default();
         let mcp = std::cell::RefCell::new(crate::mcp::McpManager::default());
         let env = ToolEnv {
@@ -932,7 +932,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret"), b"no").unwrap();
         let plan = SandboxPlan::prepare(&work, false).unwrap();
-        let wd = WorkdirHandle::open(&work, false).unwrap();
+        let wd = WorkdirHandle::open(&work, false, &base.join("locks")).unwrap();
         let ext = Ext::default();
         let mcp = std::cell::RefCell::new(crate::mcp::McpManager::default());
         let env = ToolEnv {
@@ -960,7 +960,7 @@ mod tests {
         let work = base.join("work");
         std::fs::create_dir_all(&work).unwrap();
         let plan = SandboxPlan::prepare(&work, false).unwrap();
-        let wd = WorkdirHandle::open(&work, false).unwrap();
+        let wd = WorkdirHandle::open(&work, false, &base.join("locks")).unwrap();
         let ext = Ext::default();
         let mcp = std::cell::RefCell::new(crate::mcp::McpManager::default());
         let env = ToolEnv {

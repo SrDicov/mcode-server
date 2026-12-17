@@ -5,10 +5,11 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use mcode_core::mcd::ErrorCode;
 
@@ -16,6 +17,7 @@ use crate::error::{Error, Result};
 
 /// Maximum file payload read/written by built-in file tools (`8 MiB`).
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+const FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 // Linux `openat2(2)` ABI (`<linux/openat2.h>`).
 const RESOLVE_NO_SYMLINKS: u64 = 0x04;
@@ -36,12 +38,17 @@ pub struct WorkdirHandle {
     dir_fd: OwnedFd,
     #[cfg_attr(not(test), allow(dead_code))]
     root_path: PathBuf,
+    locks_dir: PathBuf,
     pub allow_outside_reads: bool,
+}
+
+struct FileLockGuard {
+    _file: File,
 }
 
 impl WorkdirHandle {
     /// Opens `root` cleanly as `O_PATH | O_DIRECTORY | O_CLOEXEC`.
-    pub fn open(root: &Path, allow_outside_reads: bool) -> Result<Self> {
+    pub fn open(root: &Path, allow_outside_reads: bool, locks_dir: &Path) -> Result<Self> {
         let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let cstr = path_to_cstring(&canonical)?;
         // SAFETY: valid NUL-terminated path and POSIX `O_PATH | O_DIRECTORY | O_CLOEXEC` flags.
@@ -59,6 +66,7 @@ impl WorkdirHandle {
         Ok(Self {
             dir_fd,
             root_path: canonical,
+            locks_dir: locks_dir.to_path_buf(),
             allow_outside_reads,
         })
     }
@@ -375,9 +383,76 @@ fn fdatasync_fd(fd: RawFd) -> io::Result<()> {
     }
 }
 
+fn file_lock_path(wd: &WorkdirHandle, rel: &Path) -> Result<PathBuf> {
+    let (dirs, leaf) = split_rel_parent_leaf(rel)?;
+    let mut key = wd.root_path.as_os_str().as_bytes().to_vec();
+    key.push(0);
+    for d in dirs {
+        key.extend_from_slice(d.as_bytes());
+        key.push(b'/');
+    }
+    key.extend_from_slice(leaf.as_bytes());
+    let digest = ring::digest::digest(&ring::digest::SHA256, &key);
+    let mut name = String::with_capacity(64 + 5);
+    for b in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(name, "{b:02x}");
+    }
+    name.push_str(".lock");
+    Ok(wd.locks_dir.join(name))
+}
+
+fn acquire_file_lock(wd: &WorkdirHandle, rel: &Path) -> Result<FileLockGuard> {
+    acquire_file_lock_with_timeout(wd, rel, FILE_LOCK_TIMEOUT)
+}
+
+fn acquire_file_lock_with_timeout(
+    wd: &WorkdirHandle,
+    rel: &Path,
+    timeout: Duration,
+) -> Result<FileLockGuard> {
+    fs::create_dir_all(&wd.locks_dir)?;
+    fs::set_permissions(&wd.locks_dir, fs::Permissions::from_mode(0o700))?;
+    let path = file_lock_path(wd, rel)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: `file` is an open descriptor valid for `flock`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(FileLockGuard { _file: file });
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted && e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(e.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Mcd(
+                ErrorCode::Timeout,
+                format!("file lock busy: {}", rel.display()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Atomically writes `data` inside `wd` (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` tmp +
 /// `fdatasync` + `renameat` + `fsync(dir)`), rejecting paths escaping `wd`, symlinks, and `> 8 MiB`.
+/// Serialized per target path across sessions via `flock` on a keyed lock file.
 pub fn write_file_atomic_safe(wd: &WorkdirHandle, rel: &Path, data: &[u8]) -> Result<()> {
+    let rel = normalize_rel_arg(wd, rel)?;
+    let _lock = acquire_file_lock(wd, rel)?;
+    write_file_atomic_locked(wd, rel, data)
+}
+
+fn write_file_atomic_locked(wd: &WorkdirHandle, rel: &Path, data: &[u8]) -> Result<()> {
     if data.len() > MAX_FILE_BYTES {
         return Err(Error::Cap {
             what: "file size",
@@ -451,6 +526,8 @@ pub fn edit_file_safe(
             "edit_file old string cannot be empty".into(),
         ));
     }
+    let rel = normalize_rel_arg(wd, rel)?;
+    let _lock = acquire_file_lock(wd, rel)?;
     let raw = read_file_safe(wd, rel)?;
     let txt = std::str::from_utf8(&raw).map_err(|_| {
         Error::Mcd(
@@ -476,7 +553,7 @@ pub fn edit_file_safe(
         }
         txt.replacen(old, new_str, 1)
     };
-    write_file_atomic_safe(wd, rel, updated.as_bytes())?;
+    write_file_atomic_locked(wd, rel, updated.as_bytes())?;
     Ok(if replace_all { count } else { 1 })
 }
 
@@ -633,7 +710,7 @@ mod tests {
         fs::create_dir_all(work.join("sub")).unwrap();
         fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
         fs::write(work.join("ok.txt"), b"hello safe\nline two\n").unwrap();
-        let wd = WorkdirHandle::open(&work, false).unwrap();
+        let wd = WorkdirHandle::open(&work, false, &base.join("locks")).unwrap();
         (base, outside, wd)
     }
 
@@ -685,6 +762,39 @@ mod tests {
         assert_eq!(
             read_file_safe(&wd, Path::new("sub/new.txt")).unwrap(),
             b"atomic"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn per_file_lock_serializes_writers_across_handles() {
+        let (base, _outside, wd) = mk_workdir("lock");
+        let work = wd.root_path().to_path_buf();
+        let locks = base.join("locks");
+        let guard = acquire_file_lock(&wd, Path::new("ok.txt")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let work2 = work.clone();
+        let locks2 = locks.clone();
+        let t = std::thread::spawn(move || {
+            let wd2 = WorkdirHandle::open(&work2, false, &locks2).unwrap();
+            tx.send(()).unwrap();
+            write_file_atomic_safe(&wd2, Path::new("ok.txt"), b"changed").unwrap();
+        });
+        rx.recv().unwrap();
+        let busy =
+            acquire_file_lock_with_timeout(&wd, Path::new("ok.txt"), Duration::from_millis(50))
+                .err()
+                .unwrap();
+        assert_eq!(busy.code(), ErrorCode::Timeout);
+        assert_eq!(
+            read_file_safe(&wd, Path::new("ok.txt")).unwrap(),
+            b"hello safe\nline two\n"
+        );
+        drop(guard);
+        t.join().unwrap();
+        assert_eq!(
+            read_file_safe(&wd, Path::new("ok.txt")).unwrap(),
+            b"changed"
         );
         let _ = fs::remove_dir_all(&base);
     }

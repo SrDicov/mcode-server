@@ -12,7 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mcode_core::mcd::ErrorCode;
 
@@ -20,6 +20,8 @@ use crate::error::{Error, Result};
 use crate::sandbox::SandboxPlan;
 
 pub const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MEDIA_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MEDIA_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(20);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -58,8 +60,9 @@ fn random_hex() -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-fn read_capped(path: &Path) -> Result<Vec<u8>> {
-    let f = File::open(path)?;
+fn read_capped_file(mut f: File) -> Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    f.seek(SeekFrom::Start(0))?;
     let mut out = Vec::new();
     f.take(MAX_MEDIA_BYTES as u64 + 1).read_to_end(&mut out)?;
     if out.len() > MAX_MEDIA_BYTES {
@@ -69,6 +72,30 @@ fn read_capped(path: &Path) -> Result<Vec<u8>> {
         ));
     }
     Ok(out)
+}
+
+fn read_capped(path: &Path) -> Result<Vec<u8>> {
+    read_capped_file(File::open(path)?)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn mtime_ms(md: &fs::Metadata) -> u64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let d = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
 }
 
 fn create_private_file(path: &Path) -> Result<File> {
@@ -100,6 +127,11 @@ pub struct MediaMeta {
     pub kind: MediaKind,
     pub mime: &'static str,
     pub size: usize,
+    pub sha256: [u8; 32],
+}
+
+fn is_expired(stored_ms: u64, now: u64, ttl_ms: u64) -> bool {
+    ttl_ms > 0 && now.saturating_sub(stored_ms) > ttl_ms
 }
 
 /// Validates media magic bytes and the size ceiling (`16 MiB`).
@@ -183,25 +215,50 @@ pub fn read_regular_fd_capped(fd: OwnedFd, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Daemon-side media blob store (`<state_dir>/media/<id>.bin`).
+/// Daemon-side media blob store (`<state_dir>/media/<id>.bin` + `<id>.sha256`).
 pub struct MediaStore {
     dir: PathBuf,
     next_id: u64,
     entries: Vec<MediaMeta>,
+    max_total_bytes: u64,
+    ttl_ms: u64,
 }
 
 impl MediaStore {
     pub fn new(dir: PathBuf) -> Result<Self> {
+        Self::with_limits(dir, MAX_MEDIA_TOTAL_BYTES, MEDIA_TTL_MS)
+    }
+
+    fn with_limits(dir: PathBuf, max_total_bytes: u64, ttl_ms: u64) -> Result<Self> {
+        let now = now_ms();
         let mut next_id = 1u64;
         match fs::read_dir(&dir) {
             Ok(rd) => {
                 for entry in rd {
-                    let name = entry?.file_name();
-                    let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".bin")) else {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
                         continue;
                     };
-                    if let Ok(id) = stem.parse::<u64>() {
-                        next_id = next_id.max(id.saturating_add(1));
+                    if let Some(stem) = name.strip_suffix(".bin") {
+                        if let Ok(id) = stem.parse::<u64>() {
+                            next_id = next_id.max(id.saturating_add(1));
+                        }
+                        let path = entry.path();
+                        let md = match fs::symlink_metadata(&path) {
+                            Ok(m) => m,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                        };
+                        if md.is_file() && is_expired(mtime_ms(&md), now, ttl_ms) {
+                            let _ = fs::remove_file(&path);
+                            let _ = fs::remove_file(dir.join(format!("{stem}.sha256")));
+                        }
+                    } else if name.ends_with(".tmp") {
+                        let path = entry.path();
+                        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                            let _ = fs::remove_file(path);
+                        }
                     }
                 }
             }
@@ -212,6 +269,8 @@ impl MediaStore {
             dir,
             next_id,
             entries: Vec::new(),
+            max_total_bytes,
+            ttl_ms,
         })
     }
 
@@ -221,19 +280,106 @@ impl MediaStore {
         Ok(())
     }
 
+    /// Deletes expired blobs on disk and returns live accounted bytes (blob + 32 B sidecar).
+    fn sweep_expired(&mut self, now: u64) -> Result<u64> {
+        let mut used = 0u64;
+        match fs::read_dir(&self.dir) {
+            Ok(rd) => {
+                for entry in rd {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    let Some(stem) = name.strip_suffix(".bin") else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    let md = match fs::symlink_metadata(&path) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    if !md.is_file() {
+                        continue;
+                    }
+                    if is_expired(mtime_ms(&md), now, self.ttl_ms)
+                        && match fs::remove_file(&path) {
+                            Ok(()) => true,
+                            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                        }
+                    {
+                        let _ = fs::remove_file(self.dir.join(format!("{stem}.sha256")));
+                        if let Ok(id) = stem.parse::<u64>() {
+                            self.entries.retain(|m| m.id != id);
+                        }
+                        continue;
+                    }
+                    used = used.saturating_add(md.len()).saturating_add(32);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(used)
+    }
+
+    fn read_checksum(dir: &Path, id: u64) -> Result<Option<[u8; 32]>> {
+        let path = dir.join(format!("{id}.sha256"));
+        let mut f = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !f.metadata()?.is_file() {
+            return Err(Error::Mcd(
+                ErrorCode::Internal,
+                "stored media checksum is not a regular file".into(),
+            ));
+        }
+        let mut raw = Vec::with_capacity(33);
+        std::io::Read::by_ref(&mut f)
+            .take(33)
+            .read_to_end(&mut raw)?;
+        if raw.len() != 32 {
+            return Err(Error::Mcd(
+                ErrorCode::Internal,
+                "stored media checksum is malformed".into(),
+            ));
+        }
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&raw);
+        Ok(Some(h))
+    }
+
     /// Validates and persists a media blob; returns metadata only.
     pub fn insert(&mut self, bytes: &[u8]) -> Result<MediaMeta> {
         let info = validate_media(bytes)?;
         self.ensure_dir()?;
+        let used = self.sweep_expired(now_ms())?;
+        if used.saturating_add(bytes.len() as u64).saturating_add(32) > self.max_total_bytes {
+            return Err(Error::Mcd(
+                ErrorCode::BadRequest,
+                format!(
+                    "media storage quota exceeded ({} bytes)",
+                    self.max_total_bytes
+                ),
+            ));
+        }
         let id = self.next_id;
         let path = self.dir.join(format!("{id}.bin"));
         let tmp = self.dir.join(format!("{id}.tmp"));
+        let hash = sha256(bytes);
         let write_res = (|| -> Result<()> {
             let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .write(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
@@ -247,11 +393,32 @@ impl MediaStore {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
+        let side = self.dir.join(format!("{id}.sha256"));
+        let side_tmp = self.dir.join(format!("{id}.sha256.tmp"));
+        let side_res = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&side_tmp)?;
+            f.write_all(&hash)?;
+            f.sync_all()?;
+            fs::rename(&side_tmp, &side)?;
+            File::open(&self.dir)?.sync_all()
+        })();
+        if let Err(e) = side_res {
+            let _ = fs::remove_file(&side_tmp);
+            let _ = fs::remove_file(&side);
+            let _ = fs::remove_file(&path);
+            return Err(e.into());
+        }
         let meta = MediaMeta {
             id,
             kind: info.kind,
             mime: info.mime,
             size: info.size,
+            sha256: hash,
         };
         self.next_id = self.next_id.saturating_add(1);
         self.entries.push(meta);
@@ -259,7 +426,7 @@ impl MediaStore {
     }
 
     /// Returns a previously ingested blob and its metadata.
-    pub fn fetch(&self, media_id: u64) -> Result<(Vec<u8>, MediaMeta)> {
+    pub fn fetch(&mut self, media_id: u64) -> Result<(Vec<u8>, MediaMeta)> {
         let known = self.entries.iter().find(|m| m.id == media_id).copied();
         let path = self.dir.join(format!("{media_id}.bin"));
         let mut f = match OpenOptions::new()
@@ -276,10 +443,21 @@ impl MediaStore {
             }
             Err(e) => return Err(e.into()),
         };
-        if !f.metadata()?.is_file() {
+        let md = f.metadata()?;
+        if !md.is_file() {
             return Err(Error::Mcd(
                 ErrorCode::BadRequest,
                 "stored media is not a regular file".into(),
+            ));
+        }
+        if is_expired(mtime_ms(&md), now_ms(), self.ttl_ms) {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(self.dir.join(format!("{media_id}.sha256")));
+            self.entries.retain(|m| m.id != media_id);
+            return Err(Error::Mcd(
+                ErrorCode::NotFound,
+                format!("no such media_id {media_id}"),
             ));
         }
         let mut bytes = Vec::with_capacity(known.map_or(0, |m| m.size));
@@ -293,18 +471,35 @@ impl MediaStore {
             ));
         }
         let info = validate_media(&bytes)?;
-        if known.is_some_and(|m| info.mime != m.mime || info.size != m.size) {
+        let hash = sha256(&bytes);
+        let Some(expected) = Self::read_checksum(&self.dir, media_id)? else {
+            return Err(Error::Mcd(
+                ErrorCode::Internal,
+                "stored media checksum missing".into(),
+            ));
+        };
+        if expected != hash {
             return Err(Error::Mcd(
                 ErrorCode::Internal,
                 "stored media changed".into(),
             ));
         }
-        let meta = known.unwrap_or(MediaMeta {
+        if let Some(m) = known {
+            if info.mime != m.mime || info.size != m.size || hash != m.sha256 {
+                return Err(Error::Mcd(
+                    ErrorCode::Internal,
+                    "stored media changed".into(),
+                ));
+            }
+            return Ok((bytes, m));
+        }
+        let meta = MediaMeta {
             id: media_id,
             kind: info.kind,
             mime: info.mime,
             size: info.size,
-        });
+            sha256: hash,
+        };
         Ok((bytes, meta))
     }
 }
@@ -348,13 +543,15 @@ fn run_extractor(
     if let Some(parent) = tool_path.parent() {
         plan.add_ro_path(parent)?;
     }
-    // Unpredictable owner-only dir plus O_EXCL|O_NOFOLLOW files: an untrusted
-    // workdir cannot pre-create symlinks for the extractor's stdout/stderr.
+    // Unpredictable owner-only dir in the system temp base plus O_EXCL|O_NOFOLLOW
+    // files: an untrusted workdir cannot pre-create symlinks for the extractor's
+    // stdout/stderr (the child inherits them as open fds; Landlock need not see the path).
+    let tmp_base = std::env::temp_dir();
     let mut tmpdir = None;
     for attempt in 0..8u8 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let cand = workdir.join(format!(
-            ".mcode-media-{}-{}-{seq}-{attempt}",
+        let cand = tmp_base.join(format!(
+            "mcode-media-{}-{}-{seq}-{attempt}",
             std::process::id(),
             random_hex()?
         ));
@@ -577,10 +774,16 @@ mod tests {
         assert!(audio_err.to_string().contains("ffmpeg"), "{audio_err}");
     }
 
+    static EXTRACTOR_TMP_SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn extractor_runs_confined_and_returns_stdout() {
         use std::os::unix::fs::PermissionsExt;
+        let _tmp_scan_guard = EXTRACTOR_TMP_SCAN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let wd = tmp_workdir();
+        let _wd_guard = TempDirGuard(wd.clone());
         let bin = wd.join("bin");
         fs::create_dir_all(&bin).unwrap();
         let tool = bin.join("pdftotext");
@@ -595,20 +798,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "%PDF-1.7\nhello-extract");
-        let leftovers: Vec<_> = fs::read_dir(&wd)
+        let pid_prefix = format!("mcode-media-{}-", std::process::id());
+        let sys_leftovers: Vec<_> = fs::read_dir(std::env::temp_dir())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".mcode-media-"))
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&pid_prefix))
             .collect();
         assert!(
-            leftovers.is_empty(),
-            "temp dirs must be cleaned: {leftovers:?}"
+            sys_leftovers.is_empty(),
+            "extractor temp dirs in temp_dir must be cleaned: {sys_leftovers:?}"
+        );
+        let wd_leftovers: Vec<_> = fs::read_dir(&wd)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                s.starts_with(".mcode-media-") || s.starts_with("mcode-media-")
+            })
+            .collect();
+        assert!(
+            wd_leftovers.is_empty(),
+            "workdir must never contain extractor temp dirs: {wd_leftovers:?}"
         );
     }
 
     #[test]
     fn extractor_output_over_cap_is_rejected() {
         use std::os::unix::fs::PermissionsExt;
+        let _tmp_scan_guard = EXTRACTOR_TMP_SCAN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let wd = tmp_workdir();
         let _guard = TempDirGuard(wd.clone());
         let bin = wd.join("bin");
@@ -655,7 +875,7 @@ mod tests {
         let real = wd.join("real.png");
         fs::write(&real, b"\x89PNG\r\n\x1a\npayload").unwrap();
         std::os::unix::fs::symlink(&real, dir.join("1.bin")).unwrap();
-        let store = MediaStore::new(dir).unwrap();
+        let mut store = MediaStore::new(dir).unwrap();
         assert!(store.fetch(1).is_err());
     }
 
@@ -669,5 +889,56 @@ mod tests {
         assert_eq!(bytes, b"\x89PNG\r\n\x1a\npayload");
         assert_eq!(got, meta);
         assert_eq!(store.fetch(999).unwrap_err().code(), ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn media_store_enforces_total_quota() {
+        let wd = tmp_workdir();
+        let dir = wd.join("media");
+        let mut store = MediaStore::with_limits(dir, 60, MEDIA_TTL_MS).unwrap();
+        let blob = b"\x89PNG\r\n\x1a\n1234";
+        store.insert(blob).unwrap();
+        let err = store.insert(blob).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::BadRequest);
+        assert!(err.to_string().contains("quota"), "{err}");
+        assert_eq!(store.fetch(1).unwrap().0, blob);
+        assert_eq!(store.fetch(2).unwrap_err().code(), ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn media_store_expires_blobs_after_ttl() {
+        let wd = tmp_workdir();
+        let dir = wd.join("media");
+        let mut store = MediaStore::with_limits(dir.clone(), 1024, 1).unwrap();
+        let meta = store.insert(b"\x89PNG\r\n\x1a\nold").unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let err = store.fetch(meta.id).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotFound);
+        assert!(!dir.join(format!("{}.bin", meta.id)).exists());
+        assert!(!dir.join(format!("{}.sha256", meta.id)).exists());
+    }
+
+    #[test]
+    fn media_store_detects_content_tamper_same_magic_and_size() {
+        let wd = tmp_workdir();
+        let dir = wd.join("media");
+        let mut store = MediaStore::new(dir.clone()).unwrap();
+        let meta = store.insert(b"\x89PNG\r\n\x1a\nAAAA").unwrap();
+        let path = dir.join(format!("{}.bin", meta.id));
+        fs::write(&path, b"\x89PNG\r\n\x1a\nBBBB").unwrap();
+        let err = store.fetch(meta.id).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Internal);
+        assert!(err.to_string().contains("stored media changed"), "{err}");
+        let mut rehydrated = MediaStore::new(dir.clone()).unwrap();
+        let err = rehydrated.fetch(meta.id).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Internal);
+        fs::remove_file(dir.join(format!("{}.sha256", meta.id))).unwrap();
+        let err = store.fetch(meta.id).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Internal);
+        assert!(err.to_string().contains("checksum missing"), "{err}");
+        let mut rehydrated2 = MediaStore::new(dir).unwrap();
+        let err = rehydrated2.fetch(meta.id).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Internal);
+        assert!(err.to_string().contains("checksum missing"), "{err}");
     }
 }

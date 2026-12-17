@@ -9,6 +9,7 @@ description = "Headless epoll + sans-IO TLS agent daemon for M-Code-Server"
 mcode-core = { path = "../mcode-core" }
 libc = "0.2.191"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { workspace = true }
 webpki-roots = "1.0.12"

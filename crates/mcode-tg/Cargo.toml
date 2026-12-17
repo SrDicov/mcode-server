@@ -1,0 +1,17 @@
+[package]
+name = "mcode-tg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Out-of-process Telegram adapter speaking mcd/1 over a Unix socket"
+
+[dependencies]
+mcode-core = { path = "../mcode-core" }
+libc = "0.2.191"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.12"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[lints]
+workspace = true

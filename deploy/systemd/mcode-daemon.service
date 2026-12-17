@@ -1,0 +1,50 @@
+[Unit]
+Description=M-Code agent daemon (headless, epoll + mcd/1 over Unix socket)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mcode
+Group=mcode
+EnvironmentFile=-/etc/mcode/mcode-daemon.env
+RuntimeDirectory=mcode
+RuntimeDirectoryMode=0700
+StateDirectory=mcode
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/mcode-daemon --sock /run/mcode/control.sock --state-dir /var/lib/mcode
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+UMask=0077
+
+# cgroup v2 ceiling for the daemon AND its tool children; idle daemon RSS is
+# ~1.35 MiB, but tool children (shell/cargo/ffmpeg) share this hierarchy.
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=64
+
+# Hardening (defense in depth; tool children still run under Landlock+seccomp).
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,85 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-none, aarch64-unknown-linux-musl
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Ignored fuzzers (release)
+        run: cargo test --release -p mcode-core -- --ignored
+      - name: no_std cross-checks
+        run: |
+          cargo check --lib -p mcode-core --target x86_64-unknown-none
+          cargo check --lib -p mcode-core --target aarch64-unknown-linux-musl
+      - name: tear-mbt
+        run: |
+          cargo build -p mcode-daemon -p mcode-cli -p mcode-tg
+          cargo run --manifest-path tear-mbt/Cargo.toml
+
+  musl:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Zunstable-options -Cpanic=immediate-abort
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          targets: ${{ matrix.target }}
+          components: rust-src
+      - name: musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: zig (aarch64 cross-link)
+        if: matrix.arch == 'aarch64'
+        run: |
+          curl -fsSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz -o /tmp/zig.tar.xz
+          echo "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea  /tmp/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$HOME/zig"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+      - name: Build musl binaries
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: ${{ github.workspace }}/scripts/zigcc-aarch64.sh
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ github.workspace }}/scripts/zigcc-aarch64.sh
+          AR_aarch64_unknown_linux_musl: zig ar
+        run: |
+          cargo +nightly -Zunstable-options -Z build-std=std,panic_abort \
+            build --release --target ${{ matrix.target }} \
+            -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot
+      - name: ELF size gate (daemon <= 1,887,436 B)
+        run: |
+          size=$(stat -c%s target/${{ matrix.target }}/release/mcode-daemon)
+          echo "daemon_elf_bytes=$size"
+          test "$size" -le 1887436
+      - name: aarch64 qemu smoke
+        if: matrix.arch == 'aarch64'
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user-static
+          ./scripts/smoke_aarch64.sh

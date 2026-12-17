@@ -1,0 +1,37 @@
+#!/usr/sbin/nft -f
+# Host egress/ingress baseline for M-Code. Create the `mcode` system user
+# before loading (nft resolves the name here), and adjust DNS servers if needed.
+# Load with: sudo nft -f deploy/nftables/mcode.nft
+
+table inet mcode {
+    set dns_servers {
+        type ipv4_addr
+        elements = { 1.1.1.1, 9.9.9.9 }
+    }
+
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iif lo accept
+        # Management plane: Tailscale and SSH (adjust/remove to match host policy).
+        iifname "tailscale0" accept
+        tcp dport 22 accept
+        ct state established,related accept
+        icmp type echo-request limit rate 5/second accept
+    }
+
+    chain output {
+        type filter hook output priority 0; policy drop;
+        oif lo accept
+        ct state established,related accept
+        # Daemon/TG/CLI egress: TLS only, only as the unprivileged service user.
+        meta skuid "mcode" tcp dport 443 accept
+        # DNS lookups: allow the set for local resolvers too (systemd-resolved
+        # forwards upstream as its own uid, not `mcode`).
+        ip daddr @dns_servers udp dport 53 accept
+        ip daddr @dns_servers tcp dport 53 accept
+    }
+
+    chain forward {
+        type filter hook forward priority 0; policy drop;
+    }
+}

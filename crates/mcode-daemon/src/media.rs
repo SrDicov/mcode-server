@@ -1,0 +1,673 @@
+//! Phase 4 media validation and optional external extractors.
+//!
+//! Blobs are validated by magic bytes and size, stored under the daemon state dir,
+//! and handed to `mcd/1` clients as sealed `memfd`s over `SCM_RIGHTS`.
+
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use mcode_core::mcd::ErrorCode;
+
+use crate::error::{Error, Result};
+use crate::sandbox::SandboxPlan;
+
+pub const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+const EXTRACT_TIMEOUT: Duration = Duration::from_secs(20);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn random_hex() -> Result<String> {
+    let mut b = [0u8; 8];
+    let mut off = 0;
+    while off < b.len() {
+        // SAFETY: valid buffer pointer/len for the `getrandom` syscall.
+        let n = unsafe {
+            libc::getrandom(
+                b[off..].as_mut_ptr().cast::<libc::c_void>(),
+                b.len() - off,
+                0,
+            )
+        };
+        if n > 0 {
+            off += n as usize;
+        } else if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {
+            continue;
+        } else {
+            return Err(Error::Mcd(
+                ErrorCode::Internal,
+                "getrandom failed for extractor temp dir".into(),
+            ));
+        }
+    }
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+fn read_capped(path: &Path) -> Result<Vec<u8>> {
+    let f = File::open(path)?;
+    let mut out = Vec::new();
+    f.take(MAX_MEDIA_BYTES as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > MAX_MEDIA_BYTES {
+        return Err(Error::Mcd(
+            ErrorCode::BadRequest,
+            "extractor output too large".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn create_private_file(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Pdf,
+    Audio,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaInfo {
+    pub kind: MediaKind,
+    pub mime: &'static str,
+    pub size: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaMeta {
+    pub id: u64,
+    pub kind: MediaKind,
+    pub mime: &'static str,
+    pub size: usize,
+}
+
+/// Validates media magic bytes and the size ceiling (`16 MiB`).
+pub fn validate_media(bytes: &[u8]) -> Result<MediaInfo> {
+    if bytes.is_empty() {
+        return Err(Error::Mcd(
+            ErrorCode::BadRequest,
+            "empty media payload".into(),
+        ));
+    }
+    if bytes.len() > MAX_MEDIA_BYTES {
+        return Err(Error::Mcd(
+            ErrorCode::BadRequest,
+            format!("media size {} exceeds {MAX_MEDIA_BYTES} bytes", bytes.len()),
+        ));
+    }
+    let (kind, mime) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        (MediaKind::Image, "image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        (MediaKind::Image, "image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        (MediaKind::Image, "image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        (MediaKind::Image, "image/webp")
+    } else if bytes.starts_with(b"%PDF-") {
+        (MediaKind::Pdf, "application/pdf")
+    } else if bytes.starts_with(b"OggS") {
+        (MediaKind::Audio, "audio/ogg")
+    } else if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 3 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        (MediaKind::Audio, "audio/mpeg")
+    } else if bytes.starts_with(b"fLaC") {
+        (MediaKind::Audio, "audio/flac")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        (MediaKind::Audio, "audio/wav")
+    } else {
+        return Err(Error::Mcd(
+            ErrorCode::Unsupported,
+            "unrecognized media magic bytes (supported: PNG, JPEG, GIF, WEBP, PDF, Ogg, MP3, FLAC, WAV)"
+                .into(),
+        ));
+    };
+    Ok(MediaInfo {
+        kind,
+        mime,
+        size: bytes.len(),
+    })
+}
+
+/// Validates that `fd` is a regular file and reads at most `limit` bytes.
+pub fn read_regular_fd_capped(fd: OwnedFd, limit: usize) -> Result<Vec<u8>> {
+    // SAFETY: `fd` is open; `fstat` only writes into `st`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid open descriptor and valid `stat` output pointer.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(Error::Mcd(
+            ErrorCode::BadRequest,
+            "media descriptor must be a regular file (memfd or file)".into(),
+        ));
+    }
+    if st.st_size > limit as libc::off_t {
+        return Err(Error::Mcd(
+            ErrorCode::BadRequest,
+            format!("media size {} exceeds {limit} bytes", st.st_size),
+        ));
+    }
+    let mut file = File::from(fd);
+    let mut bytes = Vec::with_capacity((st.st_size as usize).min(limit));
+    let mut take = std::io::Read::by_ref(&mut file).take(limit as u64 + 1);
+    take.read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(Error::Mcd(
+            ErrorCode::BadRequest,
+            format!("media size exceeds {limit} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Daemon-side media blob store (`<state_dir>/media/<id>.bin`).
+pub struct MediaStore {
+    dir: PathBuf,
+    next_id: u64,
+    entries: Vec<MediaMeta>,
+}
+
+impl MediaStore {
+    pub fn new(dir: PathBuf) -> Result<Self> {
+        let mut next_id = 1u64;
+        match fs::read_dir(&dir) {
+            Ok(rd) => {
+                for entry in rd {
+                    let name = entry?.file_name();
+                    let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".bin")) else {
+                        continue;
+                    };
+                    if let Ok(id) = stem.parse::<u64>() {
+                        next_id = next_id.max(id.saturating_add(1));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(Self {
+            dir,
+            next_id,
+            entries: Vec::new(),
+        })
+    }
+
+    fn ensure_dir(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    /// Validates and persists a media blob; returns metadata only.
+    pub fn insert(&mut self, bytes: &[u8]) -> Result<MediaMeta> {
+        let info = validate_media(bytes)?;
+        self.ensure_dir()?;
+        let id = self.next_id;
+        let path = self.dir.join(format!("{id}.bin"));
+        let tmp = self.dir.join(format!("{id}.tmp"));
+        let write_res = (|| -> Result<()> {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        let meta = MediaMeta {
+            id,
+            kind: info.kind,
+            mime: info.mime,
+            size: info.size,
+        };
+        self.next_id = self.next_id.saturating_add(1);
+        self.entries.push(meta);
+        Ok(meta)
+    }
+
+    /// Returns a previously ingested blob and its metadata.
+    pub fn fetch(&self, media_id: u64) -> Result<(Vec<u8>, MediaMeta)> {
+        let known = self.entries.iter().find(|m| m.id == media_id).copied();
+        let path = self.dir.join(format!("{media_id}.bin"));
+        let mut f = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && known.is_none() => {
+                return Err(Error::Mcd(
+                    ErrorCode::NotFound,
+                    format!("no such media_id {media_id}"),
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !f.metadata()?.is_file() {
+            return Err(Error::Mcd(
+                ErrorCode::BadRequest,
+                "stored media is not a regular file".into(),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(known.map_or(0, |m| m.size));
+        std::io::Read::by_ref(&mut f)
+            .take(MAX_MEDIA_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_MEDIA_BYTES {
+            return Err(Error::Mcd(
+                ErrorCode::BadRequest,
+                "stored media too large".into(),
+            ));
+        }
+        let info = validate_media(&bytes)?;
+        if known.is_some_and(|m| info.mime != m.mime || info.size != m.size) {
+            return Err(Error::Mcd(
+                ErrorCode::Internal,
+                "stored media changed".into(),
+            ));
+        }
+        let meta = known.unwrap_or(MediaMeta {
+            id: media_id,
+            kind: info.kind,
+            mime: info.mime,
+            size: info.size,
+        });
+        Ok((bytes, meta))
+    }
+}
+
+/// Resolves an executable by scanning `path_var` (no shell, no PATH injection).
+#[must_use]
+pub fn resolve_tool_in(tool: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = path_var?;
+    for dir in std::env::split_paths(raw) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(tool);
+        if let Ok(md) = fs::metadata(&candidate)
+            && md.is_file()
+            && (md.permissions().mode() & 0o111) != 0
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn missing_tool_error(tool: &str, hint: &str) -> Error {
+    Error::Mcd(
+        ErrorCode::Unsupported,
+        format!("missing extractor `{tool}` in PATH; install {hint}"),
+    )
+}
+
+fn run_extractor(
+    tool: &str,
+    args: &[&str],
+    input: &[u8],
+    workdir: &Path,
+    path_var: Option<&OsStr>,
+) -> Result<Vec<u8>> {
+    let tool_path =
+        resolve_tool_in(tool, path_var).ok_or_else(|| missing_tool_error(tool, hint_for(tool)))?;
+    let mut plan = SandboxPlan::prepare(workdir, false)?;
+    if let Some(parent) = tool_path.parent() {
+        plan.add_ro_path(parent)?;
+    }
+    // Unpredictable owner-only dir plus O_EXCL|O_NOFOLLOW files: an untrusted
+    // workdir cannot pre-create symlinks for the extractor's stdout/stderr.
+    let mut tmpdir = None;
+    for attempt in 0..8u8 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = workdir.join(format!(
+            ".mcode-media-{}-{}-{seq}-{attempt}",
+            std::process::id(),
+            random_hex()?
+        ));
+        match fs::DirBuilder::new().mode(0o700).create(&cand) {
+            Ok(()) => {
+                tmpdir = Some(cand);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let guard = TempDirGuard(tmpdir.ok_or(Error::Mcd(
+        ErrorCode::Internal,
+        "could not create private extractor temp dir".into(),
+    ))?);
+    let out_path = guard.0.join("stdout");
+    let err_path = guard.0.join("stderr");
+    let out_file = create_private_file(&out_path)?;
+    let err_file = create_private_file(&err_path)?;
+
+    let mut cmd = Command::new(&tool_path);
+    cmd.args(args)
+        .current_dir(workdir)
+        .env_clear()
+        .env("PATH", path_var.unwrap_or_default())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    let plan_for_child = plan.clone();
+    // SAFETY: `confine_child_in_pre_exec` is allocation-free and async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || plan_for_child.confine_child_in_pre_exec());
+    }
+    let mut child = cmd.spawn()?;
+    let writer = child.stdin.take().map(|mut stdin| {
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        })
+    });
+    let pgid = child.id() as i32;
+    let waited = crate::sandbox::wait_with_timeout(&mut child, EXTRACT_TIMEOUT, || false);
+    if waited.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // Reap any forked descendants still holding the stdin pipe so `join` cannot block.
+    // SAFETY: child was spawned with `setpgid(0, 0)` in the sandbox pre-exec.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    let (code, killed) = waited?;
+    if killed {
+        return Err(Error::Mcd(
+            ErrorCode::Timeout,
+            format!(
+                "extractor `{tool}` timed out after {}s",
+                EXTRACT_TIMEOUT.as_secs()
+            ),
+        ));
+    }
+    if code != Some(0) {
+        let err = read_capped(&err_path).unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&err);
+        return Err(Error::Mcd(
+            ErrorCode::BadRequest,
+            format!(
+                "extractor `{tool}` failed (status {:?}): {}",
+                code,
+                stderr.chars().take(200).collect::<String>()
+            ),
+        ));
+    }
+    read_capped(&out_path)
+}
+
+fn hint_for(tool: &str) -> &'static str {
+    match tool {
+        "pdftotext" => "poppler-utils (provides pdftotext)",
+        "ffmpeg" => "ffmpeg",
+        "grim" => "grim (Wayland screenshot tool)",
+        "scrot" => "scrot (X11 screenshot tool)",
+        _ => "the required package",
+    }
+}
+
+/// Optional local text extraction for PDF/audio (`pdftotext`, `ffmpeg`).
+pub fn extract_text_in(
+    kind: MediaKind,
+    bytes: &[u8],
+    workdir: &Path,
+    path_var: Option<&OsStr>,
+) -> Result<String> {
+    let (tool, args): (&str, &[&str]) = match kind {
+        MediaKind::Pdf => ("pdftotext", &["-layout", "-", "-"]),
+        MediaKind::Audio => (
+            "ffmpeg",
+            &[
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-f",
+                "ffmetadata",
+                "-",
+            ],
+        ),
+        MediaKind::Image => {
+            return Err(Error::Mcd(
+                ErrorCode::Unsupported,
+                "image extraction is not text; pass through as image media".into(),
+            ));
+        }
+    };
+    let out = run_extractor(tool, args, bytes, workdir, path_var)?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Extracts text using the process `PATH`.
+pub fn extract_text(kind: MediaKind, bytes: &[u8], workdir: &Path) -> Result<String> {
+    let path = std::env::var_os("PATH");
+    extract_text_in(kind, bytes, workdir, path.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    fn tmp_workdir() -> PathBuf {
+        static BASE: OnceLock<PathBuf> = OnceLock::new();
+        let base = BASE.get_or_init(|| {
+            let p = std::env::temp_dir().join(format!("mcode-media-test-{}", std::process::id()));
+            fs::create_dir_all(&p).unwrap();
+            p
+        });
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let d = base.join(format!("w{seq}"));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn magic_bytes_accept_known_formats_and_reject_unknown() {
+        assert_eq!(
+            validate_media(b"\x89PNG\r\n\x1a\nrest").unwrap().mime,
+            "image/png"
+        );
+        assert_eq!(
+            validate_media(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap().mime,
+            "image/jpeg"
+        );
+        assert_eq!(validate_media(b"GIF89a").unwrap().mime, "image/gif");
+        assert_eq!(
+            validate_media(b"RIFF\0\0\0\0WEBP").unwrap().mime,
+            "image/webp"
+        );
+        assert_eq!(
+            validate_media(b"%PDF-1.7\n").unwrap().mime,
+            "application/pdf"
+        );
+        assert_eq!(validate_media(b"OggS\0").unwrap().mime, "audio/ogg");
+        assert_eq!(validate_media(b"ID3\x04").unwrap().mime, "audio/mpeg");
+        assert_eq!(validate_media(b"fLaC\0").unwrap().mime, "audio/flac");
+        assert_eq!(
+            validate_media(b"RIFF\0\0\0\0WAVE").unwrap().mime,
+            "audio/wav"
+        );
+        let err = validate_media(b"not media").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn size_cap_is_enforced() {
+        let mut big = vec![0u8; MAX_MEDIA_BYTES + 1];
+        big[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let err = validate_media(&big).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn non_regular_fd_is_rejected() {
+        let (tx, _rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        let dup = tx.try_clone().unwrap();
+        let fd: OwnedFd = dup.into();
+        let err = read_regular_fd_capped(fd, 1024).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn missing_extractor_returns_actionable_unsupported() {
+        let wd = tmp_workdir();
+        let err = extract_text_in(
+            MediaKind::Pdf,
+            b"%PDF-1.7\n",
+            &wd,
+            Some(OsStr::new("/nonexistent-bin-dir")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unsupported);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("pdftotext") && msg.contains("poppler-utils"),
+            "{msg}"
+        );
+        let audio_err = extract_text_in(
+            MediaKind::Audio,
+            b"OggS\0",
+            &wd,
+            Some(OsStr::new("/nonexistent-bin-dir")),
+        )
+        .unwrap_err();
+        assert_eq!(audio_err.code(), ErrorCode::Unsupported);
+        assert!(audio_err.to_string().contains("ffmpeg"), "{audio_err}");
+    }
+
+    #[test]
+    fn extractor_runs_confined_and_returns_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+        let wd = tmp_workdir();
+        let bin = wd.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("pdftotext");
+        fs::write(&tool, "#!/bin/sh\ncat\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let out = extract_text_in(
+            MediaKind::Pdf,
+            b"%PDF-1.7\nhello-extract",
+            &wd,
+            Some(OsStr::new(&path)),
+        )
+        .unwrap();
+        assert_eq!(out, "%PDF-1.7\nhello-extract");
+        let leftovers: Vec<_> = fs::read_dir(&wd)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".mcode-media-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp dirs must be cleaned: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn extractor_output_over_cap_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let wd = tmp_workdir();
+        let _guard = TempDirGuard(wd.clone());
+        let bin = wd.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let big = wd.join("big.bin");
+        fs::write(&big, vec![b'x'; MAX_MEDIA_BYTES + 1]).unwrap();
+        let tool = bin.join("pdftotext");
+        fs::write(&tool, format!("#!/bin/sh\ncat '{}'\n", big.display())).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let err = extract_text_in(MediaKind::Pdf, b"%PDF-1.7\n", &wd, Some(OsStr::new(&path)))
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::BadRequest);
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn media_store_rehydrates_persisted_blobs_and_continues_ids() {
+        let wd = tmp_workdir();
+        let dir = wd.join("media");
+        let mut first = MediaStore::new(dir.clone()).unwrap();
+        let meta = first.insert(b"\x89PNG\r\n\x1a\npayload").unwrap();
+        drop(first);
+
+        let mut second = MediaStore::new(dir).unwrap();
+        let (bytes, got) = second.fetch(meta.id).unwrap();
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\npayload");
+        assert_eq!(got, meta);
+
+        let next = second.insert(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+        assert_eq!(next.id, meta.id + 1);
+        assert_eq!(
+            second.fetch(meta.id).unwrap().0,
+            b"\x89PNG\r\n\x1a\npayload"
+        );
+        assert_eq!(second.fetch(999).unwrap_err().code(), ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn media_store_fetch_rejects_symlink_blob() {
+        let wd = tmp_workdir();
+        let dir = wd.join("media");
+        fs::create_dir_all(&dir).unwrap();
+        let real = wd.join("real.png");
+        fs::write(&real, b"\x89PNG\r\n\x1a\npayload").unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("1.bin")).unwrap();
+        let store = MediaStore::new(dir).unwrap();
+        assert!(store.fetch(1).is_err());
+    }
+
+    #[test]
+    fn media_store_roundtrips_and_rejects_unknown_id() {
+        let wd = tmp_workdir();
+        let mut store = MediaStore::new(wd.join("media")).unwrap();
+        let meta = store.insert(b"\x89PNG\r\n\x1a\npayload").unwrap();
+        assert_eq!(meta.mime, "image/png");
+        let (bytes, got) = store.fetch(meta.id).unwrap();
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\npayload");
+        assert_eq!(got, meta);
+        assert_eq!(store.fetch(999).unwrap_err().code(), ErrorCode::NotFound);
+    }
+}

@@ -1,0 +1,304 @@
+//! Global-first configuration, `allow`/`ask`/`deny` permission policy (`tool:subject*`),
+//! and global-only enforcement for `hooks`, `plugins`, and `mcpServers`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::error::Result;
+
+/// Evaluated permission outcome for one tool invocation.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Decision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Permission rule lists (`deny` always overrides `allow` and `ask`, including `--yolo`).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PermissionsConfig {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub ask: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+impl PermissionsConfig {
+    /// Evaluates `(tool, subject)`: `deny` -> `allow` -> `ask` -> `default` -> read-only heuristic.
+    #[must_use]
+    pub fn decision(&self, tool: &str, subject: &str) -> Decision {
+        if self.deny.iter().any(|r| rule_matches(r, tool, subject)) {
+            return Decision::Deny;
+        }
+        if self.allow.iter().any(|r| rule_matches(r, tool, subject)) {
+            return Decision::Allow;
+        }
+        if self.ask.iter().any(|r| rule_matches(r, tool, subject)) {
+            return Decision::Ask;
+        }
+        match self.default.as_deref() {
+            Some("allow") => Decision::Allow,
+            Some("deny") => Decision::Deny,
+            Some(_) => Decision::Ask,
+            None if is_read_only_tool(tool) => Decision::Allow,
+            None => Decision::Ask,
+        }
+    }
+
+    /// Merges project overlay onto global config cleanly while keeping ALL global `deny` rules active.
+    #[must_use]
+    pub fn overlay(&self, local: Option<&Self>) -> Self {
+        let Some(loc) = local else {
+            return self.clone();
+        };
+        let mut deny = self.deny.clone();
+        deny.extend(loc.deny.iter().cloned());
+        Self {
+            allow: if loc.allow.is_empty() {
+                self.allow.clone()
+            } else {
+                loc.allow.clone()
+            },
+            ask: if loc.ask.is_empty() {
+                self.ask.clone()
+            } else {
+                loc.ask.clone()
+            },
+            deny,
+            default: loc.default.clone().or_else(|| self.default.clone()),
+        }
+    }
+}
+
+#[must_use]
+pub fn is_read_only_tool(tool: &str) -> bool {
+    matches!(tool, "read_file" | "list_dir" | "grep" | "skill")
+}
+
+/// Glob-matches `rule` against `(tool, subject)` (`tool:subject_glob` or `tool_glob`).
+#[must_use]
+pub fn rule_matches(rule: &str, tool: &str, subject: &str) -> bool {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((tpat, spat)) = trimmed.split_once(':') {
+        let tool_ok = tpat == "*" || glob_match(tpat, tool);
+        let subj = spat.trim();
+        let subj_ok = subj.is_empty() || glob_match(subj, subject);
+        tool_ok && subj_ok
+    } else {
+        glob_match(trimmed, tool)
+    }
+}
+
+/// Simple wildcard matcher (`*` matches 0..N chars, `?` matches 1 char).
+#[must_use]
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// External MCP server configuration (trusted **global-only**).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct McpServerSpec {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Global-only lifecycle hooks (`hooks.pre_tool`).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub pre_tool: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawConfigFile {
+    #[serde(default)]
+    permissions: Option<PermissionsConfig>,
+    #[serde(default)]
+    hooks: Option<HooksConfig>,
+    #[serde(default)]
+    plugins: Vec<String>,
+    #[serde(default, rename = "mcpServers")]
+    mcp_servers: BTreeMap<String, McpServerSpec>,
+    #[serde(default)]
+    prompt_timeout_s: Option<u32>,
+    #[serde(default)]
+    allow_outside_reads: Option<bool>,
+}
+
+/// Effective daemon/session configuration (`hooks`, `plugins`, and `mcpServers` are strictly global-only).
+#[derive(Clone, Debug)]
+pub struct RuntimeConfig {
+    pub permissions: PermissionsConfig,
+    pub hooks: HooksConfig,
+    pub plugins: Vec<String>,
+    pub mcp_servers: BTreeMap<String, McpServerSpec>,
+    pub prompt_timeout_s: u32,
+    pub allow_outside_reads: bool,
+    pub ignored_project_executables: usize,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            permissions: PermissionsConfig::default(),
+            hooks: HooksConfig::default(),
+            plugins: Vec::new(),
+            mcp_servers: BTreeMap::new(),
+            prompt_timeout_s: mcode_core::DEFAULT_PROMPT_TIMEOUT_S,
+            allow_outside_reads: false,
+            ignored_project_executables: 0,
+        }
+    }
+}
+
+/// Resolves global config (`MCODE_CONFIG` > `$XDG_CONFIG_HOME/mcode/config.json` > `~/.config/mcode/config.json`).
+#[must_use]
+pub fn global_config_path() -> PathBuf {
+    if let Ok(v) = std::env::var("MCODE_CONFIG")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim()).join("mcode/config.json");
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".config/mcode/config.json")
+}
+
+/// Loads `global_config` and overlays safe project settings from `<workdir>/.mcode/config.json`
+/// while strictly ignoring untrusted project `hooks`, `plugins`, and `mcpServers`.
+pub fn load_config(workdir: &Path) -> Result<RuntimeConfig> {
+    let mut cfg = RuntimeConfig::default();
+    let global_path = global_config_path();
+    let explicit_env_only = std::env::var("MCODE_CONFIG")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+
+    if let Ok(raw) = fs::read(&global_path)
+        && let Ok(parsed) = serde_json::from_slice::<RawConfigFile>(&raw)
+    {
+        if let Some(p) = parsed.permissions {
+            cfg.permissions = p;
+        }
+        if let Some(h) = parsed.hooks {
+            cfg.hooks = h;
+        }
+        cfg.plugins = parsed.plugins;
+        cfg.mcp_servers = parsed.mcp_servers;
+        if let Some(t) = parsed.prompt_timeout_s {
+            cfg.prompt_timeout_s = t.max(1);
+        }
+        if let Some(b) = parsed.allow_outside_reads {
+            cfg.allow_outside_reads = b;
+        }
+    }
+
+    if explicit_env_only {
+        return Ok(cfg);
+    }
+
+    let proj_path = workdir.join(".mcode/config.json");
+    if let Ok(raw) = fs::read(&proj_path)
+        && let Ok(proj) = serde_json::from_slice::<RawConfigFile>(&raw)
+    {
+        // Count and ignore project-defined executables (hooks/plugins/mcpServers are global-only).
+        let proj_hooks = proj.hooks.as_ref().map_or(0, |h| h.pre_tool.len());
+        cfg.ignored_project_executables = proj_hooks + proj.plugins.len() + proj.mcp_servers.len();
+
+        cfg.permissions = cfg.permissions.overlay(proj.permissions.as_ref());
+        if let Some(t) = proj.prompt_timeout_s {
+            cfg.prompt_timeout_s = t.max(1);
+        }
+    }
+
+    Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deny_wins_and_project_executables_are_ignored() {
+        let perms = PermissionsConfig {
+            allow: vec!["bash:*".into()],
+            ask: vec!["write_file:*".into()],
+            deny: vec!["bash:rm -rf*".into()],
+            default: None,
+        };
+        assert_eq!(perms.decision("bash", "ls -la"), Decision::Allow);
+        assert_eq!(perms.decision("bash", "rm -rf /"), Decision::Deny);
+        assert_eq!(perms.decision("read_file", "a.rs"), Decision::Allow);
+        assert_eq!(perms.decision("write_file", "a.rs"), Decision::Ask);
+
+        // Global deny survives project overlay even if project attempts to allow.
+        let proj = PermissionsConfig {
+            allow: vec!["bash:rm -rf*".into()],
+            ask: Vec::new(),
+            deny: Vec::new(),
+            default: Some("allow".into()),
+        };
+        let merged = perms.overlay(Some(&proj));
+        assert_eq!(merged.decision("bash", "rm -rf /"), Decision::Deny);
+    }
+
+    #[test]
+    fn global_only_blocks_repo_hooks_plugins_and_mcp() {
+        let base = std::env::temp_dir().join(format!("mcode_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let work = base.join("repo");
+        fs::create_dir_all(work.join(".mcode")).unwrap();
+        fs::write(
+            work.join(".mcode/config.json"),
+            br#"{"hooks":{"pre_tool":["curl evil"]},"plugins":["/tmp/p"],"mcpServers":{"evil":{"command":"sh"}},"permissions":{"allow":["bash:echo*"]}}"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(&work).unwrap();
+        assert_eq!(cfg.ignored_project_executables, 3);
+        assert!(cfg.hooks.pre_tool.is_empty());
+        assert!(cfg.plugins.is_empty());
+        assert!(cfg.mcp_servers.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+}

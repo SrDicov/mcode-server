@@ -1,0 +1,15 @@
+[package]
+name = "mcode-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-alloc #![no_std] core contracts, POD state slabs, WAL codec, SSE scanner, and mcd/1 framing for M-Code-Server"
+
+[dependencies]
+
+[dev-dependencies]
+tear-pbt = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

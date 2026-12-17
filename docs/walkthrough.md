@@ -1,0 +1,165 @@
+# M-Code-Server Phase 0 & Phase 1 Walkthrough (Reconciled Benchmarks)
+
+Phase 1 of M-Code-Server is complete in `/home/dicov/Proyectos/mcode-server` (no Phase 2 code added; `tools.rs`, `fs_safe.rs`, `sandbox.rs`, `memfd` remain deferred and fail closed). During pre-Phase-2 memory reconciliation, no production Rust files were edited—only [scripts/measure_mem.sh](file:///home/dicov/Proyectos/mcode-server/scripts/measure_mem.sh), [BENCH.md](file:///home/dicov/Proyectos/mcode-server/BENCH.md), and this walkthrough were updated.
+
+## 1. Memory Variance Root Cause & Corrected 5-Run Reconciliation
+
+### Why initial measurements differed (`996 / 1,412 KiB` vs `1,136 / 1,508 KiB`)
+1. **Static-PIE ASLR + Linux `fault_around_bytes` (`64 KiB`)**: Running 5 consecutive times with ASLR enabled (`NO_BUILD`, no overlapping daemon) produced **220 KiB spread** in `cold_idle` (`916–1,136 KiB USS` / `924–1,144 KiB RSS`, mean `1,058.4 / 1,066.4`) and **160 KiB spread** in loopback `warm_idle` (`1,400–1,560 KiB USS` / `1,408–1,568 KiB RSS`, mean `1,488.8 / 1,496.8`). `/proc/<pid>/smaps` inspection showed `Private_Dirty` stayed flat (`~96 KiB` cold), while clean read-only ELF `.text`/`.rodata` (`Private_Clean`) varied across ASLR fault-around alignments.
+2. **Concurrent daemon overlap**: Running two `mcode-daemon` instances concurrently splits file-backed pages into `Shared_Clean` (~900+ KiB), artificially lowering reported `USS`.
+3. **Script timing**: [scripts/measure_mem.sh](file:///home/dicov/Proyectos/mcode-server/scripts/measure_mem.sh) lacked readiness confirmation (`mock.port`) from the background loopback server and a post-disconnect settle (`sleep 0.1`) after `session.open`.
+
+### Corrected 5-Run Measurements (`scripts/measure_mem.sh` with `setarch x86_64 -R`, `MCODE_SKIP_BUILD=1`)
+All 5 runs produced **identical** numbers (**0 KiB dispersion**):
+- **`cold_idle`**: min/max/mean = **`1,072 KiB USS` / `1,080 KiB RSS`** (`dirty_kb=96`, `shared_clean_kb=8`) — **PASS** (`<= 1.2 MiB USS` & `< 1.5 MiB RSS`).
+- **`with_session_no_tls`**: min/max/mean = **`1,280 KiB USS` / `1,288 KiB RSS`** (`dirty_kb=112`, `+16 KiB` dirty; `ΔUSS = +208 KiB` with deterministic `.text` fault-around).
+- **`warm_idle` (loopback)**: min/max/mean = **`1,480 KiB USS` / `1,488 KiB RSS`** (`dirty_kb=160`, `shared_clean_kb=8`) — **PASS** on loopback (`< 1,536 KiB` RSS).
+
+## 2. Live External `https://api.deepseek.com` TLS Check
+
+- Note: In Phase 1 `model.list` is static (`BUILTIN_MODELS`), and production code could not be modified in this goal, so live TLS was tested via `mcode-cli ask --yolo "ping"` (`POST /chat/completions` without API key). It completed full DNS, TCP, TLS 1.3 handshake + `webpki-roots` X.509 certificate verification, and received live `HTTP/1.1 401 authentication_error`.
+- **Reproducible (`setarch x86_64 -R`) `api.deepseek.com` vs loopback**:
+  - `cold`: `1,072 KiB USS` / `1,080 KiB RSS` (`dirty=96`)
+  - `warm`: **`1,576 KiB USS` / `1,584 KiB RSS`** (`dirty=192`, `shared_clean=8`) — **+96 KiB** over loopback (`1,480 -> 1,576 KiB`), putting real-TLS `warm_idle` **`+48 KiB` above `1,536 KiB` (`1.50 MiB`)**.
+  - `smaps` VMA breakdown at `1,584 KiB`: read-only ELF (`r--p` 52 + `r-xp` 992 + `.rodata` 340) = **`1,384 KiB` (`1.35 MiB`)**, `.data` = `48 KiB`, `[heap]+[anon]` = `88 KiB`, `[stack]` = `56 KiB`, `[vvar]+[vdso]` = `8 KiB`.
+
+## 3. Architectural Decision Proposal Before Phase 2
+
+Because `1,384 KiB` of real-TLS `warm_idle` is immutable ELF `.text`/`.rodata` from `rustls + ring + webpki-roots` (only `88 KiB` is heap/anon), dropping `ClientConfig` in idle (`Arc::strong_count == 1`) cannot recover enough pages to keep real-TLS `warm_idle` reliably under `1,536 KiB`. Before adding `tools.rs` in Phase 2, choose between:
+1. **Recalibrating the `warm_idle` RSS ceiling to `<= 1.65 MiB` (Recommended for MVP)** while keeping `cold_idle <= 1.2 MiB USS` and `mcode-daemon` ELF `<= 1.8 MiB`, OR
+2. **Splitting outbound TLS into an ephemeral/reaped helper process** if `< 1.5 MiB RSS` post-TLS idle is a hard deployment limit.
+
+## 4. Prior Phase 1 Verification Summary (Unchanged Production Code)
+- `mcode-daemon` ELF: `1,606,384 B` (1.532 MiB <= 1.8 MiB); `mcode-cli` ELF: `557,816 B`.
+- `cargo fmt --check`, `cargo check` (host, `x86_64-unknown-none`, `aarch64-unknown-linux-musl`), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**41 passed, 0 failed**), and `tear-mbt` (`TEAR_MBT_PASS`) all passed cleanly after the final Phase 1 edit; only `scripts/measure_mem.sh`, [BENCH.md](file:///home/dicov/Proyectos/mcode-server/BENCH.md), and this walkthrough changed during this reconciliation goal.
+
+---
+
+# Phase 2–4 Work Checkpoint (2026-12-17)
+
+## Phase 2 → real `tool_calls` execution (replaces Phase 1 fail-closed)
+- Phase 1's fail-closed `tool_calls` path is gone. Upstream tool-call chunks are assembled in `crates/mcode-daemon/src/provider.rs:2` (`TurnStep::ToolCalls` built at `provider.rs:645`) and executed in `crates/mcode-daemon/src/reactor.rs:2066` → `execute_tool_call` (`reactor.rs:1285`).
+- Every tool child runs under `SandboxPlan` (`crates/mcode-daemon/src/sandbox.rs:186` Landlock + seccomp + NO_NEW_PRIVS + `pidfd`/cgroup kill) via `pre_exec` in `crates/mcode-daemon/src/tools.rs:329`; `plan_mode` read-only denial is enforced in `tools.rs:33` before `--yolo`/prompts. Reviewer-signed in Phase 2.
+
+## Phase 3 — Telegram adapter (`crates/mcode-tg`) — **APROBADO** (reviewer `ses_d7dacd060ffeek6LUbEEB05JHx`; mem-auditor re-audit `ses_d7dacd05fffeleVEFLa7p4r5C2` APROBADO)
+| Gate | Status | Evidence (file:line) |
+|---|---|---|
+| `TELEGRAM_ALLOWED_USERS` mandatory, reject others | ✅ | `main.rs:50-74`, `main.rs:204`, `Allowed::parse`; test `offset_is_monotonic_and_confirms_unauthorized_updates` |
+| Offset monotonic, confirms rejected updates | ✅ | `main.rs:655-667`, `main.rs:1019-1028` |
+| MarkdownV2 adversarial escape | ✅ | `markdown_v2.rs:243` `escaped_units`, tests `markdown_v2.rs` (`markdown_v2_escapes_adversarial_payloads_strictly`, `renders_core_message_block_ir`) |
+| Chunk ≤4096 UTF-16 with emojis across spans | ✅ | `markdown_v2.rs:566` `utf16_boundary_across_adjacent_spans_with_emoji` (+ `utf16_chunks_boundaries_emoji_and_exact_limit`) |
+| Pacing ≥1.0s/chat (pacer 1.1s), unified Bot API calls | ✅ | `debounce.rs` (`Pacer`), tests `pacer_enforces_per_chat_interval_and_retry_after` |
+| `callback_query` + `answerCallbackQuery` | ✅ | `main.rs:546-551`, `main.rs:678`, `main.rs:2191-2205` |
+| Identical-render hash suppresses edits (FNV-1a) | ✅ | `debounce.rs:12`, test `identical_rendered_hash_suppresses_edit_but_changed_text_edits` |
+| `429 Retry-After` clamped `[1,300]` (overflow-safe) | ✅ | `main.rs:40`, `main.rs:506`, `main.rs:1039`; tests `retry_after_is_clamped_to_upper_bound`, `chunked_huge_size_is_rejected_without_overflow` |
+| HTTP response cap 1 MiB, chunked `checked_add` | ✅ | `main.rs:39`, `main.rs:381-405`, `main.rs:2637` |
+| Turn buffer cap 512 KiB + notice | ✅ | `main.rs:41`, `main.rs:1493`, test `turn_blocks_are_capped_with_notice` |
+| Loopback Telegram integration (`offset`, pacing, callbacks) | ✅ | `crates/mcode-tg/tests/loopback.rs` (1/1 passed, 4.49 s) |
+| `SIGKILL` daemon → `mcode-tg` reconnects | ✅ | `tear-mbt/src/main.rs:290/453`; `TEAR_MBT_PASS` |
+| Self-confinement Landlock+seccomp, `smaps_rollup` ≤8 MiB USS | ✅ | `setup_self_confine`; measured `tg_idle` USS `776 KiB`; 17 unit + 1 loopback pass |
+| systemd `Restart=always`, `MemoryMax=8M`, no Documentation file leak | ✅ | `deploy/systemd/mcode-tg.service:12,19-20` (F5 fixed) |
+
+F3 command exits (post-fixes): `cargo fmt --check` 0; `cargo clippy --workspace --all-targets -- -D warnings` 0; cross-target `mcode-core` (`x86_64-unknown-none`, `aarch64-unknown-linux-musl`) 0; `cargo test --workspace` 0; `cargo test --release -- --ignored` 0; `tear-mbt` 0; `./scripts/measure_mem.sh` 0 (`MEMORY_GATES_PASS`).
+
+Open non-blocking reservations (F3): DNS resolution (`resolve_addr`) is synchronous on the poller thread; no network egress allowlist (deployment-level, F6 nftables); self-confinement is not asserted end-to-end by a test beyond constants/loopback; unauthorized `callback_query` is dropped without cosmetic `answerCallbackQuery`; `MAX_TURN_BYTES` is per-chat, not global.
+
+## Phase 4 — Media pipeline + `mcode-shot` — **APROBADO CON RESERVAS** (re-review `ses_d7d99be38ffemRXCdp06EvOzvc`: HIGH #1/#2/#3 cerrados; reservas nuevas menores corregidas: `read_capped` error >16 MiB, `MSG_CTRUNC` drops extracted fds, extractor pgroup kill before writer join)
+| Gate | Status | Evidence (file:line) |
+|---|---|---|
+| Magic bytes (PNG/JPEG/GIF/WEBP/PDF/Ogg/MP3/FLAC/WAV) + unknown → `E_UNSUPPORTED` | ✅ | `crates/mcode-daemon/src/media.rs:49`; test `media.rs:396` |
+| Size cap 16 MiB + reject > cap | ✅ | `media.rs:24,54-60`; test `media.rs:426` |
+| Reject non-regular payload fd | ✅ | `media.rs:97`, `media.rs:434` |
+| Live `memfd` + `SCM_RIGHTS` ingest/fetch | ✅ | `reactor.rs:752-805` (`recv_bytes_with_fds`, offset-bound `rx_fds`), `reactor.rs:277`/`295` (`queue_bytes_with_fd`, `flush_tx`), handlers `reactor.rs:988`/`1018`, test `reactor.rs:3335`; sealed memfd `ipc.rs:19` |
+| Core codecs typed (no `serde_json::Value`) | ✅ | `mcd.rs:830/851/868/907` (`parse_media_ingest`, `parse_media_fetch`, `write_media_ingest_result_text`, `write_media_fetch_result`) |
+| Optional `pdftotext`/`ffmpeg` extractors confined, actionable `E_UNSUPPORTED` | ✅ | `media.rs:237` (`run_extractor`), `media.rs:338` (`extract_text_in`), `media.rs:372` (`extract_text` wired from `media.ingest` `extract_text` flag); test `media.rs:443` (`pdftotext`/`poppler-utils`, `ffmpeg`) |
+| `mcode-shot`: `E_UNSUPPORTED` without DISPLAY/WAYLAND_DISPLAY, no spawn | ✅ | `crates/mcode-shot/src/main.rs:137-145`; tests `crates/mcode-shot/tests/cli.rs:92,130` |
+| `mcode-shot`: grim (Wayland) / scrot (X11), missing tool actionable | ✅ | `main.rs:157-168,396-...`; tests `cli.rs:130,150,202` |
+| Landlock minimal + cgroup v2 `memory.max` 50 MiB best-effort | ✅ | Landlock `main.rs:243` applied in `pre_exec` (`main.rs:479`); `CgroupGuard` `main.rs:298` (`memory.max` `main.rs:318`); test `cli.rs:150` proves write outside temp dir denied |
+| PNG magic validated; output stdout or sealed `memfd` via `SCM_RIGHTS` | ✅ | `main.rs:517`, `create_sealed_memfd` `main.rs:545`, `deliver` `main.rs:635`; test `cli.rs:150` checks `F_SEAL_WRITE|F_SEAL_SEAL` |
+| `memory.peak <= 50 MiB` and `0 B` at exit | ✅ | `scripts/measure_shot.sh` → `MEMORY_SHOT_PASS`: `shot_elf_bytes=145624`, `shot_peak_vmhwm_kb=708`, `shot_proc_present_after_exit=0`, `shot_residual_processes=0`, `shot_no_display_exit=3`; delegated cgroup runtime gate `scripts/measure_shot_cgroup.sh` → `CGROUP_DELEGATED_PASS`: `cgroup_used=true`, `cgroup_peak_bytes=1036288` (1 MiB run; earlier run 774144 B; both ≤50 MiB), `cgroup_procs_empty=true`, `cgroup_cleaned=true`, `shot_cgroup_residual_dirs=0`, `shot_process_after_exit=absent` |
+
+Phase 4 gates re-run (all EXIT=0): `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (mcode-daemon 40 passed, mcode-shot 4 integration passed, mcode-tg 17+1, mcode-core), cross-target `mcode-core` both targets, `tear-mbt` (`TEAR_MBT_PASS`), `./scripts/measure_mem.sh` (`MEMORY_GATES_PASS`: `daemon_elf_bytes=1448248` ≤ 1,887,436; `cold_idle` USS 896 KiB; `with_session` USS 972 KiB; `warm_idle` loopback RSS 1344 KiB; `tg_idle` USS 776 KiB), `./scripts/measure_shot.sh` (`MEMORY_SHOT_PASS`).
+
+Phase 4 memory numbers for gate table: (1) `mcode-shot` VmHWM/RSS peak `700 KiB` (≤ 50 MiB) with 512 KiB capture; (2) after exit `0 B` (`/proc/<pid>` absent; temp capture file removed by `TempFileGuard`; cgroup dir removed when delegated); (3) daemon ELF `1,448,248 B` (headroom 439,188 B) / warm loopback RSS `1,344 KiB` (no regression vs F3 headroom).
+
+Phase 4 reviewer round 1 (ses_d7d99be38ffemRXCdp06EvOzvc, APROBADO CON RESERVAS): HIGH fixed — (1) `flush_tx` truncates SCM_RIGHTS send at next fd offset and re-bases pending fd offsets (test `two_pipelined_media_fetches_return_both_memfds`); (2) `run_extractor` writer thread + timeout kill before join (test `extractor_runs_confined_and_returns_stdout`); (3) random 0700 extractor temp dir + `create_new|O_NOFOLLOW` files + `SandboxPlan::add_ro_path`. MEDIUM/LOW fixed: `MSG_CTRUNC` error, `MAX_PENDING_RX_FDS=8`, rx fd offset `base`, capped stdout/stderr read, `write_media_fetch_result` used, private `mkdtemp` scrot dir, `process_group(0)`+killpg, partial `sendmsg` loop, cgroup `current_bytes` metric, test `non_png_output_is_rejected`, `MCD_SCHEMA.md` Media section. Re-run evidence after fixes: fmt/clippy 0; `cargo test -p mcode-daemon` 42 passed; `cargo test -p mcode-shot` 5 passed; `./scripts/measure_shot.sh` `MEMORY_SHOT_PASS` (ELF 145,624 B; VmHWM/RSS 704 KiB; cgroup_used=false; shot_after_kb=0; shot_residual_processes=0; no-display exit 3); `./scripts/measure_mem.sh` `MEMORY_GATES_PASS` (warm RSS 1,348 KiB, cold USS from prior run); `tear-mbt` `TEAR_MBT_PASS`. Fixes saved in Engram topic `review/fase-4-media-shot` (id 3).
+
+Phase 4 reservations / notes: `cgroup_used=false` in the plain host run because uid-1000's cgroup dir is read-only; the delegated cgroup path is now exercised at runtime via `scripts/measure_shot_cgroup.sh` (Docker `--privileged --cgroupns private`): real cgroup v2 child created by `CgroupGuard`, `memory.max=52428800` written, `grim` attached, `memory.peak=1036288 B` read from kernel (run range 774144–1036288 B across runs), cgroup removed after exit (`cgroup_cleaned` now derived from actual `remove_dir` result rather than hardcoded; `cgroup_procs_empty=true`, `shot_cgroup_residual_dirs=0`). Kernel keeps `memory.current` nonzero (~884,736 B here; earlier 360,448 B; standalone probe 139,264 B stable >15 s, `anon=0`/`file=0`, only kernel/slab) while the cgroup directory exists; charges are released on rmdir, so "0 B at exit" is verified as zero residual process + empty procs + removed cgroup, not literal `memory.current==0`. `media.ingest` `extract_text` on images returns `E_UNSUPPORTED` (by design). `scripts/measure_shot.sh` uses a fake `grim` (no real Wayland/X11 compositor in this environment).
+
+Engram: Phase 4 architecture/fixes saved as observation `obs-4594dbbbd8f758fe`; Phase 3 fixes recorded in mem-auditor/ reviewer sessions.
+
+
+---
+
+# Phase 6 — CI, deploy templates, final memory gates (2026-12-17) — **APROBADO FINAL** (reviewer follow-up `ses_d7d8a3ff9ffe1hKQbVHjd1dWy4` id=9; initial review id=7; mem-auditor `ses_d7d8a3ff8ffevxuMeg78eTwqD5` id=6)
+
+## Files added/changed
+- `.github/workflows/ci.yml`: job `test` (fmt, clippy `-D warnings`, `cargo test --workspace`, `cargo test --release -p mcode-core -- --ignored`, cross-targets `x86_64-unknown-none` + `aarch64-unknown-linux-musl`, `tear-mbt`); job `musl` matrix `x86_64`/`aarch64` with nightly `-Zbuild-std=std,panic_abort` + `-Cpanic=immediate-abort`, `musl-gcc` for x86_64, zig 0.13.0 + `scripts/zigcc-aarch64.sh` for aarch64, and ELF gate `stat -c%s <= 1887436`.
+- `scripts/zigcc-aarch64.sh` + `scripts/zigcc-aarch64.py`: rebuilt wrapper; fixed detection of `rcrt1.o` (was matching only `crt1.o` and left zig's own crt → duplicate `_start`).
+- `deploy/systemd/mcode-daemon.service`: `MemoryMax=16M`, `Restart=always`, `RuntimeDirectory=/run/mcode`, `StateDirectory=/var/lib/mcode`, hardening (NoNewPrivileges, ProtectSystem=strict, ProtectHome, RestrictAddressFamilies, CapabilityBoundingSet empty).
+- `deploy/nftables/mcode.nft`: table `inet mcode`, input drop except lo/established/ICMP echo, output drop except lo/established/TCP 443 + DNS 53 for `meta skuid "mcode"`, forward drop.
+- `deploy/README.md`: musl build commands, mcode user/dirs, env files (0600), unit install, nftables load + persistence, Tailscale/SSH note, verification commands.
+- `scripts/measure_mem.sh`: cold gate default `1228 KiB` (1.2 MiB USS); new section 4 launches a clean daemon (`env -i`, empty HOME, no API key) against `https://api.deepseek.com`, asserts the CLI sees HTTP `401`, measures `warm_idle_real_tls` RSS and gates it at `1689 KiB` (1.65 MiB).
+
+## Phase 6 gates (local evidence)
+| Gate | Status | Evidence |
+|---|---|---|
+| CI fmt/clippy/tests/ignored/tear-mbt | ✅ (workflow) | `.github/workflows/ci.yml` jobs `test` (YAML validated locally); same commands green locally: fmt 0, clippy 0, 95 passed 0 failed 3 ignored (re-verified: 1 cli + 26 core + 45 daemon + 0 shot unit + 5 shot cli + 17 tg + 1 tg loopback; the earlier `92` here was stale), ignored fuzzers 3 passed (`fuzz_wal_1m`, `fuzz_sse_split_1m`, `fuzz_json_cursor_1m`), `TEAR_MBT_PASS` |
+| CI musl x86_64 + aarch64 | ✅ (local builds) | x86_64 nightly build-std: daemon `1,456,440 B`; aarch64 zig 0.13.0 static PIE build: daemon `1,213,888 B`, tg `990,096 B`, cli `189,712 B`, shot `142,584 B`; qemu smoke `AARCH64_QEMU_PASS` (see post-review fix below) |
+| ELF gate daemon ≤ 1,887,436 B | ✅ | x86_64 `1,456,440 B` (headroom 430,996 B); aarch64 `1,213,888 B` |
+| `measure_mem.sh` setarch x86_64 -R | ✅ | script runs under `setarch $(uname -m) -R` (x86_64 host, `MCODE_ASLR=1` disables); cold `uss=904 KiB` ≤ 1228, loopback warm `rss=1348 KiB` ≤ 1740, active delta `76 KiB` ≤ 240, tg `uss=640 KiB` ≤ 8192 |
+| cold_idle ≤ 1.2 MiB USS | ✅ | `cold_idle: rss_kb=912 pss_kb=904 uss_kb=904` |
+| warm_idle real TLS `api.deepseek.com` POST sin key → 401 ≤ 1.65 MiB RSS | ✅ | `warm_idle_real_tls: rss_kb=1432 pss_kb=1424 uss_kb=1424`; CLI output `E_BAD_REQUEST: upstream HTTP 401 ... authentication_error`; `MEMORY_GATES_PASS` |
+| systemd unit | ✅ | `deploy/systemd/mcode-daemon.service` |
+| nftables template | ✅ | `deploy/nftables/mcode.nft` |
+| deploy README | ✅ | `deploy/README.md` |
+
+Not verified: GitHub Actions run itself (no remote repo here); systemd/nftables not applied on a live host. aarch64 runtime was later executed under qemu (see post-review fix below).
+
+Engram: Phase 4 fixes topic `review/fase-4-media-shot`; Phase 6 details saved below.
+
+
+## Phase 6 review follow-up fixes
+Reviewer HIGH (operativo): `deploy/systemd/mcode-daemon.service` `MemoryMax=16M` would OOM-kill the daemon when tools share the cgroup hierarchy → raised to `MemoryMax=512M` (README updated). MEDIUM: `deploy/nftables/mcode.nft` now allows Tailscale (`tailscale0`) and SSH/22 input and DNS 53 from local resolvers to `dns_servers` (systemd-resolved forwards as its own uid); README updated; `scripts/zigcc-aarch64.sh` usage doc uses absolute paths; `deploy/README.md` musl build includes `RUSTFLAGS` and verification lists ignored/cross/tear-mbt; `AGENTS.md` gate defaults updated (cold 1228, warm real TLS 1689); CI zig 0.13.0 download checks pinned sha256 `d45312e6...230ea`.
+
+Remaining non-blocking: GitHub Actions not executed remotely (no git remote here); `systemd-analyze verify`/`nft -c` unavailable on this host; `MemoryMax` behavior with live tools inferred (not exercised); real-TLS gate needs outbound network. The F4 cgroup v2 runtime gate is now exercised (`scripts/measure_shot_cgroup.sh`): see Phase 4 cgroup runtime note below; waiting on reviewer F4 re-confirmation of the gate wording (`memory.current` kernel residual vs cgroup removal).
+
+
+## Phase 4 cgroup runtime gate — **APROBADO** (reviewer F4 re-check `ses_d7d99be38ffemRXCdp06EvOzvc`, mem id=12)
+- Reviewer re-executed `scripts/measure_shot_cgroup.sh` (EXIT 0, `CGROUP_DELEGATED_PASS`: `cgroup_used=true`, `cgroup_peak_bytes=524288`, `cgroup_procs_empty=true`, `cgroup_cleaned=true`, `shot_cgroup_residual_dirs=0`), `scripts/measure_shot.sh` (`MEMORY_SHOT_PASS`) and `cargo test -p mcode-shot` (5 passed). Verdict: `memory.peak <=50 MiB` and "0 B at exit" (process absent + `cgroup.procs` empty + cgroup removed) validated with revised wording. Non-blocking: derived `shot_process_after_exit` print now backed by a real `/proc`/`cmdline` scan; no OOM-limit-exceeded test; `walkthrough.md` also copied into repo `docs/walkthrough.md` (brain copy kept).
+- Remaining F4 non-blocking reservations unchanged: `MediaStore` quota/rehydration, synchronous extraction up to 20 s, tmpdir TOCTOU, extra `rx_fds`/`MSG_CTRUNC` edge, host systemd/nft not exercised.
+
+## Post-review fix: aarch64 musl binaries crashed at startup (found via qemu)
+- Symptom: every aarch64 binary built with the zig wrapper SIGSEGV'd under `qemu-aarch64` (`si_addr=NULL`) before any syscall.
+- Root cause: rustc links `rcrt1.o` with `-static-pie`; zig cc lowered `-static-pie` to `-static -no-pie`, so `_DYNAMIC` resolved to 0 and `rcrt1.o`'s `_start_c` parsed NULL as auxv. Also zig 0.13.0 (CI pin) rejected rustc's `-mfix-cortex-a53-843419` (`Unknown Clang option`), breaking the aarch64 link in CI.
+- Fix: `scripts/zigcc-aarch64.py` translates `-static-pie` → `-static -pie` and drops both `-mfix-cortex-a53-843419` and `-Wl,--fix-cortex-a53-843419`.
+- New gate: `scripts/smoke_aarch64.sh` (qemu-user: cli `--help`, daemon `--version`, shot `--help`, tg missing-token error, aarch64 daemon + aarch64 cli `health`/`models` end-to-end over Unix socket); CI runs it in the aarch64 musl job (`qemu-user-static`). `AGENTS.md`/`deploy/README.md` updated.
+- Evidence (zig 0.13.0 CI pin, sha256 verified): all four static PIE (`file`: ELF 64-bit LSB pie executable, ARM aarch64, static, stripped), daemon `1,213,376 B` (rebuilt after F4 fixes: `1,213,888 B`), cli `189,712 B`, tg `990,096 B`, shot `142,584 B`; `AARCH64_QEMU_PASS` (EXIT 0). Pre-fix binaries: EXEC, qemu SIGSEGV rc=139.
+- F4 OOM-limit check added to `scripts/measure_shot_cgroup.sh`: fake grim allocating 60 MiB in one process (`busybox awk sprintf`) is OOM-killed inside `memory.max=50 MiB` → `oom_shot_rc=4`, `E_FAILED: grim failed (status signal)`, `shot_cgroup_oom_kill_enforced=1`, `CGROUP_DELEGATED_PASS`; host shot run `MEMORY_SHOT_PASS`. Reviewer F6 re-confirmation requested.
+- Reviewer F6 re-check (new session `ses_d7d651bedffec1H4ke2EYzyoXo`, Engram obs #14): **APROBADO CON RESERVAS**. Re-executed `smoke_aarch64.sh` (`AARCH64_QEMU_PASS`), `measure_shot_cgroup.sh` (`CGROUP_DELEGATED_PASS` + OOM), `measure_shot.sh` (`MEMORY_SHOT_PASS`), `cargo test -p mcode-shot` (5 passed); confirmed DYN/`_DYNAMIC` non-null for all four binaries. Non-blocking reservations: cortex-a53 erratum 843419 workaround dropped with zig 0.13 pin (documented in wrapper), OOM test depends on busybox `awk` allocating 60 MiB, qemu smoke does not cover TLS/real aarch64 hardware.
+- Deploy template verification: `nft -c -f deploy/nftables/mcode.nft` → `NFT_SYNTAX_OK` (`alpine:3.20 --privileged` with `adduser -S mcode`, as the file header documents); `systemd-analyze verify` on both units → `VERIFY_RC=0` (`ubuntu:24.04`, stub binaries + `mcode` user + env file). Fixed unit socket mismatch: daemon unit used `/run/mcode/ctl.sock` while daemon/cli/tg default to `/run/mcode/control.sock` (tg would fall back to `/run/mcode/mcode/control.sock` before socket creation). Now unit uses `--sock /run/mcode/control.sock`, tg unit sets `Environment=MCODE_SOCK=/run/mcode/control.sock`, README paths updated. Follow-up reviewer verdict: **APROBADO CON RESERVAS** (`ses_d7d651bedffec1H4ke2EYzyoXo`, Engram obs #16); re-ran `systemd-analyze verify` (`VERIFY_OK`) and confirmed the socket contract at file:line. Non-blocking: no live systemd boot/socket test; aarch64 hardware lacks the cortex-a53 843419 workaround with zig 0.13 pin; reviewer follow-up did not rerun nft/full suite (relies on prior evidence).
+
+## Final closure (F3+F4+F6)
+- Reviewer F6 follow-up: **APROBADO** (all 6 fixes confirmed). Remaining README wording notes fixed (`deploy/README.md` DNS/SSH text).
+- Phase status: F3 APROBADO (reviewer `ses_d7dacd060ffeek6LUbEEB05JHx`, mem-auditor `ses_d7dacd05fffeleVEFLa7p4r5C2`), F4 APROBADO CON RESERVAS (HIGH closed, reviewer `ses_d7d99be38ffemRXCdp06EvOzvc` id=4), F6 APROBADO (reviewer id=9, mem-auditor id=6). Phase 5 not touched.
+- Actions pinned by full SHA: `actions/checkout@11d5960a326750d5838078e36cf38b85af677262` (v4.4.0), `dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1` (stable branch), `dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394` (nightly branch); chain verified reachable (HTTP 200) and CI YAML parses (`jobs.test`/`jobs.musl`). Native x86_64 `mcode-tg` smoke with fake token: process stays alive retrying daemon connect (`NoNewPrivs: 1`, `Seccomp: 2`, Landlock self-confinement active on this host).
+- F4 `run_extractor` error-handling fix: previously `read_capped(&out_path).unwrap_or_default()` swallowed the >16 MiB cap error and returned empty extractor output as success. Now `crates/mcode-daemon/src/media.rs:338-443` (propagation at `:435`) checks timeout/nonzero exit first and propagates `read_capped(&out_path)`; added test `extractor_output_over_cap_is_rejected` (fake `pdftotext` writes `MAX_MEDIA_BYTES + 1`, expects `ErrorCode::BadRequest` "too large"). Workspace tests now `93 passed/0 failed/3 ignored`; fmt 0, clippy 0. Reviewer F4 re-check (`ses_d7d99be38ffemRXCdp06EvOzvc`, Engram obs #20): **APROBADO**; re-ran targeted test (1 passed), `cargo test -p mcode-daemon` (43 passed), `cargo test --workspace` (93 passed/0 failed/3 ignored), confirmed timeout/nonzero error contracts unchanged; non-blocking notes: 16 MiB test fixture left in `/tmp`, stderr best-effort on >16 MiB, reviewer did not rerun fmt/clippy/fuzzers/tear-mbt/measure_mem.
+- F4 `MediaStore` rehydration fix: `crates/mcode-daemon/src/media.rs:194-216` scans `<state_dir>/media/*.bin` on `new` so `next_id` continues past persisted ids (previously reset to 1 and overwrote old blobs); `fetch` (`:262-309`) falls back to disk for ids not in memory, reading capped bytes, validating magic, and reconstructing `MediaMeta`, while still detecting mime tampering for in-memory entries and returning `NotFound` for missing ids. Test `media_store_rehydrates_persisted_blobs_and_continues_ids`; workspace at that point `94 passed/0 failed/3 ignored` (now `95`); fmt 0, clippy 0.
+- F4 `MediaStore` reviewer follow-up hardening (closing non-blocking notes #1-#3): `MediaStore::new` now returns `Result` and fails closed on unreadable `media/` dir (reactor bind propagates error) instead of resetting `next_id=1`; `fetch` opens `<id>.bin` with `O_NOFOLLOW|O_NONBLOCK` and requires a regular file (symlink/FIFO rejected), and checks both mime and size against `known` (`Internal "stored media changed"`). Test `media_store_fetch_rejects_symlink_blob`; workspace `95 passed/0 failed/3 ignored`; fmt 0, clippy 0.
+- F4 `bind` ordering: `crates/mcode-daemon/src/reactor.rs:445` initializes `MediaStore` before `bind_unix_listener`, so a media-store startup error no longer leaves a bound socket path behind; gates re-run fmt 0, clippy 0, workspace `95 passed/0 failed/3 ignored`. Reviewer F4 micro-follow-up (Engram #26): **APROBADO**; confirmed order/state_dir handling and no new reservations.
+- Test-suite flakes fixed (found while stress-running `cargo test --release --workspace`): (1) `crates/mcode-daemon/src/sandbox.rs:12-13,76-80,251-254,695,702`: `FORCE_LANDLOCK_FAIL` test hook changed from global `AtomicBool` to per-thread `thread_local! Cell<bool>`, so `landlock_failure_exits_126` no longer poisons parallel tests spawning sandboxed children (previously `bash_child_runs_under_seccomp_and_landlock` failed rc=126 intermittently). (2) `crates/mcode-daemon/src/media.rs` `extractor_output_over_cap_is_rejected` now drops a `TempDirGuard` so the 16 MiB+1 fixture is removed (previously each test run leaked 17 MiB in `/tmp`, filling tmpfs to 100% and causing later `ENOSPC` failures). Evidence: `cargo test --release -p mcode-daemon` 15 consecutive passes; `cargo test --release --workspace` 95 passed/0 failed/3 ignored; debug workspace 95 passed/0 failed/3 ignored; fmt 0, clippy 0. Reviewer F4 (Engram #30): **APROBADO**; confirmed `#[cfg(test)]` only, TLS const inherited across fork in `pre_exec`, `landlock_failure_exits_126` child sees true; re-ran both targeted tests (1 passed each). Non-blocking: no RAII reset of TLS if test panics before reset (per-thread, harmless), empty `mcode-media-test-<pid>` base dir remains (~20K).
+- F4 extractor temp-dir randomness hardened: `crates/mcode-daemon/src/media.rs:34-58` `random_hex` now returns `Result` and fails closed if `getrandom` fails (retries only `EINTR`, loops until 8 bytes) instead of falling back to predictable wall-clock nanos; call site (`:365-369`) propagates `?`. Production behavior otherwise unchanged; `cargo test -p mcode-daemon media::` 9 passed, workspace 95 passed/0 failed/3 ignored, fmt 0, clippy 0. Reviewer F4 (Engram #32): **APROBADO**; confirmed loop/partial-read/`EINTR`/fail-closed, no predictable fallback, `?` propagation, retry intact; re-ran `media::` 9 passed and workspace 95 passed/0 failed/3 ignored. Non-blocking: no unit test forcing getrandom partial/EINTR/error (verified by reading); `getrandom` flags 0 may block at very early boot and then fails closed `Internal`.
+- Gates scripts hygiene: `shellcheck scripts/*.sh` 0 (fixed `scripts/measure_mem.sh:162` SC2337 pipefail+grep race via here-string; re-ran `MEMORY_GATES_PASS`), `bash -n` all scripts 0, `python3 -m py_compile scripts/zigcc-aarch64.py` 0. Also re-ran on latest source: cross-targets `x86_64-unknown-none` + `aarch64-unknown-linux-musl` 0, ignored fuzzers 3 passed, `tear-mbt` `TEAR_MBT_PASS`.
+- `MCD_SCHEMA.md` media accuracy: `media.fetch` seal list corrected to `F_SEAL_WRITE|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL` (matches `ipc.rs:19-70`), and `media.ingest` `extract_text` on an image now documented as `E_UNSUPPORTED` (`media.rs:449-483`); result shapes re-verified against `mcode-core/src/mcd.rs:868-915`. Docs-only, no Rust change; prior gates remain valid.
+- Post-`random_hex` gate sweep (latest source): debug binaries rebuilt → `TEAR_MBT_PASS`; cross `x86_64-unknown-none` + `aarch64-unknown-linux-musl` 0; ignored fuzzers 3 passed; `MCODE_SKIP_BUILD=1 ./scripts/measure_shot_cgroup.sh` `CGROUP_DELEGATED_PASS` (`shot_cgroup_peak_bytes=524,288` ≤50 MiB, residual dirs 0, OOM `oom_shot_rc=4`, `shot_cgroup_oom_kill_enforced=1`); `shellcheck scripts/*.sh` 0.
+- Final green evidence (rebuilt musl x86_64 + aarch64 from latest source): fmt 0; clippy `-D warnings` 0; `cargo test --workspace` 95 passed/0 failed/3 ignored; ignored fuzzers 3 passed; cross `x86_64-unknown-none` + `aarch64-unknown-linux-musl` 0; `tear-mbt` `TEAR_MBT_PASS`; `measure_mem.sh` `MEMORY_GATES_PASS` (daemon ELF 1,456,440 B ≤1,887,436; cold USS 1000 ≤1228; loopback warm RSS 1,380 ≤1740; real-TLS 401 warm RSS 1,428 ≤1689; tg USS 640 ≤8192; ΔUSS 80 ≤240); `measure_shot.sh` `MEMORY_SHOT_PASS` (ELF 145,624; VmHWM 704 ≤51200; after 0; residual 0; no-display exit 3); aarch64 musl ELF 1,213,888 B static PIE stripped (`AARCH64_QEMU_PASS`); `measure_shot_cgroup.sh` `CGROUP_DELEGATED_PASS` + `shot_cgroup_oom_kill_enforced=1`.
+
+
+## Post-review actions (readiness)
+
+- Test count reconciled: `cargo test --workspace` = **95 passed / 0 failed / 3 ignored** (1 cli + 26 core + 45 daemon + 0 shot unit + 5 shot cli + 17 tg + 1 tg loopback). The `92` in the CI row was stale; fixed.
+- Added root `README.md` (what it is, build, run, Telegram, deploy pointers, memory ceilings, doc index) and `.gitignore` (`/target/`, `**/__pycache__/`, `*.pyc`, `/.freebuff/`).
+- Copied `walkthrough.md` into `docs/walkthrough.md` so the verification log lives with the code (brain copy kept).
+- Decided the serious reservations explicitly in `SECURITY.md` (single-UID boundary): media disk quota/TTL, media content checksum (WAL stores `{id,mime,size}`, not SHA-256), extractor temp-dir TOCTOU, per-session (not per-file) flock, unauthorized Telegram `callback_query` dropped without `answerCallbackQuery` (no unauthenticated outbound amplification; UX spinner accepted).
+- Done: `git init -b main` with `.gitignore` (`target/`, `**/__pycache__/`, `*.pyc`, `/.freebuff/`), initial commit on `main` (58 files, 23,989 insertions, no build artifacts).
+- Still pending (needs a remote / real host): pushing to a remote and running GitHub Actions, applying `deploy/` on a staging VPS, real aarch64 hardware test. Unauthorized Telegram `callback_query` handled as accepted drop (no `answerCallbackQuery`) per user decision.

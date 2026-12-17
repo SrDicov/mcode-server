@@ -1,0 +1,20 @@
+[package]
+name = "mcode-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless epoll + sans-IO TLS agent daemon for M-Code-Server"
+
+[dependencies]
+mcode-core = { path = "../mcode-core" }
+libc = "0.2.191"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { workspace = true }
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+tear-pbt = { workspace = true }
+
+[lints]
+workspace = true

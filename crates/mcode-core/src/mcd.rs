@@ -671,6 +671,17 @@ pub fn write_turn_delta(
     Ok(w.len())
 }
 
+/// Writes a `turn.reset` notification marking the start of a new upstream iteration.
+pub fn write_turn_reset(out: &mut [u8], turn_id: u64) -> Result<usize, ErrorCode> {
+    let mut w = FixedBuf::new(out);
+    (|| -> Result<(), JsonError> {
+        w.write_bytes(b"{\"method\":\"turn.reset\",\"params\":{\"turn_id\":")?;
+        w.write_u64(turn_id)?;
+        w.write_bytes(b"}}\n")
+    })()?;
+    Ok(w.len())
+}
+
 /// Validates a session identifier (`1..=64` ASCII `[A-Za-z0-9._-]`, never `.` or `..`).
 #[must_use]
 pub fn is_valid_session_name(s: &str) -> bool {
@@ -1547,6 +1558,11 @@ mod tests {
         assert_eq!(v["params"]["seq"], 9);
         assert_eq!(v["params"]["block"]["lang"], "rust");
         assert_eq!(v["params"]["block"]["spans"][0]["text"], "fn main() {}");
+
+        let rn = write_turn_reset(&mut buf, 42).unwrap();
+        let rv: serde_json::Value = serde_json::from_slice(&buf[..rn]).unwrap();
+        assert_eq!(rv["method"], "turn.reset");
+        assert_eq!(rv["params"]["turn_id"], 42);
 
         let en = write_error(&mut buf, Some(5), ErrorCode::Busy, "queue full").unwrap();
         let ev: serde_json::Value = serde_json::from_slice(&buf[..en]).unwrap();

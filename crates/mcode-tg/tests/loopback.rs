@@ -227,7 +227,7 @@ fn start_mock_daemon(sock_path: PathBuf) -> (Arc<Mutex<DaemonState>>, thread::Jo
                 }
                 "turn.send" => {
                     let prompt = params["prompt"].as_str().unwrap_or("").to_string();
-                    state_thread.lock().unwrap().prompts.push(prompt);
+                    state_thread.lock().unwrap().prompts.push(prompt.clone());
                     write_line(
                         &mut writer,
                         &json!({
@@ -235,6 +235,81 @@ fn start_mock_daemon(sock_path: PathBuf) -> (Arc<Mutex<DaemonState>>, thread::Jo
                             "result": {"session_id": 1, "turn_id": 1, "queued": false, "queue_pos": 0}
                         }),
                     );
+                    if prompt == "segmenttest" {
+                        write_line(
+                            &mut writer,
+                            &json!({
+                                "method": "turn.delta",
+                                "params": {
+                                    "turn_id": 1,
+                                    "seq": 1,
+                                    "block": {
+                                        "kind": "reasoning",
+                                        "spans": [{"kind": "plain", "text": "pensamiento secreto"}]
+                                    }
+                                }
+                            }),
+                        );
+                        thread::sleep(Duration::from_millis(500));
+                        write_line(
+                            &mut writer,
+                            &json!({
+                                "method": "turn.delta",
+                                "params": {
+                                    "turn_id": 1,
+                                    "seq": 2,
+                                    "block": {
+                                        "kind": "text",
+                                        "spans": [{"kind": "plain", "text": "progreso intermedio"}]
+                                    }
+                                }
+                            }),
+                        );
+                        thread::sleep(Duration::from_millis(500));
+                        write_line(
+                            &mut writer,
+                            &json!({
+                                "method": "turn.reset",
+                                "params": {"turn_id": 1}
+                            }),
+                        );
+                        write_line(
+                            &mut writer,
+                            &json!({
+                                "method": "turn.delta",
+                                "params": {
+                                    "turn_id": 1,
+                                    "seq": 3,
+                                    "block": {
+                                        "kind": "text",
+                                        "spans": [{"kind": "plain", "text": "# Sección uno\n\ncontenido uno"}]
+                                    }
+                                }
+                            }),
+                        );
+                        write_line(
+                            &mut writer,
+                            &json!({
+                                "method": "turn.delta",
+                                "params": {
+                                    "turn_id": 1,
+                                    "seq": 4,
+                                    "block": {
+                                        "kind": "text",
+                                        "spans": [{"kind": "plain", "text": "\n\n# Sección dos\n\ncontenido dos"}]
+                                    }
+                                }
+                            }),
+                        );
+                        write_line(
+                            &mut writer,
+                            &json!({
+                                "method": "turn.done",
+                                "params": {"turn_id": 1, "status": "ok", "usage": {}}
+                            }),
+                        );
+                        continue;
+                    }
                     let first = format!("inicio {ADVERSARIAL} ");
                     write_line(
                         &mut writer,
@@ -626,6 +701,87 @@ fn telegram_adapter_loopback_gates() {
         "mcode-tg USS {uss_kb} KiB exceeds 8 MiB gate"
     );
 
+    drop(child);
+    tg_stop.store(true, Ordering::Relaxed);
+    let _ = tg_handle.join();
+    let _ = daemon_handle.join();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn telegram_thinking_temp_reset_and_segmented_final() {
+    let tmp = PathBuf::from(format!("/tmp/opencode/mcode-tg-seg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let daemon_sock = tmp.join("daemon.sock");
+    let (port, tg_state, tg_stop, tg_handle) = start_tg_server();
+    let (daemon_state, daemon_handle) = start_mock_daemon(daemon_sock.clone());
+
+    let child = Command::new(env!("CARGO_BIN_EXE_mcode-tg"))
+        .env("MCODE_SOCK", &daemon_sock)
+        .env("TELEGRAM_BOT_TOKEN", "TEST_TOKEN_123")
+        .env("TELEGRAM_ALLOWED_USERS", "7")
+        .env("TELEGRAM_API_BASE", format!("http://127.0.0.1:{port}/"))
+        .env("TELEGRAM_POLL_TIMEOUT_S", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let child = KillOnDrop(child);
+
+    wait_until("hello from mcode-tg", Duration::from_secs(5), || {
+        daemon_state.lock().unwrap().hello.is_some()
+    });
+    wait_until("initial getUpdates", Duration::from_secs(5), || {
+        tg_state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| r.method == "getUpdates" && r.body["offset"] == 0)
+    });
+    push_update(&tg_state, message_update(300, 7, 777, "segmenttest"));
+
+    wait_until("segmented final messages", Duration::from_secs(12), || {
+        let guard = tg_state.lock().unwrap();
+        let has_one = guard.requests.iter().any(|r| {
+            r.body["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Sección uno") && t.contains("contenido uno"))
+        });
+        let has_two = guard.requests.iter().any(|r| {
+            r.body["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Sección dos") && t.contains("contenido dos"))
+        });
+        has_one && has_two
+    });
+
+    let guard = tg_state.lock().unwrap();
+    let texts: Vec<&str> = guard
+        .requests
+        .iter()
+        .filter_map(|r| r.body["text"].as_str())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("pensamiento secreto")),
+        "temporary thinking should be visible while streaming: {texts:?}"
+    );
+    let final_one = texts
+        .iter()
+        .find(|t| t.contains("Sección uno"))
+        .expect("first final message");
+    let final_two = texts
+        .iter()
+        .find(|t| t.contains("Sección dos"))
+        .expect("second final message");
+    for t in [final_one, final_two] {
+        assert!(!t.contains("pensamiento secreto"), "leaked reasoning: {t}");
+        assert!(!t.contains("progreso intermedio"), "leaked progress: {t}");
+    }
+    assert_ne!(final_one, final_two);
+    drop(guard);
     drop(child);
     tg_stop.store(true, Ordering::Relaxed);
     let _ = tg_handle.join();

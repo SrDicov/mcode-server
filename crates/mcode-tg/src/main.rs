@@ -28,7 +28,8 @@ use serde_json::value::RawValue;
 
 use debounce::{MIN_BOT_INTERVAL, Pacer, fnv1a64};
 use markdown_v2::{
-    Block, Kind, Span, SpanStyle, TELEGRAM_MAX_UTF16, render_chunks, render_markdown_chunks,
+    Block, Kind, Span, SpanStyle, TELEGRAM_MAX_UTF16, render_chunks, render_final_chunks,
+    render_markdown_chunks,
 };
 
 const DEFAULT_API_BASE: &str = "https://api.telegram.org";
@@ -47,6 +48,7 @@ const MAX_TEXT_FILE_BYTES: usize = 256 * 1024;
 const MAX_RETRY_AFTER_S: u64 = 300;
 const MAX_TURN_BYTES: usize = 512 * 1024;
 const STT_TIMEOUT: Duration = Duration::from_secs(60);
+const FINAL_MESSAGE_UTF16: usize = 2400;
 const MAX_MESSAGE_AGE_S: i64 = 60;
 const SESSION_BUTTON_PAGE: usize = 8;
 const MODEL_BUTTON_PAGE: usize = 12;
@@ -831,6 +833,31 @@ impl BotClient {
         };
         self.call::<IgnoredAny>("answerCallbackQuery", &params, HTTP_CALL_TIMEOUT)
             .map(|_| ())
+    }
+
+    fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<(), BotError> {
+        #[derive(Serialize)]
+        struct DeleteMessageParams {
+            chat_id: i64,
+            message_id: i64,
+        }
+        match self.call::<IgnoredAny>(
+            "deleteMessage",
+            &DeleteMessageParams {
+                chat_id,
+                message_id,
+            },
+            HTTP_CALL_TIMEOUT,
+        ) {
+            Ok(_) => Ok(()),
+            Err(BotError::Api { desc, .. })
+                if desc.contains("message to delete not found")
+                    || desc.contains("message can't be deleted") =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn get_file(&self, file_id: &str) -> Result<String, BotError> {
@@ -1779,6 +1806,11 @@ struct TurnDoneParams {
 }
 
 #[derive(Deserialize)]
+struct TurnResetParams {
+    turn_id: u64,
+}
+
+#[derive(Deserialize)]
 struct PermissionPromptParams {
     permission_id: u64,
     session_id: u64,
@@ -1791,6 +1823,9 @@ enum Event {
     TurnDelta {
         turn_id: u64,
         block: Block,
+    },
+    TurnReset {
+        turn_id: u64,
     },
     TurnDone {
         turn_id: u64,
@@ -1844,6 +1879,9 @@ fn parse_event(method: &str, params: &RawValue) -> Option<Event> {
                 turn_id: p.turn_id,
                 block: delta_block_to_block(p.block),
             }),
+        "turn.reset" => serde_json::from_str::<TurnResetParams>(params.get())
+            .ok()
+            .map(|p| Event::TurnReset { turn_id: p.turn_id }),
         "turn.done" => serde_json::from_str::<TurnDoneParams>(params.get())
             .ok()
             .map(|p| Event::TurnDone {
@@ -2359,9 +2397,11 @@ struct TurnState {
     truncated: bool,
     done: bool,
     dirty: bool,
-    message_id: Option<i64>,
+    temp_message_id: Option<i64>,
     last_hash: u64,
-    sent_chunks: usize,
+    final_chunks: Vec<String>,
+    final_ready: bool,
+    final_next: usize,
 }
 
 impl TurnState {
@@ -2373,9 +2413,11 @@ impl TurnState {
             truncated: false,
             done: false,
             dirty: false,
-            message_id: None,
+            temp_message_id: None,
             last_hash: 0,
-            sent_chunks: 0,
+            final_chunks: Vec::new(),
+            final_ready: false,
+            final_next: 0,
         }
     }
 }
@@ -2395,6 +2437,9 @@ fn block_bytes(block: &Block) -> usize {
 }
 
 fn append_turn_block(turn: &mut TurnState, block: Block) {
+    if block.spans.iter().all(|sp| sp.text.trim().is_empty()) {
+        return;
+    }
     if turn.truncated {
         return;
     }
@@ -2559,18 +2604,23 @@ enum BotPlan {
         text: String,
         markup: Option<InlineKeyboardMarkup>,
     },
-    SendTurnFirst {
+    SendTurnTemp {
         chunk: String,
         hash: u64,
-        total: usize,
     },
-    EditTurnFirst {
+    EditTurnTemp {
         msg_id: i64,
         chunk: String,
         hash: u64,
-        total: usize,
     },
-    SendTurnRest {
+    DeleteTurnTemp {
+        msg_id: i64,
+    },
+    FinalizeTurnTemp {
+        msg_id: i64,
+        chunk: String,
+    },
+    SendTurnFinal {
         idx: usize,
         chunk: String,
         total: usize,
@@ -3774,6 +3824,20 @@ impl App {
                         turn.dirty = true;
                     }
                 }
+                Event::TurnReset { turn_id } => {
+                    if let Some(chat) = self.chats.values_mut().find(|chat| {
+                        chat.turn
+                            .as_ref()
+                            .is_some_and(|turn| turn.turn_id == turn_id)
+                    }) && let Some(turn) = chat.turn.as_mut()
+                        && !turn.done
+                    {
+                        turn.blocks.clear();
+                        turn.bytes = 0;
+                        turn.truncated = false;
+                        turn.dirty = true;
+                    }
+                }
                 Event::TurnDone {
                     turn_id,
                     status,
@@ -3789,6 +3853,9 @@ impl App {
                     {
                         turn.done = true;
                         turn.dirty = true;
+                        turn.final_ready = false;
+                        turn.final_chunks.clear();
+                        turn.final_next = 0;
                         if status != "ok" {
                             let note = format_turn_note(
                                 &status,
@@ -3935,10 +4002,31 @@ fn format_turn_note(status: &str, error_code: Option<&str>, message: Option<&str
     note
 }
 
+fn temp_chunk_for(turn: &TurnState) -> String {
+    let has_content = turn
+        .blocks
+        .iter()
+        .any(|block| !matches!(block.kind, Kind::Reasoning));
+    let selected: Vec<Block> = if has_content {
+        turn.blocks
+            .iter()
+            .filter(|block| !matches!(block.kind, Kind::Reasoning))
+            .cloned()
+            .collect()
+    } else {
+        turn.blocks.clone()
+    };
+    render_markdown_chunks(&selected, FINAL_MESSAGE_UTF16)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| render_plain("🤔 Pensando…"))
+}
+
 impl App {
-    fn next_bot_plan(&self, chat_id: i64) -> Option<BotPlan> {
-        let chat = self.chats.get(&chat_id)?;
-        if let Some(item) = chat.outbox.front() {
+    fn next_bot_plan(&mut self, chat_id: i64) -> Option<BotPlan> {
+        if let Some(chat) = self.chats.get(&chat_id)
+            && let Some(item) = chat.outbox.front()
+        {
             return Some(match item {
                 OutboxItem::AnswerCb { id, text } => BotPlan::AnswerCb {
                     id: id.clone(),
@@ -3970,49 +4058,48 @@ impl App {
                 },
             });
         }
-        let turn = chat.turn.as_ref()?;
+        let chat = self.chats.get_mut(&chat_id)?;
+        let turn = chat.turn.as_mut()?;
         if !turn.dirty {
             return None;
         }
-        let chunks = render_markdown_chunks(&turn.blocks, TELEGRAM_MAX_UTF16);
-        if chunks.is_empty() {
-            return Some(if turn.done {
-                BotPlan::FinishTurn
-            } else {
-                BotPlan::ClearDirty
+        if !turn.done {
+            let chunk = temp_chunk_for(turn);
+            let hash = fnv1a64(chunk.as_bytes());
+            return match turn.temp_message_id {
+                None => Some(BotPlan::SendTurnTemp { chunk, hash }),
+                Some(msg_id) if hash != turn.last_hash => Some(BotPlan::EditTurnTemp {
+                    msg_id,
+                    chunk,
+                    hash,
+                }),
+                Some(_) => Some(BotPlan::ClearDirty),
+            };
+        }
+        if !turn.final_ready {
+            turn.final_chunks = render_final_chunks(&turn.blocks, FINAL_MESSAGE_UTF16);
+            turn.final_ready = true;
+        }
+        if turn.final_chunks.is_empty() {
+            return Some(match turn.temp_message_id {
+                Some(msg_id) => BotPlan::DeleteTurnTemp { msg_id },
+                None => BotPlan::FinishTurn,
             });
         }
-        let first_hash = fnv1a64(chunks[0].as_bytes());
-        let total = chunks.len();
-        match turn.message_id {
-            None => Some(BotPlan::SendTurnFirst {
-                chunk: chunks[0].clone(),
-                hash: first_hash,
-                total,
-            }),
-            Some(msg_id) => {
-                if first_hash != turn.last_hash {
-                    return Some(BotPlan::EditTurnFirst {
-                        msg_id,
-                        chunk: chunks[0].clone(),
-                        hash: first_hash,
-                        total,
-                    });
-                }
-                if turn.done && turn.sent_chunks < total {
-                    let idx = turn.sent_chunks;
-                    return Some(BotPlan::SendTurnRest {
-                        idx,
-                        chunk: chunks[idx].clone(),
-                        total,
-                    });
-                }
-                if turn.done {
-                    return Some(BotPlan::FinishTurn);
-                }
-                Some(BotPlan::ClearDirty)
-            }
+        if let Some(msg_id) = turn.temp_message_id {
+            return Some(BotPlan::FinalizeTurnTemp {
+                msg_id,
+                chunk: turn.final_chunks[0].clone(),
+            });
         }
+        if turn.final_next >= turn.final_chunks.len() {
+            return Some(BotPlan::FinishTurn);
+        }
+        Some(BotPlan::SendTurnFinal {
+            idx: turn.final_next,
+            chunk: turn.final_chunks[turn.final_next].clone(),
+            total: turn.final_chunks.len(),
+        })
     }
 
     fn abandon_or_clean(&mut self, chat_id: i64) {
@@ -4155,27 +4242,20 @@ impl App {
                         }
                     }
                 }
-                BotPlan::SendTurnFirst { chunk, hash, total } => {
+                BotPlan::SendTurnTemp { chunk, hash } => {
                     let result = self.bot.send_message(chat_id, &chunk, None);
                     let done_at = Instant::now();
                     match result {
                         Ok(message_id) => {
                             self.pacer.note_call(chat_id, done_at, None);
-                            if let Some(chat) = self.chats.get_mut(&chat_id) {
-                                let mut finish = false;
-                                if let Some(turn) = chat.turn.as_mut() {
-                                    turn.message_id = Some(message_id);
-                                    turn.last_hash = hash;
-                                    turn.sent_chunks = 1;
-                                    if turn.done && total <= 1 {
-                                        finish = true;
-                                    } else {
-                                        turn.dirty = turn.done && total > 1;
-                                    }
-                                }
-                                if finish {
-                                    chat.turn = None;
-                                }
+                            if let Some(turn) = self
+                                .chats
+                                .get_mut(&chat_id)
+                                .and_then(|chat| chat.turn.as_mut())
+                            {
+                                turn.temp_message_id = Some(message_id);
+                                turn.last_hash = hash;
+                                turn.dirty = false;
                             }
                         }
                         Err(BotError::RateLimited(retry_after)) => {
@@ -4188,34 +4268,23 @@ impl App {
                         }
                     }
                 }
-                BotPlan::EditTurnFirst {
+                BotPlan::EditTurnTemp {
                     msg_id,
                     chunk,
                     hash,
-                    total,
                 } => {
                     let result = self.bot.edit_message(chat_id, msg_id, &chunk);
                     let done_at = Instant::now();
                     match result {
                         Ok(()) => {
                             self.pacer.note_call(chat_id, done_at, None);
-                            if let Some(chat) = self.chats.get_mut(&chat_id) {
-                                let mut finish = false;
-                                if let Some(turn) = chat.turn.as_mut() {
-                                    turn.last_hash = hash;
-                                    if turn.done {
-                                        if turn.sent_chunks < total {
-                                            turn.dirty = true;
-                                        } else {
-                                            finish = true;
-                                        }
-                                    } else {
-                                        turn.dirty = false;
-                                    }
-                                }
-                                if finish {
-                                    chat.turn = None;
-                                }
+                            if let Some(turn) = self
+                                .chats
+                                .get_mut(&chat_id)
+                                .and_then(|chat| chat.turn.as_mut())
+                            {
+                                turn.last_hash = hash;
+                                turn.dirty = false;
                             }
                         }
                         Err(BotError::RateLimited(retry_after)) => {
@@ -4228,7 +4297,58 @@ impl App {
                         }
                     }
                 }
-                BotPlan::SendTurnRest { idx, chunk, total } => {
+                BotPlan::DeleteTurnTemp { msg_id } => {
+                    let result = self.bot.delete_message(chat_id, msg_id);
+                    let done_at = Instant::now();
+                    self.pacer.note_call(chat_id, done_at, None);
+                    if let Err(error) = result {
+                        eprintln!("mcode-tg: deleteMessage failed: {error}");
+                    }
+                    if let Some(turn) = self
+                        .chats
+                        .get_mut(&chat_id)
+                        .and_then(|chat| chat.turn.as_mut())
+                    {
+                        turn.temp_message_id = None;
+                        turn.dirty = true;
+                    }
+                }
+                BotPlan::FinalizeTurnTemp { msg_id, chunk } => {
+                    let result = self.bot.edit_message(chat_id, msg_id, &chunk);
+                    let done_at = Instant::now();
+                    match result {
+                        Ok(()) => {
+                            self.pacer.note_call(chat_id, done_at, None);
+                            if let Some(turn) = self
+                                .chats
+                                .get_mut(&chat_id)
+                                .and_then(|chat| chat.turn.as_mut())
+                            {
+                                turn.temp_message_id = None;
+                                turn.final_next = 1;
+                                turn.dirty = true;
+                            }
+                        }
+                        Err(BotError::RateLimited(retry_after)) => {
+                            self.pacer.note_call(chat_id, done_at, Some(retry_after));
+                        }
+                        Err(error) => {
+                            self.pacer.note_call(chat_id, done_at, None);
+                            eprintln!("mcode-tg: editMessageText failed: {error}");
+                            let _ = self.bot.delete_message(chat_id, msg_id);
+                            if let Some(turn) = self
+                                .chats
+                                .get_mut(&chat_id)
+                                .and_then(|chat| chat.turn.as_mut())
+                            {
+                                turn.temp_message_id = None;
+                                turn.final_next = 0;
+                                turn.dirty = true;
+                            }
+                        }
+                    }
+                }
+                BotPlan::SendTurnFinal { idx, chunk, total } => {
                     let result = self.bot.send_message(chat_id, &chunk, None);
                     let done_at = Instant::now();
                     match result {
@@ -4237,8 +4357,8 @@ impl App {
                             if let Some(chat) = self.chats.get_mut(&chat_id) {
                                 let mut finish = false;
                                 if let Some(turn) = chat.turn.as_mut() {
-                                    turn.sent_chunks = idx + 1;
-                                    if turn.sent_chunks >= total {
+                                    turn.final_next = idx + 1;
+                                    if turn.final_next >= total {
                                         finish = true;
                                     } else {
                                         turn.dirty = true;
@@ -4503,14 +4623,13 @@ mod tests {
     fn identical_rendered_hash_suppresses_edit_but_changed_text_edits() {
         let mut app = test_app();
         let block = Block::plain("hola _mundo_");
-        let rendered = render_markdown_chunks(std::slice::from_ref(&block), TELEGRAM_MAX_UTF16);
+        let rendered = render_markdown_chunks(std::slice::from_ref(&block), FINAL_MESSAGE_UTF16);
         let hash = fnv1a64(rendered[0].as_bytes());
         let chat = app.chat_mut(1);
         let mut turn = TurnState::new(5);
         turn.blocks.push(block.clone());
-        turn.message_id = Some(100);
+        turn.temp_message_id = Some(100);
         turn.last_hash = hash;
-        turn.sent_chunks = 1;
         turn.dirty = true;
         chat.turn = Some(turn);
 
@@ -4520,11 +4639,75 @@ mod tests {
             turn.blocks.push(Block::plain(" cambió"));
         }
         match app.next_bot_plan(1) {
-            Some(BotPlan::EditTurnFirst { msg_id, chunk, .. }) => {
+            Some(BotPlan::EditTurnTemp { msg_id, chunk, .. }) => {
                 assert_eq!(msg_id, 100);
                 assert!(chunk.contains("cambi"));
             }
             other => panic!("expected edit plan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn thinking_hides_when_answer_starts_and_final_is_segmented() {
+        let mut app = test_app();
+        let chat = app.chat_mut(1);
+        let mut turn = TurnState::new(7);
+        turn.blocks.push(Block {
+            kind: Kind::Reasoning,
+            spans: vec![Span {
+                style: SpanStyle::Plain,
+                text: "pienso en privado".into(),
+            }],
+        });
+        turn.dirty = true;
+        chat.turn = Some(turn);
+
+        match app.next_bot_plan(1) {
+            Some(BotPlan::SendTurnTemp { chunk, .. }) => {
+                assert!(chunk.contains("pienso en privado"));
+            }
+            other => panic!("expected temp send, got {other:?}"),
+        }
+        {
+            let turn = app.chat_mut(1).turn.as_mut().unwrap();
+            turn.temp_message_id = Some(42);
+            turn.blocks.push(Block::plain("**Respuesta** lista"));
+            turn.dirty = true;
+        }
+        match app.next_bot_plan(1) {
+            Some(BotPlan::EditTurnTemp { msg_id, chunk, .. }) => {
+                assert_eq!(msg_id, 42);
+                assert!(chunk.contains("*Respuesta*"));
+                assert!(!chunk.contains("pienso en privado"));
+            }
+            other => panic!("expected temp edit hiding reasoning, got {other:?}"),
+        }
+        {
+            let turn = app.chat_mut(1).turn.as_mut().unwrap();
+            turn.blocks = vec![Block::plain("## Uno\n\ntexto uno\n\n## Dos\n\ntexto dos")];
+            turn.done = true;
+            turn.dirty = true;
+        }
+        match app.next_bot_plan(1) {
+            Some(BotPlan::FinalizeTurnTemp { msg_id, chunk }) => {
+                assert_eq!(msg_id, 42);
+                assert!(chunk.contains("*Uno*") && !chunk.contains("Dos"));
+            }
+            other => panic!("expected finalizing temp message, got {other:?}"),
+        }
+        {
+            let turn = app.chat_mut(1).turn.as_mut().unwrap();
+            turn.temp_message_id = None;
+            turn.final_ready = true;
+            turn.final_chunks = vec!["*Uno*".into(), "*Dos*".into()];
+            turn.final_next = 1;
+            turn.dirty = true;
+        }
+        match app.next_bot_plan(1) {
+            Some(BotPlan::SendTurnFinal { idx, chunk, total }) => {
+                assert_eq!((idx, chunk.as_str(), total), (1, "*Dos*", 2));
+            }
+            other => panic!("expected second final message send, got {other:?}"),
         }
     }
 

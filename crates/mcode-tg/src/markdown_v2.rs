@@ -10,6 +10,7 @@ pub const TELEGRAM_MAX_UTF16: usize = 4096;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Kind {
     Text,
+    Heading,
     Reasoning,
     Notice,
     ToolStatus { ok: bool },
@@ -237,7 +238,7 @@ pub fn render_block(block: &Block) -> String {
                 out.push('_');
             }
         }
-        Kind::Text | Kind::Notice => {
+        Kind::Text | Kind::Heading | Kind::Notice => {
             for sp in &block.spans {
                 push_span(sp, &mut out);
             }
@@ -780,7 +781,7 @@ fn parse_markdown(text: &str) -> Vec<Block> {
             let clean = clean_inline(heading);
             if !clean.is_empty() {
                 out.push(Block {
-                    kind: Kind::Text,
+                    kind: Kind::Heading,
                     spans: vec![Span {
                         style: SpanStyle::Bold,
                         text: clean,
@@ -898,6 +899,46 @@ pub fn render_markdown_chunks(blocks: &[Block], max_units: usize) -> Vec<String>
     render_chunks(&parsed, max_units)
 }
 
+/// Renders the final answer only: drops reasoning and splits on heading sections.
+#[must_use]
+pub fn render_final_chunks(blocks: &[Block], max_units: usize) -> Vec<String> {
+    let mut sections: Vec<Vec<Block>> = Vec::new();
+    let mut current: Vec<Block> = Vec::new();
+    let push_parsed =
+        |parsed: Vec<Block>, sections: &mut Vec<Vec<Block>>, current: &mut Vec<Block>| {
+            for block in parsed {
+                if block.kind == Kind::Heading && !current.is_empty() {
+                    sections.push(std::mem::take(current));
+                }
+                current.push(block);
+            }
+        };
+    for block in blocks {
+        match block.kind {
+            Kind::Reasoning => {}
+            Kind::Text => {
+                let joined: String = block.spans.iter().map(|s| s.text.as_str()).collect();
+                push_parsed(parse_markdown(&joined), &mut sections, &mut current);
+            }
+            Kind::Heading => {
+                if !current.is_empty() {
+                    sections.push(std::mem::take(&mut current));
+                }
+                current.push(block.clone());
+            }
+            _ => current.push(block.clone()),
+        }
+    }
+    if !current.is_empty() {
+        sections.push(current);
+    }
+    let mut out = Vec::new();
+    for section in sections {
+        out.extend(render_chunks(&section, max_units));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,6 +996,37 @@ mod tests {
         assert!(out.contains("```rust\nlet x = **no parse**;\n```"), "{out}");
         assert!(!out.contains("##"), "{out}");
         assert!(!out.contains("|---"), "{out}");
+    }
+
+    #[test]
+    fn final_chunks_drop_reasoning_and_split_on_headings() {
+        let blocks = vec![
+            Block {
+                kind: Kind::Reasoning,
+                spans: vec![Span {
+                    style: SpanStyle::Plain,
+                    text: "pensamiento privado".into(),
+                }],
+            },
+            Block::plain(
+                "## CPU\n\nTexto de CPU.\n\n## Memoria\n\nTexto de memoria con **detalle**.",
+            ),
+        ];
+        let chunks = render_final_chunks(&blocks, TELEGRAM_MAX_UTF16);
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert!(chunks[0].contains("*CPU*") && chunks[0].contains("Texto de CPU"));
+        assert!(!chunks[0].contains("Memoria"));
+        assert!(chunks[1].contains("*Memoria*") && chunks[1].contains("*detalle*"));
+        assert!(
+            chunks
+                .iter()
+                .all(|c| !c.contains("pensamiento privado") && utf16_len(c) <= 4096)
+        );
+
+        let long = Block::plain("a".repeat(5000));
+        let chunks = render_final_chunks(&[long], 2400);
+        assert!(chunks.len() >= 3);
+        assert!(chunks.iter().all(|c| utf16_len(c) <= 2400));
     }
 
     #[test]

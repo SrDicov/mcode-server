@@ -307,3 +307,10 @@ User chose to implement all four serious reservations instead of only documentin
 - `mcode-tg`/`mcode-wa-cloud`: `connect_any` itera todas las IPs DNS con
   timeout de 5 s; el log real de Telegram mostró timeout al conectar con la IP
   IPv6 sin ruta.
+- `mcode-tg` UX final: el razonamiento/progreso se muestra en un mensaje
+  temporal (se oculta en cuanto empieza la respuesta o llega `turn.reset`) y la
+  respuesta final se envía solo con contenido final, dividida por secciones
+  (`render_final_chunks`, máximo 2400 UTF-16 por mensaje; encabezados, tablas y
+  párrafos como mensajes separados). Añadido evento opcional `turn.reset` en
+  `mcd/1` (documentado en `MCD_SCHEMA.md`, ignorado por clientes antiguos) y
+  loopback `telegram_thinking_temp_reset_and_segmented_final`.

@@ -26,7 +26,7 @@ use mcode_core::mcd::{
     write_model_state_result, write_permissions_prompt, write_session_list_result,
     write_session_open_result, write_session_removed_result, write_session_renamed_result,
     write_session_wal_action_result, write_turn_accepted_result, write_turn_cancel_result,
-    write_turn_delta, write_turn_done,
+    write_turn_delta, write_turn_done, write_turn_reset,
 };
 use mcode_core::model_caps::supports_mime;
 use mcode_core::slot::{FdEntry, FdKind, SessionState};
@@ -1504,6 +1504,7 @@ impl DaemonReactor {
         separate_iteration(&mut pt.reasoning_buf);
         separate_iteration(&mut pt.content_buf);
         let content_start = pt.content_buf.len();
+        self.push_turn_reset_to_subscribers(pt.session_id, pt.turn_id);
         let mut drv = TurnDriver::new(pt.turn_id, pt.session_id, base_url, req_bytes, io_slot);
         drv.reasoning_buf = pt.reasoning_buf;
         drv.content_buf = pt.content_buf;
@@ -2376,6 +2377,19 @@ impl DaemonReactor {
         );
     }
 
+    fn push_turn_reset_to_subscribers(&mut self, session_id: u64, turn_id: u64) {
+        let mut slot = self.take_scratch();
+        let out = &mut slot.as_mut_slice()[..MAX_MCD_LINE];
+        if let Ok(n) = write_turn_reset(out, turn_id) {
+            for c in &mut self.clients {
+                if !c.closed && c.subscribed_sessions.contains(&session_id) {
+                    c.queue_bytes(&out[..n]);
+                }
+            }
+        }
+        self.scratch = Some(slot);
+    }
+
     fn push_done_frame(
         &mut self,
         session_id: u64,
@@ -3176,8 +3190,12 @@ mod tests {
             "{{\"id\":2,\"method\":\"turn.send\",\"params\":{{\"session_id\":1,\"prompt\":\"check seccomp\"}}}}"
         )
         .unwrap();
-        let (got, _) = read_until_done(&mut reader);
+        let (got, lines) = read_until_done(&mut reader);
         assert_eq!(got, "sandbox-ok");
+        assert!(
+            lines.iter().any(|l| l.contains("\"turn.reset\"")),
+            "expected turn.reset boundary before resumed iteration: {lines:?}"
+        );
         let req2 = rx_body.recv().unwrap();
         assert!(
             req2.contains("Seccomp:\\t2"),

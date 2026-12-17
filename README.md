@@ -100,9 +100,12 @@ as prompt text; image-capable models receive the media natively.
 Commands: `/sessions`, `/session`, `/new`, `/abort`, `/rename`,
 `/model`, `/plan`, `/build`, `/effort`, `/undo`, `/compact`, `/status`, `/help`;
 photos/PDF/audio use `media.ingest` and voice/audio notes are transcribed with
-DeepSeek ASR (or the Whisper-compatible override). The adapter reads its config
-(including provider keys), then self-confines (Landlock read-only + seccomp
-no-exec) before polling.
+DeepSeek ASR (or the Whisper-compatible override). Reasoning/progress streams
+into a temporary message that is replaced when the answer completes; the final
+answer is rendered as MarkdownV2 and split by heading sections into separate
+messages (<= 2400 UTF-16 units each). The adapter reads its config (including
+provider keys), then self-confines (Landlock read-only + seccomp no-exec) before
+polling.
 
 ## WhatsApp Web adapter (`mcode-wa`)
 

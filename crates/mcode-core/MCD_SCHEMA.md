@@ -38,6 +38,7 @@ Stable error codes: `E_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_TIMEOUT`, `E_BUSY`,
 - `turn.cancel` params: `{"session_id"?:u64,"session"?:str,"turn_id"?:u64}`
   result: `{"session_id":u64,"cancelled":bool}`
 - `turn.delta` event: `{"turn_id":u64,"seq":u64,"block":{"kind":"text"|"reasoning"|"code"|"tool_status"|"notice","lang"?:str,"ok"?:bool,"spans":[{"kind":"plain"|"bold"|"italic"|"code_inline"|"link","url"?:str,"text":str}]}}` (`seq > last_seq`; gaps indicate `sent_offset` coalescing)
+- `turn.reset` event: `{"turn_id":u64}` — optional boundary emitted before a new upstream iteration after tool results; clients may discard the iteration's temporary reasoning/progress. Older clients can ignore it.
 - `turn.done` event: `{"session_id":u64,"turn_id":u64,"status":"ok"|"cancelled"|"error","error_code"?:str,"message"?:str,"finish_reason"?:str,"usage":{"prompt_tokens":u32,"completion_tokens":u32,"reasoning_tokens":u32,"cache_hit":u32,"cache_miss":u32}}`
 
 ### Models

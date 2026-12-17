@@ -281,3 +281,8 @@ User chose to implement all four serious reservations instead of only documentin
 - `mcode-tg`: añadidos `/effort`, `/undo`, `/compact`, `/status` (`effort.set`,
   `session.undo`, `session.compact`, `health`/`model.get`/`plan.get`), con loopback
   en `tests/media.rs`.
+- `mcode-tg`: ASR/OCR DeepSeek automáticos cuando hay `DEEPSEEK_API_KEY` /
+  `~/.mcode/auth` (`POST /v1/tools/asr` para voz/audio; fallback OCR visión
+  `deepseek-flash` para modelos solo texto); validado en vivo contra
+  `api.deepseek.com` (WAV flite transcrito y `red.png` descrito) y con tests
+  unitarios de request/parseo.

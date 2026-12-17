@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mcode_core::MAX_MCD_LINE;
 use mcode_core::caps::SizeUnit;
 use mcode_core::mcd::is_valid_session_name;
+use mcode_core::model_caps::supports_mime;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -171,12 +172,27 @@ impl ApiBase {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SttKind {
+    WhisperCompatible,
+    DeepSeekAsr,
+}
+
+#[derive(Clone)]
 struct SttConfig {
+    kind: SttKind,
     base: ApiBase,
     api_key: String,
     model: String,
     json_format: bool,
     language: Option<String>,
+}
+
+#[derive(Clone)]
+struct OcrConfig {
+    base: ApiBase,
+    api_key: String,
+    model: String,
 }
 
 struct Config {
@@ -186,6 +202,74 @@ struct Config {
     api: ApiBase,
     poll_timeout_s: u32,
     stt: Option<SttConfig>,
+    ocr: Option<OcrConfig>,
+}
+
+fn default_state_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("MCODE_STATE_DIR")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".mcode")
+}
+
+fn read_auth_key(path: &Path) -> Result<Option<String>, String> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{} has group/other permissions ({mode:#o}); chmod 600 required",
+                path.display()
+            ));
+        }
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let key = trimmed
+            .split_once('=')
+            .map_or(trimmed, |(_, value)| value.trim());
+        if !key.is_empty() {
+            return Ok(Some(key.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_deepseek_key(state_dir: &Path) -> Result<Option<String>, String> {
+    for var in ["MCODE_OFFICIAL_API_KEY", "DEEPSEEK_API_KEY"] {
+        if let Ok(v) = std::env::var(var) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+    }
+    if let Some(key) = read_auth_key(&state_dir.join("auth.deepseek"))? {
+        return Ok(Some(key));
+    }
+    read_auth_key(&state_dir.join("auth"))
+}
+
+fn join_v1_path(base: &ApiBase, tail: &str) -> String {
+    let prefix = base.prefix.trim_end_matches('/');
+    if prefix.ends_with("/v1") {
+        format!("{prefix}/{}", tail.trim_start_matches('/'))
+    } else if prefix.is_empty() {
+        format!("/v1/{}", tail.trim_start_matches('/'))
+    } else {
+        format!("{prefix}/v1/{}", tail.trim_start_matches('/'))
+    }
 }
 
 fn default_sock_path() -> PathBuf {
@@ -234,6 +318,23 @@ fn load_config() -> Result<Config, String> {
             .min(60),
         _ => DEFAULT_POLL_TIMEOUT_S,
     };
+    let state_dir = default_state_dir();
+    let deepseek_key = resolve_deepseek_key(&state_dir)?;
+    let raw_ds_base = std::env::var("MCODE_OFFICIAL_BASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DEEPSEEK_BASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| "https://api.deepseek.com".to_string());
+    let ds_base = ApiBase::parse_named(&raw_ds_base, "DEEPSEEK_BASE_URL")?;
+    let ds_vision_model = std::env::var("DEEPSEEK_OCR_MODEL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "deepseek-flash".to_string());
     let stt = match (
         std::env::var("STT_API_URL").ok(),
         std::env::var("STT_API_KEY").ok(),
@@ -253,6 +354,7 @@ fn load_config() -> Result<Config, String> {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
             Some(SttConfig {
+                kind: SttKind::WhisperCompatible,
                 base,
                 api_key: key.trim().to_string(),
                 model,
@@ -260,8 +362,20 @@ fn load_config() -> Result<Config, String> {
                 language,
             })
         }
-        _ => None,
+        _ => deepseek_key.as_ref().map(|key| SttConfig {
+            kind: SttKind::DeepSeekAsr,
+            base: ds_base.clone(),
+            api_key: key.clone(),
+            model: String::new(),
+            json_format: false,
+            language: None,
+        }),
     };
+    let ocr = deepseek_key.map(|key| OcrConfig {
+        base: ds_base,
+        api_key: key,
+        model: ds_vision_model,
+    });
     Ok(Config {
         sock: default_sock_path(),
         token,
@@ -269,6 +383,7 @@ fn load_config() -> Result<Config, String> {
         api,
         poll_timeout_s,
         stt,
+        ocr,
     })
 }
 
@@ -754,8 +869,53 @@ impl BotClient {
         filename: &str,
         mime: &str,
     ) -> Result<String, String> {
-        let path = format!("{}/audio/transcriptions", stt.base.prefix);
         let auth = format!("Bearer {}", stt.api_key);
+        if stt.kind == SttKind::DeepSeekAsr {
+            let path = join_v1_path(&stt.base, "tools/asr");
+            let boundary = "----mcodeTgBoundary7MA4YWxkTrZu0gW";
+            let clean_name: String = filename
+                .chars()
+                .filter(|c| *c != '"' && *c != '\r' && *c != '\n')
+                .collect();
+            let mut body = Vec::with_capacity(audio.len() + 256);
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"{clean_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(audio);
+            body.extend_from_slice(b"\r\n");
+            body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            let content_type = format!("multipart/form-data; boundary={boundary}");
+            let raw = http_request(
+                &stt.base,
+                self.tls.as_ref(),
+                "POST",
+                &path,
+                Some(&content_type),
+                Some(&auth),
+                &body,
+                STT_TIMEOUT,
+                MAX_HTTP_RESPONSE,
+            )?;
+            if !(200..300).contains(&raw.status) {
+                let detail = String::from_utf8_lossy(&raw.body);
+                let short: String = detail.chars().take(200).collect();
+                return Err(format!("ASR DeepSeek HTTP {}: {short}", raw.status));
+            }
+            #[derive(Deserialize)]
+            struct AsrResp {
+                text: Option<String>,
+            }
+            let parsed: AsrResp = serde_json::from_slice(&raw.body)
+                .map_err(|_| "respuesta ASR DeepSeek inválida".to_string())?;
+            return parsed
+                .text
+                .ok_or_else(|| "respuesta ASR DeepSeek sin text".to_string());
+        }
+        let path = format!("{}/audio/transcriptions", stt.base.prefix);
         let (content_type, body): (String, Vec<u8>) = if stt.json_format {
             let format = audio_format_for(filename);
             let mut payload = serde_json::json!({
@@ -816,7 +976,9 @@ impl BotClient {
             MAX_HTTP_RESPONSE,
         )?;
         if !(200..300).contains(&raw.status) {
-            return Err(format!("STT HTTP {}", raw.status));
+            let detail = String::from_utf8_lossy(&raw.body);
+            let short: String = detail.chars().take(200).collect();
+            return Err(format!("STT HTTP {}: {short}", raw.status));
         }
         #[derive(Deserialize)]
         struct SttResp {
@@ -827,6 +989,81 @@ impl BotClient {
         parsed
             .text
             .ok_or_else(|| "STT response has no text".to_string())
+    }
+
+    fn ocr_image(
+        &self,
+        ocr: &OcrConfig,
+        image: &[u8],
+        mime: &str,
+        caption: &str,
+    ) -> Result<String, String> {
+        let path = join_v1_path(&ocr.base, "chat/completions");
+        let auth = format!("Bearer {}", ocr.api_key);
+        let data_url = format!("data:{mime};base64,{}", base64_encode(image));
+        let prompt = if caption.trim().is_empty() {
+            "Extrae literalmente todo el texto visible en esta imagen. Si no contiene texto, describe brevemente la imagen. Responde solo con el resultado.".to_string()
+        } else {
+            format!(
+                "Extrae literalmente todo el texto visible en esta imagen y responde a la pregunta del usuario. Responde en el idioma de la pregunta.\n\nPregunta: {}",
+                caption.trim()
+            )
+        };
+        let payload = serde_json::json!({
+            "model": ocr.model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                ]
+            }],
+            "stream": false
+        });
+        let body = serde_json::to_vec(&payload).map_err(|e| format!("OCR encode: {e}"))?;
+        let raw = http_request(
+            &ocr.base,
+            self.tls.as_ref(),
+            "POST",
+            &path,
+            Some("application/json"),
+            Some(&auth),
+            &body,
+            STT_TIMEOUT,
+            MAX_HTTP_RESPONSE,
+        )?;
+        if !(200..300).contains(&raw.status) {
+            let detail = String::from_utf8_lossy(&raw.body);
+            let short: String = detail.chars().take(200).collect();
+            return Err(format!("OCR DeepSeek HTTP {}: {short}", raw.status));
+        }
+        #[derive(Deserialize)]
+        struct ChatResp {
+            #[serde(default)]
+            choices: Vec<Choice>,
+        }
+        #[derive(Deserialize)]
+        struct Choice {
+            message: ChoiceMessage,
+        }
+        #[derive(Deserialize)]
+        struct ChoiceMessage {
+            #[serde(default)]
+            content: Option<String>,
+        }
+        let parsed: ChatResp =
+            serde_json::from_slice(&raw.body).map_err(|_| "respuesta OCR inválida".to_string())?;
+        let text = parsed
+            .choices
+            .first()
+            .and_then(|c| c.message.content.as_deref())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return Err("OCR DeepSeek devolvió texto vacío".into());
+        }
+        Ok(text)
     }
 }
 
@@ -2598,6 +2835,17 @@ impl App {
             })
     }
 
+    fn session_model_supports_image(&mut self, chat_id: i64) -> bool {
+        let session = self.chat_mut(chat_id).session.clone();
+        if self.ensure_session(chat_id, &session).is_err() {
+            return true;
+        }
+        match self.rpc::<ModelStateRes>("model.get", &SessionParam { session: &session }) {
+            Ok(m) => supports_mime(&m.model, "image/png"),
+            Err(_) => true,
+        }
+    }
+
     fn handle_media_message(&mut self, chat_id: i64, caption: &str, media: InboundMedia) {
         if media
             .size
@@ -2670,34 +2918,94 @@ impl App {
             return;
         }
 
-        if media.kind == MediaKind::Voice {
-            let Some(stt) = self.cfg.stt.as_ref() else {
+        if matches!(media.kind, MediaKind::Voice | MediaKind::Audio) {
+            let stt = self.cfg.stt.clone();
+            if let Some(stt) = stt {
+                let audio_mime = if mime.is_empty() {
+                    "audio/ogg"
+                } else {
+                    mime.as_str()
+                };
+                match self.bot.transcribe(&stt, &bytes, &filename, audio_mime) {
+                    Ok(text) if !text.trim().is_empty() => {
+                        let mut prompt = text.trim().to_string();
+                        if !caption.is_empty() {
+                            prompt.push_str("\n\n");
+                            prompt.push_str(caption);
+                        }
+                        let capped = SizeUnit::Utf16Units
+                            .split_prefix(&prompt, 4096)
+                            .0
+                            .to_string();
+                        self.enqueue_pending(chat_id, capped, Vec::new());
+                        return;
+                    }
+                    Ok(_) => {
+                        self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                            text: render_plain("❌ La transcripción quedó vacía."),
+                            markup: None,
+                        });
+                        return;
+                    }
+                    Err(error) => {
+                        self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                            text: render_plain(&format!("❌ Error de transcripción: {error}")),
+                            markup: None,
+                        });
+                        return;
+                    }
+                }
+            }
+            if media.kind == MediaKind::Voice {
                 self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
                     text: render_plain(
-                        "❌ Transcripción de voz no configurada (STT_API_URL / STT_API_KEY).",
+                        "❌ Transcripción no configurada (DEEPSEEK_API_KEY o ~/.mcode/auth; o STT_API_URL/STT_API_KEY).",
+                    ),
+                    markup: None,
+                });
+                return;
+            }
+        }
+
+        let is_image = media.kind == MediaKind::Photo
+            || (media.kind == MediaKind::Document && mime.starts_with("image/"));
+        if is_image && !self.session_model_supports_image(chat_id) {
+            let Some(ocr) = self.cfg.ocr.clone() else {
+                self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
+                    text: render_plain(
+                        "❌ El modelo no soporta imágenes y OCR no está configurado (DEEPSEEK_API_KEY o ~/.mcode/auth).",
                     ),
                     markup: None,
                 });
                 return;
             };
-            match self.bot.transcribe(stt, &bytes, &filename, "audio/ogg") {
-                Ok(text) if !text.trim().is_empty() => {
-                    self.enqueue_pending(chat_id, text.trim().to_string(), Vec::new());
-                }
-                Ok(_) => {
-                    self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
-                        text: render_plain("❌ La transcripción quedó vacía."),
-                        markup: None,
-                    });
+            let image_mime = if mime.is_empty() {
+                "image/jpeg"
+            } else {
+                mime.as_str()
+            };
+            match self.bot.ocr_image(&ocr, &bytes, image_mime, caption) {
+                Ok(text) => {
+                    let mut prompt = text;
+                    if !caption.is_empty() {
+                        prompt.push_str("\n\n");
+                        prompt.push_str(caption);
+                    }
+                    let capped = SizeUnit::Utf16Units
+                        .split_prefix(&prompt, 4096)
+                        .0
+                        .to_string();
+                    self.enqueue_pending(chat_id, capped, Vec::new());
+                    return;
                 }
                 Err(error) => {
                     self.chat_mut(chat_id).outbox.push_back(OutboxItem::Send {
-                        text: render_plain(&format!("❌ Error de transcripción: {error}")),
+                        text: render_plain(&format!("❌ Error de OCR: {error}")),
                         markup: None,
                     });
+                    return;
                 }
             }
-            return;
         }
 
         if bytes.len() > MAX_MEDIA_BYTES {
@@ -4072,6 +4380,7 @@ mod tests {
             api: ApiBase::parse("http://127.0.0.1:1").unwrap(),
             poll_timeout_s: 1,
             stt: None,
+            ocr: None,
         };
         let bot = Arc::new(BotClient::new(cfg.api.clone(), cfg.token.clone()).unwrap());
         let (wake_rd, wake_wr) = make_pipe().unwrap();
@@ -4429,6 +4738,7 @@ mod tests {
             sock.write_all(resp.as_bytes()).unwrap();
         });
         let stt = SttConfig {
+            kind: SttKind::WhisperCompatible,
             base: ApiBase::parse(&format!("http://127.0.0.1:{port}/v1")).unwrap(),
             api_key: "stt-key".into(),
             model: "whisper-test".into(),
@@ -4445,6 +4755,121 @@ mod tests {
             .unwrap();
         assert_eq!(text, "hola voz");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn deepseek_asr_and_ocr_requests_and_parsing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut head_end = None;
+                while head_end.is_none() {
+                    let n = sock.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    head_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                }
+                let head_end = head_end.unwrap();
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let content_length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + 4 + content_length {
+                    let n = sock.read(&mut tmp).unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = &buf[head_end + 4..head_end + 4 + content_length];
+                assert!(head.contains("Authorization: Bearer ds-key"));
+                if head.starts_with("POST /v1/tools/asr HTTP/1.1") {
+                    assert!(head.contains("multipart/form-data; boundary="));
+                    assert!(body.windows(4).any(|w| w == b"OggS"));
+                    assert!(body.windows(11).any(|w| w == b"name=\"file\""));
+                    let resp_body = r#"{"text":"nota transcrita"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1"));
+                    let req: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(req["model"], "deepseek-flash");
+                    let content = &req["messages"][0]["content"];
+                    assert_eq!(content[0]["type"], "text");
+                    assert_eq!(content[1]["type"], "image_url");
+                    assert!(
+                        content[1]["image_url"]["url"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("data:image/png;base64,")
+                    );
+                    let resp_body = r#"{"choices":[{"message":{"content":"texto de la imagen"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+        let base = ApiBase::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let bot = BotClient::new(base.clone(), "token".into()).unwrap();
+        let stt = SttConfig {
+            kind: SttKind::DeepSeekAsr,
+            base: base.clone(),
+            api_key: "ds-key".into(),
+            model: String::new(),
+            json_format: false,
+            language: None,
+        };
+        let text = bot
+            .transcribe(&stt, b"OggS-voice", "voice.ogg", "audio/ogg")
+            .unwrap();
+        assert_eq!(text, "nota transcrita");
+        let ocr = OcrConfig {
+            base,
+            api_key: "ds-key".into(),
+            model: "deepseek-flash".into(),
+        };
+        let extracted = bot
+            .ocr_image(&ocr, b"\x89PNG\r\n\x1a\n", "image/png", "")
+            .unwrap();
+        assert_eq!(extracted, "texto de la imagen");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn auth_key_reader_enforces_permissions_and_parses_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcode-tg-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth");
+        std::fs::write(&path, "# comment\nDEEPSEEK_API_KEY=sk-test\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(read_auth_key(&path).is_err());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(read_auth_key(&path).unwrap().as_deref(), Some("sk-test"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -296,7 +296,7 @@ fn start_mock_daemon(sock: PathBuf) -> Arc<Mutex<DaemonState>> {
                 ),
                 "model.get" => write_line(
                     &mut writer,
-                    &json!({"id": id, "result": {"session_id": 1, "model": "deepseek-chat", "effort": "medium"}}),
+                    &json!({"id": id, "result": {"session_id": 1, "model": "deepseek-flash", "effort": "medium"}}),
                 ),
                 "effort.set" => {
                     let effort = params["effort"].as_str().unwrap_or("").to_string();
@@ -507,7 +507,7 @@ fn telegram_media_scm_rights_and_voice_stt_loopback() {
         tg_state.lock().unwrap().requests.iter().any(|b| {
             b["text"].as_str().is_some_and(|t| {
                 t.contains("Modelo")
-                    && t.contains("deepseek\\-chat")
+                    && t.contains("deepseek\\-flash")
                     && t.contains("Plan mode")
                     && t.contains("RSS 1000 KiB")
             })

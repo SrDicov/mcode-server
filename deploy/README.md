@@ -82,6 +82,11 @@ sv up ~/.local/share/mcode/service/mcode-tg ~/.local/share/mcode/service/mcode-w
   ~/.local/share/mcode/service/mcode-wa-cloud ~/.local/share/mcode/service/mcode-tg-user
 ```
 
+`mcode-tg` reads `~/.mcode/auth`/`~/.mcode/auth.deepseek` (`0600`) before its
+Landlock confinement to use DeepSeek ASR for voice notes and DeepSeek vision as
+OCR fallback for text-only models; `STT_API_URL`/`STT_API_KEY` overrides ASR
+with a Whisper-compatible endpoint.
+
 First WhatsApp run: `tail -f ~/.local/state/mcode/wa.log` and scan the QR with
 WhatsApp Linked Devices. First Telegram userbot run: run once interactively with
 `TG_USER_PHONE`/`TG_USER_LOGIN_CODE` (and optional `TG_USER_PASSWORD`) so the

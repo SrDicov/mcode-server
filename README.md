@@ -91,7 +91,13 @@ cargo run -p mcode-tg
 
 Optional: `TELEGRAM_API_BASE`, `TELEGRAM_POLL_TIMEOUT_S`, `STT_API_URL`,
 `STT_API_KEY`, `STT_MODEL`, `STT_REQUEST_FORMAT` (`multipart`|`json`),
-`STT_LANGUAGE`. Commands: `/sessions`, `/session`, `/new`, `/abort`, `/rename`,
+`STT_LANGUAGE`. Voice notes/audio use DeepSeek ASR automatically when
+`MCODE_OFFICIAL_API_KEY`/`DEEPSEEK_API_KEY` or `~/.mcode/auth(.deepseek)`
+(`0600`) is present (`POST /v1/tools/asr`), with `STT_API_URL`/`STT_API_KEY` as
+Whisper-compatible override. If the current model is text-only, images are
+OCR/described via `deepseek-flash` (`DEEPSEEK_OCR_MODEL` override) and injected
+as prompt text; image-capable models receive the media natively.
+Commands: `/sessions`, `/session`, `/new`, `/abort`, `/rename`,
 `/model`, `/plan`, `/build`, `/effort`, `/undo`, `/compact`, `/status`, `/help`;
 photos/PDF/audio use `media.ingest` and
 voice notes use the configured Whisper-compatible STT. The adapter reads its

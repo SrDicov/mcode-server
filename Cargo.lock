@@ -1758,6 +1758,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mcode-core",
+ "qrcode",
  "serde",
  "serde_json",
 ]

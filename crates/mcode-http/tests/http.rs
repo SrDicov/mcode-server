@@ -504,6 +504,30 @@ fn free_port() -> u16 {
         .port()
 }
 
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 fn http_call(
     port: u16,
     method: &str,
@@ -675,6 +699,48 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     assert_eq!(s, 200);
     let info: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(info["version"], "0.1.0-test");
+
+    // Official app pairing: POST /api/pair -> one-time link -> token accepted as Basic password.
+    let (s, _, b) = http_call(
+        port,
+        "POST",
+        "/api/pair",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200, "pair failed: {b}");
+    let pair: Value = serde_json::from_str(&b).unwrap();
+    let code = pair["code"].as_str().unwrap().to_string();
+    assert!(!code.is_empty());
+    assert_eq!(pair["expires_in"], 300);
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        &format!("/auth/connect/{code}"),
+        &[("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(s, 200, "connect failed: {b}");
+    let paired: Value = serde_json::from_str(&b).unwrap();
+    let token = paired["token"].as_str().unwrap().to_string();
+    let token_b64 = base64_encode(format!("opencode:{token}").as_bytes());
+    let token_hdr = format!("Basic {token_b64}");
+    let (s, _, _) = http_call(
+        port,
+        "GET",
+        "/global/health",
+        &[("Authorization", &token_hdr)],
+        "",
+    );
+    assert_eq!(s, 200, "paired session token must authenticate");
+    let (s, _, _) = http_call(
+        port,
+        "GET",
+        &format!("/auth/connect/{code}"),
+        &[("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(s, 401, "pairing code must be single-use");
 
     // 3. Static location / project / providers
     let (s, _, b) = http_call(

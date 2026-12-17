@@ -123,7 +123,15 @@ Use manual server connection in `alvarolorentedev/opencode-mobile` or the OpenCo
 - **Security & compatibility limits:**
   - Plain HTTP is only acceptable on loopback, Tailscale (`tailscale0`), or inside an SSH tunnel; `mcode-http` refuses non-loopback binds without `MCODE_HTTP_PASSWORD`/`MCODE_HTTP_PASSWORD_FILE`. For public internet access, keep `127.0.0.1:4096` and terminate TLS in a local reverse proxy (`caddy`/`nginx`).
   - **Rune Web UI (WASM bundle)** is **not supported**: `mcode-http` does not serve static WASM/JS frontend assets in order to keep the adapter minimal and well under its idle memory budget.
-  - **Official QR pairing (`opencode pair` / OpenTunnel)** is **not supported**; use manual server configuration in `alvarolorentedev/opencode-mobile`.
+  - **Official QR pairing / one-time links are supported**: run `mcode-http --pair`
+  with the server env loaded (`MCODE_HTTP_BIND`, password file); it calls
+  `POST /api/pair` on the running server and prints the `/auth/connect/<code>`
+  link plus a terminal QR (valid 300 s, single-use). Scan it with the official
+  OpenCode app or paste it into the app's server address field; the paired
+  session token is accepted as the `opencode` Basic-auth password and stays
+  valid until the server password changes. Manual URL + password still works
+  for third-party clients (`alvarolorentedev/opencode-mobile`). Set
+  `MCODE_HTTP_URL=https://...` if pairing links should use a public tunnel URL.
   - **Intermediate `ToolStatus` progress:** `mcode-daemon` currently streams `Reasoning` and `Text` blocks on `turn.delta` (not intermediate `ToolStatus`); tool calls surface live during `permissions.prompt` (`ask`) and in persisted WAL message history (`GET */session/:id/message`).
 
 ## Firewall (nftables)

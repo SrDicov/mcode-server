@@ -4,14 +4,62 @@ use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_USERNAME: &str = "opencode";
 const MAX_SECRET_LEN: usize = 512;
+const SESSION_TTL_SECONDS: u64 = 400 * 24 * 60 * 60;
 
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
     username_hash: [u8; 32],
     password_hash: Option<[u8; 32]>,
+    session_key: Option<[u8; 32]>,
+    basic_header: Option<String>,
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&sha256(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    let mut outer = Vec::with_capacity(96);
+    for b in block {
+        inner.push(b ^ 0x36);
+    }
+    for b in block {
+        outer.push(b ^ 0x5c);
+    }
+    inner.extend_from_slice(msg);
+    outer.extend_from_slice(&sha256(&inner));
+    sha256(&outer)
+}
+
+fn session_key(password: &str) -> [u8; 32] {
+    hmac_sha256(password.as_bytes(), b"opencode-session-v1")
+}
+
+pub fn base64_url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        }
+    }
+    out
 }
 
 impl AuthConfig {
@@ -29,10 +77,49 @@ impl AuthConfig {
                 "MCODE_HTTP_PASSWORD (or MCODE_HTTP_PASSWORD_FILE) is required when binding non-loopback address {bind_addr}"
             ));
         }
+        let basic_header = password.as_ref().map(|p| {
+            let raw = format!("{username}:{p}");
+            format!("Basic {}", crate::attach::encode_base64(raw.as_bytes()))
+        });
         Ok(Self {
             username_hash: sha256(username.as_bytes()),
-            password_hash: password.map(|p| sha256(p.as_bytes())),
+            password_hash: password.as_deref().map(|p| sha256(p.as_bytes())),
+            session_key: password.as_deref().map(session_key),
+            basic_header,
         })
+    }
+
+    pub fn basic_header(&self) -> Option<&str> {
+        self.basic_header.as_deref()
+    }
+
+    /// Signs a long-lived session token accepted as the Basic password (pairing links).
+    pub fn issue_session(&self) -> Option<String> {
+        let key = self.session_key?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let stamp = now.saturating_add(SESSION_TTL_SECONDS).to_string();
+        let mac = hmac_sha256(&key, stamp.as_bytes());
+        Some(format!("{stamp}.{}", base64_url_encode(&mac)))
+    }
+
+    fn verify_session(&self, token: &str) -> bool {
+        let Some(key) = self.session_key else {
+            return false;
+        };
+        let Some((stamp, mac)) = token.split_once('.') else {
+            return false;
+        };
+        if stamp.is_empty() || stamp.len() > 20 || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let expected = hmac_sha256(&key, stamp.as_bytes());
+        let Some(actual) = decode_base64(mac) else {
+            return false;
+        };
+        let Ok(actual) = <[u8; 32]>::try_from(actual.as_slice()) else {
+            return false;
+        };
+        ct_eq_32(&actual, &expected)
     }
 
     pub fn authorize(&self, auth_header: Option<&str>, query_token: Option<&str>) -> bool {
@@ -67,7 +154,8 @@ impl AuthConfig {
             return false;
         };
         let user_ok = ct_eq_32(&sha256(user.as_bytes()), &self.username_hash);
-        let pass_ok = ct_eq_32(&sha256(pass.as_bytes()), &expected_pass);
+        let pass_ok =
+            ct_eq_32(&sha256(pass.as_bytes()), &expected_pass) || self.verify_session(pass);
         user_ok & pass_ok
     }
 }
@@ -262,6 +350,8 @@ mod tests {
         let cfg = AuthConfig {
             username_hash: sha256(b"opencode"),
             password_hash: Some(sha256(b"s3cr3t:pw")),
+            session_key: Some(session_key("s3cr3t:pw")),
+            basic_header: None,
         };
         // base64("opencode:s3cr3t:pw") = b3BlbmNvZGU6czNjcjN0OnB3
         assert!(cfg.authorize(Some("Basic b3BlbmNvZGU6czNjcjN0OnB3"), None));
@@ -270,6 +360,16 @@ mod tests {
         // base64("wrong:s3cr3t:pw") = d3Jvbmc6czNjcjN0OnB3
         assert!(!cfg.authorize(Some("Basic d3Jvbmc6czNjcjN0OnB3"), None));
         assert!(!cfg.authorize(None, None));
+
+        let token = cfg.issue_session().unwrap();
+        let creds = format!("opencode:{token}");
+        let encoded = crate::attach::encode_base64(creds.as_bytes());
+        assert!(cfg.authorize(Some(&format!("Basic {encoded}")), None));
+        let mut tampered = token.clone();
+        tampered.push('x');
+        let creds = format!("opencode:{tampered}");
+        let encoded = crate::attach::encode_base64(creds.as_bytes());
+        assert!(!cfg.authorize(Some(&format!("Basic {encoded}")), None));
     }
 
     #[test]
@@ -277,6 +377,8 @@ mod tests {
         let cfg = AuthConfig {
             username_hash: sha256(b"opencode"),
             password_hash: Some(sha256(b"s3cr3t:pw")),
+            session_key: Some(session_key("s3cr3t:pw")),
+            basic_header: None,
         };
         assert!(!cfg.authorize(Some("aééé"), None));
         assert!(!cfg.authorize(Some("Basic ééé"), None));

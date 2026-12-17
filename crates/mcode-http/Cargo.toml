@@ -8,6 +8,7 @@ description = "Out-of-process HTTP/SSE adapter exposing OpenCode API over mcd/1"
 [dependencies]
 mcode-core = { path = "../mcode-core" }
 libc = "0.2.191"
+qrcode = { version = "0.14.1", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 

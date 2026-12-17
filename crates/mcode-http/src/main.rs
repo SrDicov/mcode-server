@@ -11,7 +11,7 @@ mod wal_read;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -20,10 +20,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use attach::{MAX_FILES_PER_PROMPT, UploadFile, encode_base64, parse_file_input};
-use auth::{AuthConfig, should_send_www_authenticate};
+use auth::{AuthConfig, base64_url_encode, should_send_www_authenticate};
 use daemon::{DaemonEvent, DaemonPool, DaemonResponse, create_sealed_memfd};
 use sse::{EncodedEvent, SseFormat, SseTranslator, now_ms};
 use types::{
@@ -80,6 +80,7 @@ struct Config {
     workdir: String,
     auth: AuthConfig,
     rate_limit_per_min: u32,
+    pair_only: bool,
 }
 
 fn default_sock_path() -> PathBuf {
@@ -118,10 +119,12 @@ fn load_config() -> Result<Config, String> {
     let mut sock_override: Option<PathBuf> = None;
     let mut state_override: Option<PathBuf> = None;
     let mut workdir_override: Option<PathBuf> = None;
+    let mut pair_only = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--pair" => pair_only = true,
             "--bind" => {
                 bind_raw = args
                     .next()
@@ -151,7 +154,7 @@ fn load_config() -> Result<Config, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "mcode-http {}\nFlags: --bind HOST:PORT --sock PATH --state-dir PATH --workdir PATH",
+                    "mcode-http {}\nFlags: --bind HOST:PORT --sock PATH --state-dir PATH --workdir PATH --pair",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -196,6 +199,7 @@ fn load_config() -> Result<Config, String> {
         workdir,
         auth,
         rate_limit_per_min,
+        pair_only,
     })
 }
 
@@ -1006,6 +1010,7 @@ struct HttpServer {
     cached_default_effort: String,
     start_instant: Instant,
     rate_limiter: RateLimiter,
+    pairing_codes: HashMap<String, Instant>,
 }
 
 impl HttpServer {
@@ -1030,6 +1035,7 @@ impl HttpServer {
             cached_default_effort: "medium".into(),
             start_instant: Instant::now(),
             rate_limiter,
+            pairing_codes: HashMap::new(),
         }
     }
 
@@ -1344,22 +1350,22 @@ impl HttpServer {
     }
 
     fn dispatch_http(&mut self, client_id: u64, req: ParsedHttpReq) {
+        let m = req.method.as_str();
+        let p = req.path.as_str();
+        let ka = req.keep_alive;
+        let is_pair_connect = m == "GET" && p.starts_with("/auth/connect/");
         let query_token = req
             .query
             .iter()
             .find(|(k, _)| k == "auth_token")
             .map(|(_, v)| v.as_str());
         let auth_hdr = req.headers.get("authorization").map(String::as_str);
-        if !self.cfg.auth.authorize(auth_hdr, query_token) {
+        if !is_pair_connect && !self.cfg.auth.authorize(auth_hdr, query_token) {
             let sfm = req.headers.get("sec-fetch-mode").map(String::as_str);
-            let resp = http_unauthorized(should_send_www_authenticate(sfm), req.keep_alive);
-            self.send_raw_http(client_id, &resp, req.keep_alive);
+            let resp = http_unauthorized(should_send_www_authenticate(sfm), ka);
+            self.send_raw_http(client_id, &resp, ka);
             return;
         }
-
-        let m = req.method.as_str();
-        let p = req.path.as_str();
-        let ka = req.keep_alive;
 
         let is_sse = m == "GET" && matches!(p, "/event" | "/global/event" | "/api/event");
         if !is_sse {
@@ -1374,9 +1380,19 @@ impl HttpServer {
                 return;
             }
         }
+        if is_pair_connect {
+            let code = p.strip_prefix("/auth/connect/").unwrap_or("");
+            let accept_html = req
+                .headers
+                .get("accept")
+                .is_some_and(|v| v.contains("text/html"));
+            self.handle_pair_connect(client_id, ka, code, accept_html);
+            return;
+        }
 
         // Route matching: v1 & v2
         match (m, p) {
+            ("POST", "/api/pair") => self.handle_pair_issue(client_id, ka),
             ("GET", "/global/health") | ("GET", "/api/health") => {
                 self.start_control_rpc(
                     client_id,
@@ -3200,6 +3216,109 @@ impl HttpServer {
             c.flush_tx();
         }
     }
+
+    fn handle_pair_issue(&mut self, client_id: u64, keep_alive: bool) {
+        if self.cfg.auth.issue_session().is_none() {
+            self.send_client_error(
+                client_id,
+                keep_alive,
+                400,
+                "pairing requires a configured server password",
+            );
+            return;
+        }
+        let now = Instant::now();
+        self.pairing_codes.retain(|_, exp| *exp > now);
+        if self.pairing_codes.len() >= 64 {
+            self.send_client_error(client_id, keep_alive, 503, "too many pending pairing codes");
+            return;
+        }
+        let Some(code) = random_pair_code() else {
+            self.send_client_error(
+                client_id,
+                keep_alive,
+                500,
+                "failed to generate pairing code",
+            );
+            return;
+        };
+        self.pairing_codes
+            .insert(code.clone(), now + Duration::from_secs(PAIRING_TTL_SECS));
+        #[derive(Serialize)]
+        struct PairResp {
+            code: String,
+            expires_in: u64,
+        }
+        self.send_json(
+            client_id,
+            200,
+            &PairResp {
+                code,
+                expires_in: PAIRING_TTL_SECS,
+            },
+            keep_alive,
+        );
+    }
+
+    fn handle_pair_connect(
+        &mut self,
+        client_id: u64,
+        keep_alive: bool,
+        code: &str,
+        accept_html: bool,
+    ) {
+        #[derive(Serialize)]
+        struct PairError<'a> {
+            #[serde(rename = "_tag")]
+            tag: &'static str,
+            message: &'a str,
+        }
+        let now = Instant::now();
+        self.pairing_codes.retain(|_, exp| *exp > now);
+        let code_ok = !code.is_empty()
+            && code.len() <= 128
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !code_ok || !self.pairing_codes.contains_key(code) {
+            self.send_json(
+                client_id,
+                401,
+                &PairError {
+                    tag: "UnauthorizedError",
+                    message: "Pairing link expired or already used",
+                },
+                keep_alive,
+            );
+            return;
+        }
+        if accept_html {
+            let conn = if keep_alive { "keep-alive" } else { "close" };
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: /#pair={code}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n"
+            );
+            self.send_raw_http(client_id, resp.as_bytes(), keep_alive);
+            return;
+        }
+        let Some(token) = self.cfg.auth.issue_session() else {
+            self.send_json(
+                client_id,
+                401,
+                &PairError {
+                    tag: "UnauthorizedError",
+                    message: "Pairing is disabled",
+                },
+                keep_alive,
+            );
+            return;
+        };
+        self.pairing_codes.remove(code);
+        #[derive(Serialize)]
+        struct TokenResp {
+            token: String,
+        }
+        self.send_json(client_id, 200, &TokenResp { token }, keep_alive);
+    }
 }
 
 #[derive(Serialize)]
@@ -3400,6 +3519,35 @@ fn http_too_many_requests(retry_after_s: u64, keep_alive: bool) -> Vec<u8> {
     out
 }
 
+const PAIRING_TTL_SECS: u64 = 300;
+
+fn random_pair_code() -> Option<String> {
+    let mut buf = [0u8; 16];
+    let mut off = 0usize;
+    while off < buf.len() {
+        // SAFETY: valid writable buffer slice passed to getrandom(2).
+        let n = unsafe {
+            libc::getrandom(
+                buf[off..].as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() - off,
+                0,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if n == 0 {
+            return None;
+        }
+        off += n as usize;
+    }
+    Some(base64_url_encode(&buf))
+}
+
 fn http_unauthorized(send_challenge: bool, keep_alive: bool) -> Vec<u8> {
     let body = br#"{"_tag":"UnauthorizedError","message":"Authentication required"}"#;
     let conn = if keep_alive { "keep-alive" } else { "close" };
@@ -3418,9 +3566,94 @@ fn http_unauthorized(send_challenge: bool, keep_alive: bool) -> Vec<u8> {
     out
 }
 
+#[derive(Deserialize)]
+struct PairIssueResp {
+    code: String,
+    expires_in: u64,
+}
+
+fn run_pair(cfg: &Config) -> Result<(), String> {
+    let Some(auth) = cfg.auth.basic_header() else {
+        return Err("pairing requires MCODE_HTTP_PASSWORD or MCODE_HTTP_PASSWORD_FILE".into());
+    };
+    let base = match std::env::var("MCODE_HTTP_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(url) => url,
+        None if cfg.bind.ip().is_unspecified() => {
+            return Err(
+                "MCODE_HTTP_URL is required with --pair when binding an unspecified address".into(),
+            );
+        }
+        None => format!("http://{}", cfg.bind),
+    };
+    let connect = if cfg.bind.ip().is_unspecified() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cfg.bind.port())
+    } else {
+        cfg.bind
+    };
+    let mut stream = TcpStream::connect_timeout(&connect, Duration::from_secs(5))
+        .map_err(|e| format!("connect {}: {e}", cfg.bind))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| format!("read timeout: {e}"))?;
+    let host = cfg.bind.to_string();
+    let req = format!(
+        "POST /api/pair HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write POST /api/pair: {e}"))?;
+    stream.flush().map_err(|e| format!("flush: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read /api/pair: {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "invalid HTTP response from /api/pair".to_string())?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return Err(format!(
+            "POST /api/pair failed: HTTP {status}: {}",
+            body.trim()
+        ));
+    }
+    let parsed: PairIssueResp =
+        serde_json::from_str(body).map_err(|e| format!("invalid /api/pair JSON: {e}"))?;
+    let link = format!("{base}/auth/connect/{}", parsed.code);
+    println!(
+        "Link de emparejamiento (un solo uso, caduca en {} s):",
+        parsed.expires_in
+    );
+    println!("{link}");
+    match qrcode::QrCode::new(link.as_bytes()) {
+        Ok(qr) => {
+            let rendered = qr
+                .render::<qrcode::render::unicode::Dense1x2>()
+                .quiet_zone(true)
+                .build();
+            println!("{rendered}");
+        }
+        Err(e) => eprintln!("No se pudo renderizar el QR: {e}"),
+    }
+    Ok(())
+}
+
 fn run_main() -> Result<(), String> {
     install_signal_handlers();
     let mut cfg = load_config()?;
+    if cfg.pair_only {
+        return run_pair(&cfg);
+    }
     ensure_sessions_dir(&cfg.sessions_dir);
     ensure_private_dir(&cfg.media_dir);
     let listener = TcpListener::bind(cfg.bind).map_err(|e| format!("bind {}: {e}", cfg.bind))?;

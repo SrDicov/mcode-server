@@ -314,3 +314,8 @@ User chose to implement all four serious reservations instead of only documentin
   párrafos como mensajes separados). Añadido evento opcional `turn.reset` en
   `mcd/1` (documentado en `MCD_SCHEMA.md`, ignorado por clientes antiguos) y
   loopback `telegram_thinking_temp_reset_and_segmented_final`.
+- `mcode-http` pairing oficial: `POST /api/pair` (código aleatorio 16 B, TTL
+  300 s, un solo uso) + `GET /auth/connect/:code` (token de sesión HMAC-SHA256
+  con formato OpenCode, aceptado como password Basic), `--pair` imprime link +
+  QR de terminal con `qrcode`; verificado en vivo con el servicio runit y test
+  e2e de pairing.

@@ -173,13 +173,25 @@ mcd/1 bridge without MTProto for loopback tests.
 ## HTTP / OpenCode API adapter
 
 Exposes both OpenCode API generations (`v1` root routes and `v2` `/api/*` routes)
-over plain HTTP/SSE for `opencode-mobile` and `opencode --server <url>`:
+over plain HTTP/SSE for `opencode-mobile`, the official OpenCode app, and
+`opencode --server <url>`:
 
 ```sh
 export MCODE_HTTP_PASSWORD=...   # optional on 127.0.0.1; mandatory on non-loopback binds
 # optional: MCODE_HTTP_RATE_LIMIT (default 60 req/min per peer IP; SSE /api/event exempt)
 cargo run -p mcode-http -- --bind 127.0.0.1:4096 --sock /tmp/mcode.sock --workdir "$PWD"
 ```
+
+Pairing for the official app (QR / one-time link; 300 s single-use):
+
+```sh
+MCODE_HTTP_BIND=100.125.0.87:4096 MCODE_HTTP_PASSWORD_FILE=~/.config/mcode/http.pass \
+  mcode-http --pair
+```
+
+It prints `http://<host>:<port>/auth/connect/<code>` plus a terminal QR; the
+paired token is accepted as `opencode:<token>` Basic auth until the password
+changes. Set `MCODE_HTTP_URL` to override the base URL in the link.
 
 Reads `<state_dir>/sessions/*/events.wal` and `<state_dir>/media/*.bin` under Landlock
 read-only (`sessions/` and `media/` only, never `<state_dir>/auth`) + seccomp no-exec;

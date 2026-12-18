@@ -110,9 +110,10 @@ SVDIR="$HOME/.local/share/mcode/service" sv restart mcode-daemon mcode-http
   aarch64 con zig 0.13.0), gate ELF y smoke qemu aarch64. Ver estado en
   `gh run list` / `https://github.com/SrDicov/mcode-server/actions`.
 - Run 50407817268 falló solo en "aarch64 qemu smoke": Ubuntu 26.04 ya no
-  instala `qemu-user-static` (paquete virtual); el workflow ahora instala
-  `qemu-user-binfmt`/`qemu-user` como fallback y verifica el binario.
-  Pendiente de re-push para confirmar CI verde.
+  instala `qemu-user-static` (paquete virtual). Corregido en `3a965e1`
+  (fallback `qemu-user-binfmt`/`qemu-user` + comprobación del binario).
+- Run 50409923510 (commit `f8da8f8`) **verde**: jobs `test`, musl x86_64,
+  musl aarch64, gate ELF y smoke qemu aarch64 en éxito.
 - Smoke aarch64 local: zig 0.13.0 descargado de `ziglang.org` con sha256
   `d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea`
   verificado; cross-build nightly `build-std` + `./scripts/smoke_aarch64.sh`

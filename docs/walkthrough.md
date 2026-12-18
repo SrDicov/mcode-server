@@ -542,4 +542,11 @@ Pendiente: autorización de commit; P2-A/P3 no autorizados aún.
   responde 501 también en v1. No aplicados (fuera de alcance): estado
   `startup_errors` como mapa estructurado y refresco `try_wait()` de hijo
   muerto en reposo (el estado se corrige en la siguiente llamada).
-- Pendiente: autorización de commit por bloque y re-push del fix CI.
+- Commits autorizados: `3a965e1` (Bloque A: CI fix + deploy-state) y
+  `f8da8f8` (Bloque B: mcp.list + shell 501) pusheados a
+  `origin/feat/adapters-telegram-whatsapp`.
+- CI run **50409923510 verde**: `test`, musl x86_64, musl aarch64, gate ELF y
+  aarch64 qemu smoke OK.
+- Siguiente paso manual del usuario: probar OpenCode Mobile en el teléfono con
+  `http://100.125.0.87:4096`, usuario `opencode` y password de
+  `~/.config/mcode/http.pass`.

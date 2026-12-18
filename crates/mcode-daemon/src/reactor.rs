@@ -24,11 +24,11 @@ use mcode_core::mcd::{
     parse_turn_send, write_audit_tail_result, write_error, write_health_result, write_hello_result,
     write_logs_tail_result, write_media_fetch_result, write_media_ingest_result_text,
     write_metrics_snapshot_result, write_model_list_result, write_model_state_result,
-    write_permissions_prompt, write_session_fork_result, write_session_list_result,
-    write_session_messages_result, write_session_open_result, write_session_queue_list_result,
-    write_session_removed_result, write_session_renamed_result, write_session_undo_to_result,
-    write_session_wal_action_result, write_turn_accepted_result, write_turn_cancel_result,
-    write_turn_delta, write_turn_done, write_turn_reset,
+    write_permissions_prompt, write_session_closed_result, write_session_fork_result,
+    write_session_list_result, write_session_messages_result, write_session_open_result,
+    write_session_queue_list_result, write_session_removed_result, write_session_renamed_result,
+    write_session_undo_to_result, write_session_wal_action_result, write_turn_accepted_result,
+    write_turn_cancel_result, write_turn_delta, write_turn_done, write_turn_reset,
 };
 use mcode_core::model_caps::supports_mime;
 use mcode_core::slot::{FdEntry, FdKind, SessionState};
@@ -975,6 +975,7 @@ impl DaemonReactor {
             }
             Method::SessionList => self.handle_session_list(req_id, out),
             Method::SessionRemove => self.handle_session_remove(req_id, env.params_raw, out),
+            Method::SessionClose => self.handle_session_close(req_id, env.params_raw, out),
             Method::SessionRename => self.handle_session_rename(req_id, env.params_raw, out),
             Method::SessionCompact | Method::SessionUndo | Method::SessionClear => {
                 self.handle_session_wal_op(req_id, env.method, env.params_raw, out)
@@ -1796,6 +1797,21 @@ impl DaemonReactor {
         let (removed, target_name) = self.sessions.remove(sel.session_id, name)?;
         write_session_removed_result(out, req_id, removed, &target_name)
             .map_err(|c| Error::Mcd(c, "session.remove overflow".into()))
+    }
+
+    fn handle_session_close(
+        &mut self,
+        req_id: u64,
+        params_raw: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let sel = parse_session_selector(params_raw)
+            .map_err(|c| Error::Mcd(c, "invalid session.close params".into()))?;
+        let mut name_buf = [0u8; 256];
+        let name = resolve_opt_name(sel.name, &mut name_buf)?;
+        let (closed, target_name) = self.sessions.close(sel.session_id, name)?;
+        write_session_closed_result(out, req_id, closed, &target_name)
+            .map_err(|c| Error::Mcd(c, "session.close overflow".into()))
     }
 
     fn handle_session_rename(
@@ -2941,6 +2957,102 @@ mod tests {
         let _ = unsafe { libc::write(sig_w.as_raw_fd(), (&raw const byte).cast(), 1) };
         drop(sig_w);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn e2e_session_close_unloads_without_deleting_wal() {
+        fn rpc(
+            writer: &mut UnixStream,
+            reader: &mut io::BufReader<UnixStream>,
+            id: u64,
+            method: &str,
+            params: &str,
+        ) -> serde_json::Value {
+            writeln!(
+                writer,
+                "{{\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}"
+            )
+            .unwrap();
+            loop {
+                let mut line = String::new();
+                assert!(
+                    reader.read_line(&mut line).unwrap() > 0,
+                    "EOF before id {id}"
+                );
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
+                    return v;
+                }
+            }
+        }
+
+        // No provider is contacted: open/close only touch disk and memory.
+        let (sock_path, sig_w, daemon) = spawn_daemon_with_mock("close", "http://127.0.0.1:1");
+        let client = UnixStream::connect(&sock_path).unwrap();
+        let mut reader = io::BufReader::new(client.try_clone().unwrap());
+        let mut writer = client;
+
+        let open = rpc(
+            &mut writer,
+            &mut reader,
+            1,
+            "session.open",
+            r#"{"name":"closer"}"#,
+        );
+        assert_eq!(open["result"]["name"], "closer");
+
+        let closed = rpc(
+            &mut writer,
+            &mut reader,
+            2,
+            "session.close",
+            r#"{"name":"closer"}"#,
+        );
+        assert_eq!(closed["result"]["closed"], true);
+        assert_eq!(closed["result"]["name"], "closer");
+
+        // Unloaded from memory but its WAL stays on disk: session.list still
+        // reports it as inactive with session_id 0.
+        let list = rpc(&mut writer, &mut reader, 3, "session.list", "{}");
+        let row = list["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "closer")
+            .expect("closed session must remain on disk");
+        assert_eq!(row["active"], false);
+        assert_eq!(row["session_id"], 0);
+
+        // Unknown name is idempotent; unknown session_id fails E_NOT_FOUND.
+        let again = rpc(
+            &mut writer,
+            &mut reader,
+            4,
+            "session.close",
+            r#"{"name":"closer"}"#,
+        );
+        assert_eq!(again["result"]["closed"], false);
+        let missing = rpc(
+            &mut writer,
+            &mut reader,
+            5,
+            "session.close",
+            r#"{"session_id":9999}"#,
+        );
+        assert_eq!(missing["error"]["code"], "E_NOT_FOUND");
+
+        // The unloaded session reopens from its preserved WAL.
+        let reopen = rpc(
+            &mut writer,
+            &mut reader,
+            6,
+            "session.open",
+            r#"{"name":"closer"}"#,
+        );
+        assert_eq!(reopen["result"]["name"], "closer");
+
+        drop(writer);
+        shutdown_daemon(sig_w, daemon);
     }
 
     #[test]

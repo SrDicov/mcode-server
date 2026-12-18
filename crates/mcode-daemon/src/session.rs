@@ -840,6 +840,51 @@ impl SessionManager {
         Ok((true, target.to_string()))
     }
 
+    /// Unloads an open session from memory without deleting its WAL directory.
+    pub fn close(&mut self, session_id: Option<u64>, name: Option<&str>) -> Result<(bool, String)> {
+        if let Some(id) = session_id {
+            let Some(pos) = self.sessions.iter().position(|s| s.session_id == id) else {
+                return Err(Error::Mcd(
+                    ErrorCode::NotFound,
+                    format!("unknown session_id {id}"),
+                ));
+            };
+            if self.sessions[pos].active_turn_id.is_some() {
+                return Err(Error::Mcd(
+                    ErrorCode::Busy,
+                    "cannot close session with an active turn".to_string(),
+                ));
+            }
+            let s = self.sessions.remove(pos);
+            self.slab.free(s.slot_idx);
+            return Ok((true, s.name));
+        }
+        let target = name.ok_or_else(|| {
+            Error::Mcd(
+                ErrorCode::BadRequest,
+                "missing session name or session_id".into(),
+            )
+        })?;
+        if !is_valid_session_name(target) {
+            return Err(Error::Mcd(
+                ErrorCode::BadRequest,
+                format!("invalid session name {target:?}"),
+            ));
+        }
+        if let Some(pos) = self.sessions.iter().position(|s| s.name == target) {
+            if self.sessions[pos].active_turn_id.is_some() {
+                return Err(Error::Mcd(
+                    ErrorCode::Busy,
+                    "cannot close session with an active turn".to_string(),
+                ));
+            }
+            let s = self.sessions.remove(pos);
+            self.slab.free(s.slot_idx);
+            return Ok((true, s.name));
+        }
+        Ok((false, target.to_string()))
+    }
+
     /// Renames a session directory and updates in-memory state + `WalWriter` path.
     pub fn rename(
         &mut self,
@@ -1043,6 +1088,43 @@ mod tests {
         assert_eq!(mgr2.sessions[idx2].messages.len(), 2);
         assert_eq!(mgr2.sessions[idx2].messages[1].content, "world");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_unloads_without_deleting_wal_and_rejects_active_turn() {
+        let root = temp_state_dir("close");
+        let mut mgr = SessionManager::new(
+            root.clone(),
+            DEFAULT_MODEL.to_string(),
+            DEFAULT_EFFORT.to_string(),
+        );
+        let idx = mgr.open_or_create("closer", false).unwrap();
+        let dir = mgr.sessions[idx].dir.clone();
+        assert!(dir.exists());
+
+        // An active turn fails closed with E_BUSY and keeps the session open.
+        mgr.sessions[idx].active_turn_id = Some(1);
+        let err = mgr.close(None, Some("closer")).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Busy);
+        assert!(mgr.sessions.iter().any(|s| s.name == "closer"));
+        mgr.sessions[idx].active_turn_id = None;
+
+        // Closing unloads from memory but preserves the WAL directory on disk.
+        assert_eq!(
+            mgr.close(None, Some("closer")).unwrap(),
+            (true, "closer".to_string())
+        );
+        assert!(mgr.sessions.iter().all(|s| s.name != "closer"));
+        assert!(dir.exists());
+
+        // Unknown names are idempotent (closed:false); the session reopens.
+        assert_eq!(
+            mgr.close(None, Some("ghost")).unwrap(),
+            (false, "ghost".to_string())
+        );
+        let idx2 = mgr.open_or_create("closer", false).unwrap();
+        assert_eq!(mgr.sessions[idx2].name, "closer");
         let _ = fs::remove_dir_all(&root);
     }
 

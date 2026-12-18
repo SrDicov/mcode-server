@@ -16,7 +16,8 @@ Start with `README.md` (build/run/deploy). Deep docs: `docs/walkthrough.md`
 - `crates/mcode-daemon` — epoll + sans-IO TLS daemon (`main` entrypoint, `reactor` loop).
 - `crates/mcode-cli` — stdio `mcd/1` client plus Clarkode WAL migrator.
 - `crates/mcode-tg` — out-of-process Telegram adapter (`mcd/1` client, MarkdownV2, pacing, callbacks).
-- `crates/mcode-http` — out-of-process OpenCode (`v1` + `v2`) HTTP/SSE adapter (`poll(2)` reactor, read-only WAL).
+- `crates/mcode-http` — out-of-process OpenCode (`v1` + `v2`) HTTP/SSE adapter (`poll(2)` reactor, read-only WAL; persistent OpenCode titles in `<state_dir>/titles/`).
+- `crates/mcode-acp` — out-of-process ACP (Agent Client Protocol v1) stdio JSON-RPC server over `mcd/1`.
 - `tear-mbt` — separate crate with its own `[workspace]`, **not** a root member.
 
 ## Gates (run before calling work done)
@@ -35,9 +36,10 @@ The two cross-target checks are the real `no_std` gate; both targets are
 installed. `cargo test --workspace` does **not** run `tear-mbt`.
 
 Single test: `cargo test -p mcode-daemon <filter>` (also `-p mcode-core`,
-`-p mcode-tg`, `-p mcode-http`). `mcode-daemon`, `mcode-shot`, `mcode-tg`, and
-`mcode-http` are binaries with tests inside `src/main.rs` (`mcode-http` also has
-`tests/http.rs`); `--lib` does not exist for them.
+`-p mcode-tg`, `-p mcode-http`, `-p mcode-acp`). `mcode-daemon`, `mcode-shot`,
+`mcode-tg`, and `mcode-http` are binaries with tests inside `src/main.rs`
+(`mcode-http` also has `tests/http.rs`); `mcode-acp` has `tests/acp.rs`; `--lib`
+does not exist for them.
 
 Scripts are POSIX `sh`/`bash`: `shellcheck scripts/*.sh` and `bash -n` before
 changing them. CI runs these gates plus `tear-mbt`, the musl build, and the
@@ -49,7 +51,7 @@ casually.
 Drives real binaries against a loopback mock OpenAI server; no network, no TTY.
 
 ```sh
-cargo build -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http
+cargo build -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http -p mcode-acp
 cargo run --manifest-path tear-mbt/Cargo.toml   # prints TEAR_MBT_PASS
 ```
 
@@ -70,7 +72,7 @@ AR_aarch64_unknown_linux_musl="zig ar" \
 RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort" \
 cargo +nightly -Zunstable-options -Z build-std=std,panic_abort \
   build --release --target aarch64-unknown-linux-musl \
-  -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot -p mcode-http
+  -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot -p mcode-http -p mcode-acp
 ./scripts/smoke_aarch64.sh   # qemu-user; prints AARCH64_QEMU_PASS
 ```
 
@@ -97,7 +99,7 @@ Requires `python3`, `setarch`, and the `x86_64-unknown-linux-musl` target.
 Gate defaults (env-overridable): cold USS `1228 KiB` (1.2 MiB), warm loopback RSS
 `1740 KiB`, warm real-TLS RSS (`api.deepseek.com` POST without key → 401)
 `1689 KiB` (1.65 MiB), active-session ΔUSS `240 KiB`, `tg_idle` USS `8192 KiB`,
-`http_idle` USS `8192 KiB`, ELF `1887436 B`. ASLR is disabled by
+`http_idle` USS `8192 KiB`, `acp_idle` USS `8192 KiB`, ELF `1887436 B`. ASLR is disabled by
 default for determinism (`MCODE_ASLR=1` samples ASLR on). Never run a second
 `mcode-daemon` concurrently during measurement — shared clean ELF pages depress
 USS. Ceilings are met with nightly `build-std` + `panic=immediate-abort`; a
@@ -156,6 +158,12 @@ prints `CGROUP_DELEGATED_PASS`.
   touch `~/.mcode` or `XDG_RUNTIME_DIR`.
 - State dir is `~/.mcode/` (`MCODE_STATE_DIR`), isolated from `~/.clarkode/`
   (`CLARKODE_STATE_DIR` is only the migrator source).
+- ACP adapter: `mcode-acp` (stdio JSON-RPC NDJSON, `protocolVersion = 1`). Socket
+  from `MCODE_SOCK`, else `/run/mcode/control.sock`, `XDG_RUNTIME_DIR/mcode/control.sock`,
+  `/tmp/mcode-<uid>/control.sock`. ACP `sessionId` is the `mcd/1` session name
+  (`[A-Za-z0-9._-]`, `acp-<pid>-<n>` on `session/new`). `cwd` is validated as an
+  absolute path but tools stay confined to the daemon's global `--workdir`;
+  non-empty `mcpServers`/`additionalDirectories` are rejected (`-32602`).
 - Providers are declared in `config.json` `providers[]` (`id`, `name`,
   `base_url`, `api_key`/`api_key_env`, `models[]` with optional
   `context`/`output`/`vision`); `default_provider` picks the default model. There

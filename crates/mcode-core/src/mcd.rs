@@ -73,6 +73,7 @@ pub enum Method {
     SessionList,
     SessionCreate,
     SessionRemove,
+    SessionClose,
     SessionRename,
     SessionCompact,
     SessionUndo,
@@ -109,6 +110,7 @@ impl Method {
             Method::SessionList => "session.list",
             Method::SessionCreate => "session.create",
             Method::SessionRemove => "session.remove",
+            Method::SessionClose => "session.close",
             Method::SessionRename => "session.rename",
             Method::SessionCompact => "session.compact",
             Method::SessionUndo => "session.undo",
@@ -145,6 +147,7 @@ impl Method {
             "session.list" => Some(Method::SessionList),
             "session.create" => Some(Method::SessionCreate),
             "session.remove" => Some(Method::SessionRemove),
+            "session.close" => Some(Method::SessionClose),
             "session.rename" => Some(Method::SessionRename),
             "session.compact" => Some(Method::SessionCompact),
             "session.undo" => Some(Method::SessionUndo),
@@ -1254,6 +1257,26 @@ pub fn write_session_removed_result(
     Ok(w.len())
 }
 
+/// Writes `session.close` result line (unloads from memory without deleting WAL).
+pub fn write_session_closed_result(
+    out: &mut [u8],
+    id: u64,
+    closed: bool,
+    name: &str,
+) -> Result<usize, ErrorCode> {
+    let mut w = FixedBuf::new(out);
+    (|| -> Result<(), JsonError> {
+        w.write_bytes(b"{\"id\":")?;
+        w.write_u64(id)?;
+        w.write_bytes(b",\"result\":{\"closed\":")?;
+        w.write_bool(closed)?;
+        w.write_bytes(b",\"name\":")?;
+        w.write_json_str(name)?;
+        w.write_bytes(b"}}\n")
+    })()?;
+    Ok(w.len())
+}
+
 /// Writes `session.rename` result line.
 pub fn write_session_renamed_result(
     out: &mut [u8],
@@ -1841,6 +1864,21 @@ mod tests {
         assert_eq!(parsed["result"]["proto"], "mcd/1");
         assert_eq!(parsed["result"]["yolo"], true);
         assert_eq!(parsed["result"]["caps_negotiated"]["size_unit"], "utf16");
+    }
+
+    #[test]
+    fn session_close_method_and_result_roundtrip() {
+        let env =
+            parse_request_line(br#"{"id":9,"method":"session.close","params":{"name":"alpha"}}"#)
+                .unwrap();
+        assert_eq!(env.method, Method::SessionClose);
+        let sel = parse_session_selector(env.params_raw).unwrap();
+        assert_eq!(sel.name.unwrap().as_unescaped_str(), Some("alpha"));
+        let mut out = [0u8; 128];
+        let n = write_session_closed_result(&mut out, 9, true, "alpha").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out[..n]).unwrap();
+        assert_eq!(v["result"]["closed"], true);
+        assert_eq!(v["result"]["name"], "alpha");
     }
 
     #[test]

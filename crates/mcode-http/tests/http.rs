@@ -1266,6 +1266,22 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     let _guard2 = ChildGuard(http_child2);
     wait_for_http_ready(port2, &basic_hdr);
 
+    // Title persisted on disk across restart (sidecar under state_dir/titles).
+    assert_eq!(
+        fs::read_to_string(state_dir.join("titles").join("Mobile-Session.title")).unwrap(),
+        "Renamed Session"
+    );
+    let (s, _, b) = http_call(
+        port2,
+        "GET",
+        &format!("/api/session/{ses_id}"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    let renamed_after: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(renamed_after["data"]["title"], "Renamed Session");
+
     let (s, _, b) = http_call(
         port2,
         "GET",

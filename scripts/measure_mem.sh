@@ -8,6 +8,7 @@ DAEMON="target/x86_64-unknown-linux-musl/release/mcode-daemon"
 CLI="target/x86_64-unknown-linux-musl/release/mcode-cli"
 TG="target/x86_64-unknown-linux-musl/release/mcode-tg"
 HTTP="target/x86_64-unknown-linux-musl/release/mcode-http"
+ACP="target/x86_64-unknown-linux-musl/release/mcode-acp"
 WA="target/x86_64-unknown-linux-musl/release/mcode-wa"
 WAC="target/x86_64-unknown-linux-musl/release/mcode-wa-cloud"
 TGU="target/x86_64-unknown-linux-musl/release/mcode-tg-user"
@@ -18,13 +19,14 @@ if [ "${MCODE_SKIP_BUILD:-0}" != "1" ]; then
   # ELF / ~360 KiB USS); switch back to stable once stable exposes panic=immediate-abort.
   RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort" \
     cargo +nightly -Zunstable-options -Z build-std=std,panic_abort \
-    build --release --target x86_64-unknown-linux-musl -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http -p mcode-wa -p mcode-wa-cloud -p mcode-tg-user
+    build --release --target x86_64-unknown-linux-musl -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http -p mcode-acp -p mcode-wa -p mcode-wa-cloud -p mcode-tg-user
 fi
 
 DAEMON_BYTES=$(stat -c%s "$DAEMON")
 CLI_BYTES=$(stat -c%s "$CLI")
 TG_BYTES=$(stat -c%s "$TG")
 HTTP_BYTES=$(stat -c%s "$HTTP")
+ACP_BYTES=$(stat -c%s "$ACP")
 WA_BYTES=$(stat -c%s "$WA")
 WAC_BYTES=$(stat -c%s "$WAC")
 TGU_BYTES=$(stat -c%s "$TGU")
@@ -32,6 +34,7 @@ echo "daemon_elf_bytes=$DAEMON_BYTES"
 echo "cli_elf_bytes=$CLI_BYTES"
 echo "tg_elf_bytes=$TG_BYTES"
 echo "http_elf_bytes=$HTTP_BYTES"
+echo "acp_elf_bytes=$ACP_BYTES"
 echo "wa_elf_bytes=$WA_BYTES"
 echo "wa_cloud_elf_bytes=$WAC_BYTES"
 echo "tg_user_elf_bytes=$TGU_BYTES"
@@ -51,6 +54,7 @@ MOCK_PID=""
 DPID=""
 TGPID=""
 HTTPPID=""
+ACPPID=""
 WAPID=""
 WACPID=""
 TGUPID=""
@@ -64,6 +68,10 @@ cleanup() {
   if [ -n "$HTTPPID" ] && kill -0 "$HTTPPID" 2>/dev/null; then
     kill -TERM "$HTTPPID" 2>/dev/null || true
     wait "$HTTPPID" 2>/dev/null || true
+  fi
+  if [ -n "$ACPPID" ] && kill -0 "$ACPPID" 2>/dev/null; then
+    kill -TERM "$ACPPID" 2>/dev/null || true
+    wait "$ACPPID" 2>/dev/null || true
   fi
   if [ -n "$TGPID" ] && kill -0 "$TGPID" 2>/dev/null; then
     kill -TERM "$TGPID" 2>/dev/null || true
@@ -179,6 +187,21 @@ kill -TERM "$HTTPPID" 2>/dev/null || true
 wait "$HTTPPID" 2>/dev/null || true
 HTTPPID=""
 
+echo "=== 2c2. mcode-acp idle (open stdio fifo, unreachable daemon socket) ==="
+mkfifo "$TMP/acp.in"
+exec 7<>"$TMP/acp.in"
+env MCODE_SOCK="$TMP/no-daemon.sock" \
+  MCODE_WORKDIR="$TMP" \
+  "${RUNNER[@]}" "$ACP" <"$TMP/acp.in" >/dev/null 2>"$TMP/acp.log" &
+ACPPID=$!
+sleep 0.3
+ACP_MEM=$(read_smaps "$ACPPID")
+echo "acp_idle: $ACP_MEM"
+kill -TERM "$ACPPID" 2>/dev/null || true
+wait "$ACPPID" 2>/dev/null || true
+ACPPID=""
+exec 7>&-
+
 echo "=== 2d. mcode-wa idle (mock-stdio, no QR network) ==="
 mkfifo "$TMP/wa.in"
 exec 9<>"$TMP/wa.in"
@@ -273,6 +296,7 @@ WARM_RSS=$(extract_kv "$WARM" rss_kb)
 REAL_RSS=$(extract_kv "$REAL_MEM" rss_kb)
 TG_USS=$(extract_kv "$TG_MEM" uss_kb)
 HTTP_USS=$(extract_kv "$HTTP_MEM" uss_kb)
+ACP_USS=$(extract_kv "$ACP_MEM" uss_kb)
 WA_USS=$(extract_kv "$WA_MEM" uss_kb)
 WAC_USS=$(extract_kv "$WAC_MEM" uss_kb)
 TGU_USS=$(extract_kv "$TGU_MEM" uss_kb)
@@ -285,6 +309,7 @@ GATE_DELTA_USS="${MCODE_GATE_ACTIVE_DELTA_USS_KB:-240}"
 GATE_ELF_BYTES="${MCODE_GATE_ELF_BYTES:-1887436}"
 GATE_TG_USS="${MCODE_GATE_TG_USS_KB:-8192}"
 GATE_HTTP_USS="${MCODE_GATE_HTTP_USS_KB:-8192}"
+GATE_ACP_USS="${MCODE_GATE_ACP_USS_KB:-8192}"
 GATE_WA_USS="${MCODE_GATE_WA_USS_KB:-32768}"
 GATE_WAC_USS="${MCODE_GATE_WAC_USS_KB:-8192}"
 GATE_TGU_USS="${MCODE_GATE_TGU_USS_KB:-16384}"
@@ -297,6 +322,7 @@ GATE_WARM_REAL_RSS="${MCODE_GATE_WARM_REAL_TLS_RSS_KB:-1689}"
 [ "$DELTA_USS" -le "$GATE_DELTA_USS" ] || fail_gate "active_delta_uss_kb $DELTA_USS > $GATE_DELTA_USS"
 [ "$TG_USS" -le "$GATE_TG_USS" ] || fail_gate "tg_idle uss_kb $TG_USS > $GATE_TG_USS"
 [ "$HTTP_USS" -le "$GATE_HTTP_USS" ] || fail_gate "http_idle uss_kb $HTTP_USS > $GATE_HTTP_USS"
+[ "$ACP_USS" -le "$GATE_ACP_USS" ] || fail_gate "acp_idle uss_kb $ACP_USS > $GATE_ACP_USS"
 [ "$WA_USS" -le "$GATE_WA_USS" ] || fail_gate "wa_idle uss_kb $WA_USS > $GATE_WA_USS"
 [ "$WAC_USS" -le "$GATE_WAC_USS" ] || fail_gate "wa_cloud_idle uss_kb $WAC_USS > $GATE_WAC_USS"
 [ "$TGU_USS" -le "$GATE_TGU_USS" ] || fail_gate "tg_user_idle uss_kb $TGU_USS > $GATE_TGU_USS"

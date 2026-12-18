@@ -117,7 +117,7 @@ Al auditar [`MCD_SCHEMA.md`](../crates/mcode-core/MCD_SCHEMA.md), `crates/mcode-
 1. **Superficie de rutas dual (`B1`):** soportar simultáneamente el subconjunto chat/permisos en **v2 (`/api/*`)** (`GET /api/info`, `GET /api/event`, `GET /api/location`, `GET /api/project`, `GET /api/provider`, `GET /api/model`, `GET /api/config`, `GET /api/session`, `POST /api/session`, `GET/PATCH/DELETE /api/session/:id`, `POST /api/session/:id/agent`, `POST /api/session/:id/model`, `GET /api/session/:id/inbox`, `GET /api/session/:id/diff`, `POST /api/session/:id/prompt`, `POST /api/session/:id/interrupt`, `GET /api/session/:id/message`, `GET /api/session/:id/message/:messageID`, `GET /api/session/:id/permission`, `POST /api/session/:id/permission/:requestID/reply`) y **aliases v1 (`/...`)** (`GET /global/health`, `GET /api/health`, `GET /event`, `GET /global/event`, `GET /project`, `GET /project/current`, `GET /path`, `GET /provider`, `GET /config/providers`, `GET/POST /session`, `GET/PATCH/DELETE /session/:id`, `GET/POST /session/:id/message`, `POST /session/:id/prompt_async`, `POST /session/:id/abort`, `POST /session/:id/permissions/:permissionID`).
 2. **Web UI assets:** **no** servidos desde `mcode-http` en el MVP; proxy inverso externo si se requiere Rune Web.
 3. **Auth y transporte (`C1`):** HTTP plano (TLS vía Tailscale / túnel SSH / reverse proxy externo). Basic Auth (`MCODE_HTTP_PASSWORD` o `MCODE_HTTP_PASSWORD_FILE` `0600` regular file, usuario `MCODE_HTTP_USERNAME` `"opencode"` por defecto, también `?auth_token=<base64>`) con hash SHA-256 comparado en tiempo constante; **fail-closed** al arrancar si el bind no es loopback (`127.0.0.1` / `::1`) y falta contraseña. Respuestas `401` incluyen `WWW-Authenticate: Basic realm="Secure Area"` solo cuando `Sec-Fetch-Mode` falta o es `"navigate"`. Pairing: `POST /api/pair` (autenticado, códigos de 16 bytes aleatorios, TTL 300 s, un solo uso, máx. 64 pendientes) y `GET /auth/connect/:code` (sin auth; JSON `{ token }` para apps, redirect `/#pair=<code>` para navegador); el token es `<expiry>.<hmac-sha256>` derivado de la contraseña con el mismo formato que OpenCode y se acepta como password Basic mientras no cambie la contraseña. `mcode-http --pair` consulta el servidor en marcha e imprime link + QR de terminal.
-4. **Confinamiento y memoria:** binario separado `mcode-http` en `Cargo.toml`, sin `tokio`/`hyper`/`reqwest`/`serde_json::Value` en ruta caliente, auto-confinamiento `Landlock` (RO solo a `MCODE_STATE_DIR/sessions/` y `MCODE_STATE_DIR/media/`, lectura mínima runtime, sin acceso a `auth`) + `seccomp` no-exec tras enlazar socket TCP/Unix, techo `≤ 8 MiB USS`.
+4. **Confinamiento y memoria:** binario separado `mcode-http` en `Cargo.toml`, sin `tokio`/`hyper`/`reqwest`/`serde_json::Value` en ruta caliente, auto-confinamiento `Landlock` (RO solo a `MCODE_STATE_DIR/sessions/` y `MCODE_STATE_DIR/media/`, RW solo al directorio privado `MCODE_STATE_DIR/titles/` para títulos OpenCode, lectura mínima runtime, sin acceso a `auth`) + `seccomp` no-exec tras enlazar socket TCP/Unix, techo `≤ 8 MiB USS`.
 
 ## 5. Adjuntos (imágenes, PDF y audio) de punta a punta
 
@@ -165,6 +165,14 @@ lo desactiva) es el fallback para ids desconocidos.
   `fs::canonicalize` y debe quedar contenido en el `--workdir` (escapar o
   symlink fuera → 404). Límite aceptado: OpenCode permite `path` fuera del
   location; aquí se falla cerrado por la frontera Landlock del adapter.
+- **Título de sesión** (`PATCH /api/session/:id`, `POST /api/session/:id/command`
+  con `{"name":"rename"}`, título inicial de `POST /api/session` y `fork`): se
+  persiste en `<state_dir>/titles/<name>.title` (fichero `0600`, escritura atómica
+  `tmp + fsync + rename`, máximo 4096 B → `400` si excede; error de escritura →
+  `500` en `PATCH`/`rename`). Se carga al arrancar, así que el título sobrevive
+  reinicios sin renombrar la sesión en `mcd/1`, manteniendo estable el ID externo
+  `ses_<name>`. `DELETE /api/session/:id` borra el sidecar. No se usa
+  `session.rename` de `mcd/1` porque cambia el nombre y por tanto el ID.
 - `GET /api/session/:id` tras `DELETE /api/session/:id` (204) devuelve **404**: el
   GET comprueba la existencia en disco antes de `session.open`, porque el daemon
   recrea la sesión al abrirla por nombre (`SessionManager::resolve_idx` →

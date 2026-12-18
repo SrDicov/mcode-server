@@ -20,6 +20,7 @@ size-first, `panic = "abort"`, stripped.
 | `mcode-wa-cloud` | out-of-process WhatsApp Cloud API webhook adapter (HMAC-SHA256, Graph API) |
 | `mcode-tg-user` | out-of-process Telegram userbot adapter (MTProto via `grammers`, text baseline) |
 | `mcode-http` | out-of-process OpenCode (`v1` + `v2`) HTTP/SSE adapter |
+| `mcode-acp` | out-of-process ACP (Agent Client Protocol v1) stdio JSON-RPC server over `mcd/1` |
 | `mcode-shot` | screenshot helper (`grim`/`scrot`), memfd/`SCM_RIGHTS` delivery, cgroup cap |
 | `tear-mbt` | out-of-process model-behavior test (own `[workspace]`, not a root member) |
 
@@ -217,6 +218,21 @@ read-only (`sessions/` and `media/` only, never `<state_dir>/auth`) + seccomp no
 prompt attachments (`files` data URLs, max 8 × 16 MiB) are forwarded to the daemon as
 sealed memfds. TLS belongs on Tailscale, SSH tunnel, or reverse proxy. Full endpoint
 table and caveats: `docs/opencode-compat.md`.
+
+## ACP adapter (`mcode-acp`)
+
+`mcode-acp` is an out-of-process Agent Client Protocol v1 server (NDJSON
+JSON-RPC on stdin/stdout) bridging ACP clients (editors, `dsh-subagent-acp`, ...)
+to a running `mcode-daemon` over `mcd/1`:
+
+```sh
+MCODE_SOCK=/run/mcode/control.sock mcode-acp
+```
+
+- Methods: `initialize`, `session/new|list|load|resume|close|prompt|set_mode|set_config_option`; notifications `session/update`, `session/cancel`; server→client request `session/request_permission`.
+- An ACP `sessionId` is the `mcd/1` session name (`acp-<pid>-<n>` for `session/new`). Streaming maps `turn.delta` → `agent_message_chunk`/`agent_thought_chunk`, `turn.done` → the `session/prompt` result, and `permissions.prompt` → `session/request_permission` (`allow_once`/`allow_session`/`deny`).
+- Limits: `cwd` is validated as an absolute path, but daemon tools stay confined to the daemon's global `--workdir`; non-empty `mcpServers`/`additionalDirectories` are rejected (`-32602`); prompt blocks are text-only; `session/load` replays WAL history (up to 10,000 messages); `session/close` unloads the session from daemon memory without deleting its WAL. Details and the ACP ↔ `mcd/1` matrix: `docs/agent-harness-compat.md`.
+- Idle footprint: ELF 190,592 B, `acp_idle` USS 216 KiB (`BENCH.md`).
 
 ## Deploy
 

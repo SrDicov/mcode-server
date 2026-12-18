@@ -124,3 +124,20 @@ with `smaps_rollup`; idle/mock values are enforced by `scripts/measure_mem.sh`.
 > Los valores ELF exactos se imprimen en cada ejecución de
 > `scripts/measure_mem.sh` (`wa_elf_bytes`, `wa_cloud_elf_bytes`,
 > `tg_user_elf_bytes`).
+
+## 8. `mcode-acp` ACP stdio adapter
+
+Medido 2026-12-18 con `./scripts/measure_mem.sh` (musl release, nightly
+`-Z build-std`, `panic=immediate-abort`, ASLR off, `smaps_rollup`):
+
+| Binary | ELF bytes | Idle measurement | Gate (USS) |
+|---|---:|---|---:|
+| `mcode-acp` (`serde`/`serde_json`, `poll(2)`, stdio FIFO + unreachable daemon socket) | 190,592 B | `acp_idle` = 216 KiB (PSS 216, RSS 216, `Private_Dirty` 32 KiB) | <= 8,192 KiB (`MCODE_GATE_ACP_USS_KB`) |
+
+- Gate default `MCODE_GATE_ACP_USS_KB=8192` (`scripts/measure_mem.sh`).
+- `mcode-acp` is a separate static binary and never links daemon/TLS code;
+  `mcode-daemon` ceilings are unchanged.
+- Same run: `http_elf_bytes=649352`, `http_idle` USS 616 KiB; all gates
+  `MEMORY_GATES_PASS`.
+- Active ACP session connects lazily to the daemon when `session/new` or
+  `session/open` runs; idle stdio process stays at the measured 216 KiB.

@@ -27,6 +27,7 @@ Stable error codes: `E_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_TIMEOUT`, `E_BUSY`,
 - `session.create` params: `{"name":str}` -> result: same as `session.open`
 - `session.list` params: `{}` -> result: `{"sessions":[{"session_id":u64,"name":str,"model":str,"effort":str,"wal_bytes":u64,"active":bool,"queue_len":u32}]}`
 - `session.remove` params: `{"session_id"?:u64,"session"?:str,"name"?:str}` -> result: `{"removed":bool,"name":str}`
+- `session.close` params: `{"session_id"?:u64,"session"?:str,"name"?:str}` -> result: `{"closed":bool,"name":str}` (unloads the session from daemon memory without deleting its WAL; active turn fails `E_BUSY`; unknown name returns `closed:false`)
 - `session.rename` params: `{"session_id"?:u64,"session"?:str,"name"?:str,"new_name":str}` -> result: `{"session_id":u64,"name":str}`
 - `session.compact` params: `{"session_id"?:u64,"session"?:str}` -> result: `{"session_id":u64,"wal_bytes":u64,"compacted":bool}`
 - `session.undo` params: `{"session_id"?:u64,"session"?:str}` -> result: `{"session_id":u64,"wal_bytes":u64,"undone":bool}`

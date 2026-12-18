@@ -31,7 +31,7 @@ jobs:
           cargo check --lib -p mcode-core --target aarch64-unknown-linux-musl
       - name: tear-mbt
         run: |
-          cargo build -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http
+          cargo build -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http -p mcode-acp
           cargo run --manifest-path tear-mbt/Cargo.toml
 
   musl:
@@ -72,7 +72,7 @@ jobs:
         run: |
           cargo +nightly -Zunstable-options -Z build-std=std,panic_abort \
             build --release --target ${{ matrix.target }} \
-            -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot -p mcode-http
+            -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-shot -p mcode-http -p mcode-acp
       - name: ELF size gate (daemon <= 1,887,436 B)
         run: |
           size=$(stat -c%s target/${{ matrix.target }}/release/mcode-daemon)

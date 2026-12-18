@@ -7,6 +7,7 @@ members = [
     "crates/mcode-tg",
     "crates/mcode-shot",
     "crates/mcode-http",
+    "crates/mcode-acp",
     "crates/mcode-wa",
     "crates/mcode-wa-cloud",
     "crates/mcode-tg-user",

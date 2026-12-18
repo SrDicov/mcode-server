@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +53,7 @@ const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 60;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TITLE_BYTES: usize = 4096;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -80,6 +81,7 @@ struct Config {
     sock: PathBuf,
     sessions_dir: PathBuf,
     media_dir: PathBuf,
+    titles_dir: PathBuf,
     workdir: String,
     auth: AuthConfig,
     rate_limit_per_min: u32,
@@ -175,6 +177,7 @@ fn load_config() -> Result<Config, String> {
     let state_dir = state_override.unwrap_or_else(default_state_dir);
     let sessions_dir = state_dir.join("sessions");
     let media_dir = state_dir.join("media");
+    let titles_dir = state_dir.join("titles");
 
     let workdir_path = workdir_override
         .or_else(|| {
@@ -199,6 +202,7 @@ fn load_config() -> Result<Config, String> {
         sock,
         sessions_dir,
         media_dir,
+        titles_dir,
         workdir,
         auth,
         rate_limit_per_min,
@@ -223,6 +227,71 @@ fn ensure_sessions_dir(sessions_dir: &Path) {
     ensure_private_dir(sessions_dir);
 }
 
+fn title_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.title"))
+}
+
+fn load_titles(dir: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(name) = file_name.strip_suffix(".title") else {
+            continue;
+        };
+        if name.is_empty() || name.len() > 64 || name.starts_with('.') {
+            continue;
+        }
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.len() > MAX_TITLE_BYTES {
+            continue;
+        }
+        if let Ok(title) = String::from_utf8(bytes)
+            && !title.trim().is_empty()
+        {
+            out.insert(name.to_string(), title);
+        }
+    }
+    out
+}
+
+fn store_title(dir: &Path, name: &str, title: &str) -> io::Result<()> {
+    let dst = title_path(dir, name);
+    let tmp = dir.join(format!(".{name}.title.tmp"));
+    let res = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(title.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &dst)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn remove_title(dir: &Path, name: &str) {
+    let _ = fs::remove_file(title_path(dir, name));
+}
+
 // ---------------------------------------------------------------------------
 // Landlock + Seccomp self-confinement (read-only sessions/ only, never auth)
 // ---------------------------------------------------------------------------
@@ -234,8 +303,11 @@ const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 
 const LL_EXECUTE: u64 = 1 << 0;
-const LL_READ_FILE: u64 = 1 << 2;
 const LL_READ_DIR: u64 = 1 << 3;
+const LL_WRITE_FILE: u64 = 1 << 1;
+const LL_READ_FILE: u64 = 1 << 2;
+const LL_REMOVE_FILE: u64 = 1 << 5;
+const LL_MAKE_REG: u64 = 1 << 8;
 const LL_V1_ALL: u64 = 0x1fff;
 const LL_REFER: u64 = 1 << 13;
 const LL_TRUNCATE: u64 = 1 << 14;
@@ -330,6 +402,7 @@ fn add_landlock_path(rs_fd: RawFd, path: &Path, access: u64) -> Result<(), Strin
 fn apply_self_landlock(
     sessions_dir: &Path,
     media_dir: &Path,
+    titles_dir: &Path,
     workdir: &Path,
 ) -> Result<(), String> {
     let abi = query_landlock_abi();
@@ -381,11 +454,25 @@ fn apply_self_landlock(
             }
         }
     }
-    // Grant read-only access ONLY to `sessions/` and `media/` (never parent `state_dir` or `auth`).
+    // Read-only `sessions/` and `media/`; one private RW dir (`titles/`) for OpenCode
+    // session titles; never parent `state_dir` or `auth`.
     if failure.is_none()
         && let Err(e) = add_landlock_path(rs_fd, sessions_dir, LL_READ_FILE | LL_READ_DIR)
     {
         failure = Some(e);
+    }
+    if failure.is_none() {
+        let mut titles_access =
+            LL_READ_FILE | LL_READ_DIR | LL_WRITE_FILE | LL_REMOVE_FILE | LL_MAKE_REG;
+        if abi >= 2 {
+            titles_access |= LL_REFER;
+        }
+        if abi >= 3 {
+            titles_access |= LL_TRUNCATE;
+        }
+        if let Err(e) = add_landlock_path(rs_fd, titles_dir, titles_access) {
+            failure = Some(e);
+        }
     }
     if failure.is_none()
         && let Err(e) = add_landlock_path(rs_fd, media_dir, LL_READ_FILE | LL_READ_DIR)
@@ -523,7 +610,12 @@ fn apply_self_seccomp() -> Result<(), String> {
     Ok(())
 }
 
-fn self_confine(sessions_dir: &Path, media_dir: &Path, workdir: &Path) -> Result<(), String> {
+fn self_confine(
+    sessions_dir: &Path,
+    media_dir: &Path,
+    titles_dir: &Path,
+    workdir: &Path,
+) -> Result<(), String> {
     // SAFETY: `PR_SET_NO_NEW_PRIVS` has no preconditions.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(format!(
@@ -531,7 +623,7 @@ fn self_confine(sessions_dir: &Path, media_dir: &Path, workdir: &Path) -> Result
             io::Error::last_os_error()
         ));
     }
-    apply_self_landlock(sessions_dir, media_dir, workdir)?;
+    apply_self_landlock(sessions_dir, media_dir, titles_dir, workdir)?;
     apply_self_seccomp()?;
     Ok(())
 }
@@ -1133,6 +1225,7 @@ impl HttpServer {
         let pool = DaemonPool::new(cfg.sock.clone());
         let sse = SseTranslator::new(cfg.workdir.clone());
         let rate_limiter = RateLimiter::new(cfg.rate_limit_per_min, RATE_LIMIT_WINDOW);
+        let titles = load_titles(&cfg.titles_dir);
         Self {
             cfg,
             listener,
@@ -1143,7 +1236,7 @@ impl HttpServer {
             next_client_id: 1,
             pending_rpcs: Vec::new(),
             sync_waiters: Vec::new(),
-            titles: HashMap::new(),
+            titles,
             session_models: HashMap::new(),
             session_efforts: HashMap::new(),
             model_efforts: HashMap::new(),
@@ -2159,6 +2252,15 @@ impl HttpServer {
                     return;
                 };
                 if let Some(title) = parsed.title.filter(|t| !t.trim().is_empty()) {
+                    if title.len() > MAX_TITLE_BYTES {
+                        self.send_client_error(client_id, ka, 400, "Title too long");
+                        return;
+                    }
+                    if let Err(e) = store_title(&self.cfg.titles_dir, &name, &title) {
+                        eprintln!("mcode-http: persist title {name}: {e}");
+                        self.send_client_error(client_id, ka, 500, "Failed to persist title");
+                        return;
+                    }
                     self.titles.insert(name.clone(), title.clone());
                     let ev = self.sse.session_renamed(&name, &title);
                     self.broadcast_sse(&ev);
@@ -2400,6 +2502,15 @@ impl HttpServer {
                         let title = title.trim();
                         if title.is_empty() {
                             self.send_client_error(client_id, ka, 400, "Title is empty");
+                            return;
+                        }
+                        if title.len() > MAX_TITLE_BYTES {
+                            self.send_client_error(client_id, ka, 400, "Title too long");
+                            return;
+                        }
+                        if let Err(e) = store_title(&self.cfg.titles_dir, &name, title) {
+                            eprintln!("mcode-http: persist title {name}: {e}");
+                            self.send_client_error(client_id, ka, 500, "Failed to persist title");
                             return;
                         }
                         self.titles.insert(name.clone(), title.to_string());
@@ -3361,6 +3472,9 @@ impl HttpServer {
                         .insert(summary.session_id, summary.name.clone());
                 }
                 if let Some(title) = title_override {
+                    if let Err(e) = store_title(&self.cfg.titles_dir, &name, &title) {
+                        eprintln!("mcode-http: persist title {name}: {e}");
+                    }
                     self.titles.insert(name.clone(), title);
                 }
                 self.session_models
@@ -3555,6 +3669,7 @@ impl HttpServer {
                 self.pool.drop_session_stream(&name);
                 self.wal.invalidate(&name);
                 self.titles.remove(&name);
+                remove_title(&self.cfg.titles_dir, &name);
                 self.session_models.remove(&name);
                 self.session_efforts.remove(&name);
                 let ev = self.sse.session_deleted(&name);
@@ -4909,6 +5024,7 @@ fn run_main() -> Result<(), String> {
     }
     ensure_sessions_dir(&cfg.sessions_dir);
     ensure_private_dir(&cfg.media_dir);
+    ensure_private_dir(&cfg.titles_dir);
     let listener = TcpListener::bind(cfg.bind).map_err(|e| format!("bind {}: {e}", cfg.bind))?;
     if let Ok(actual) = listener.local_addr() {
         cfg.bind = actual;
@@ -4916,7 +5032,12 @@ fn run_main() -> Result<(), String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking listener: {e}"))?;
-    self_confine(&cfg.sessions_dir, &cfg.media_dir, Path::new(&cfg.workdir))?;
+    self_confine(
+        &cfg.sessions_dir,
+        &cfg.media_dir,
+        &cfg.titles_dir,
+        Path::new(&cfg.workdir),
+    )?;
     let mut server = HttpServer::new(cfg, listener);
     server.run();
     Ok(())
@@ -4935,6 +5056,29 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_persist_roundtrip_and_remove() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcode-http-titles-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        store_title(&dir, "alpha", "Título 1").unwrap();
+        store_title(&dir, "beta", "Título 2").unwrap();
+        store_title(&dir, "alpha", "Título 1b").unwrap();
+        let loaded = load_titles(&dir);
+        assert_eq!(loaded.get("alpha").map(String::as_str), Some("Título 1b"));
+        assert_eq!(loaded.get("beta").map(String::as_str), Some("Título 2"));
+        remove_title(&dir, "alpha");
+        let loaded = load_titles(&dir);
+        assert!(!loaded.contains_key("alpha"));
+        assert_eq!(loaded.get("beta").map(String::as_str), Some("Título 2"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn http_parser_handles_query_headers_and_body() {
@@ -4979,9 +5123,11 @@ mod tests {
         let state_dir = std::env::temp_dir().join(format!("mcode-http-confine-{now_ns}"));
         let sessions_dir = state_dir.join("sessions");
         let media_dir = state_dir.join("media");
+        let titles_dir = state_dir.join("titles");
         let sdir = sessions_dir.join("demo");
         fs::create_dir_all(&sdir).unwrap();
         fs::create_dir_all(&media_dir).unwrap();
+        fs::create_dir_all(&titles_dir).unwrap();
         let auth_file = state_dir.join("auth");
         let wal_file = sdir.join("events.wal");
         let media_file = media_dir.join("7.bin");
@@ -4998,8 +5144,14 @@ mod tests {
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
             let workdir = state_dir.join("work");
-            if self_confine(&sessions_dir, &media_dir, &workdir).is_err() {
+            if self_confine(&sessions_dir, &media_dir, &titles_dir, &workdir).is_err() {
                 unsafe { libc::_exit(2) };
+            }
+            if store_title(&titles_dir, "demo", "Persisted").is_err() {
+                unsafe { libc::_exit(8) };
+            }
+            if fs::write(sessions_dir.join("escape"), b"x").is_ok() {
+                unsafe { libc::_exit(9) };
             }
             if fs::read(&wal_file).ok().as_deref() != Some(b"wal-bytes".as_slice()) {
                 unsafe { libc::_exit(3) };

@@ -186,18 +186,18 @@ Leyenda: ✅ cubierto por `mcode` hoy; 🟡 parcial, sintetizado o posible con a
 |---|---|---|---|---|---|---|
 | `mcode-http` como backend directo (HTTP+SSE) | 🟡 chat MVP; TUI avanzada no | ❌ no consume HTTP | ❌ no consume HTTP | ❌ sin servidor HTTP documentado | ❌ sin servidor HTTP documentado | ❌ Web usa Typert RPC/WS propio |
 | Consumo de `mcd/1` por la herramienta | ❌ socket interno | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `mcode` como servidor ACP | ❌ no implementado | ❌ | ❌ (Fx es servidor ACP) | ❌ no documentado | ❌ (Antigravity es servidor ACP) | 🟡 `subagent-acp` podría consumirlo; falta servidor |
+| `mcode` como servidor ACP | ✅ `mcode-acp` v1 (P1-B) | ❌ | ❌ (Fx es servidor ACP) | ❌ no documentado | ❌ (Antigravity es servidor ACP) | 🟡 `mcode-acp` configurable en `subagent-acp` (documentado, no ejecutado con DSH) |
 | `mcode` como servidor RPC/SDK de la herramienta | ❌ (ya usa HTTP) | ❌ RPC JSONL/SDK Node | ❌ ACP/libfx | ❌ CLI stream-json/Agent SDK | ❌ ACP/SDK Python | ❌ SDK JSON-RPC NDJSON |
 | Chat/prompt + streaming | ✅ v1/v2 + SSE | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Sesiones list/get/delete/rename | 🟡 rename no persiste ni emite evento | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Historial/mensajes | 🟡 lectura WAL solo lectura; sin método en `mcd/1` | ❌ JSONL tree | ❌ `~/.fx/sessions` | ❌ JSONL | ❌ | ❌ JSONL versionado |
+| Sesiones list/get/delete/rename | ✅ rename persiste en `<state_dir>/titles/` y emite evento | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Historial/mensajes | ✅ `session.messages` en `mcd/1` + lectura WAL RO | ❌ JSONL tree | ❌ `~/.fx/sessions` | ❌ JSONL | ❌ | ❌ JSONL versionado |
 | Modelos/effort | ✅ provider/model/variant→effort | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Interrupción/cancelación | ✅ `turn.cancel` | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Permisos `ask`/reply | ✅ `permissions.ask/reply` | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Adjuntos/media | ✅ `media.ingest/fetch` (imagen/PDF/audio) | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Tool progress en streaming | 🟡 solo sintético por permisos/WAL; reactor no emite `ToolStatus` | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Compact/undo/clear | 🟡 `mcd/1` sí; HTTP subpath de revert/compact/undo no | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Revert/checkpoints | ❌ `revert.*` 404 en `mcode-http` | 🟡 ramas/compaction propios | 🟡 `libfx/checkpoint/restore` propios | 🟡 checkpointing propio | ❌ no verificado | ❌ ACP sin replay/fork |
+| Compact/undo/clear | ✅ HTTP compact/revert/undo/clear (P1-A) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Revert/checkpoints | ✅ revert stage/clear/commit en `mcode-http` (P1-A) | 🟡 ramas/compaction propios | 🟡 `libfx/checkpoint/restore` propios | 🟡 checkpointing propio | ❌ no verificado | ❌ ACP sin replay/fork |
 | Fork de sesión | ❌ no existe en `mcd/1` | 🟡 tree propio | ❌ ACP lista pero no fork | 🟡 `--fork-session` | ❌ | ❌ ACP sin fork |
 | Inbox/cola de mensajes | 🟡 cola `MAX_QUEUE=4`; HTTP solo GET vacío | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Comandos slash / skills list | ❌ stubs vacíos; `session.command` 404 | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -235,7 +235,7 @@ Criterio: **P1** = bloquea el uso real de `mcode` con una TUI/GUI objetivo o imp
   - Fuente: `/mnt/disk-c/Proyectos/opencode/packages/tui/src/component/prompt/index.tsx:1420,1491,1501,1528`; `/mnt/disk-c/Proyectos/opencode/packages/tui/src/routes/session/index.tsx:1678,3466`; `/mnt/disk-c/Proyectos/opencode/packages/protocol/src/groups/session.ts:416,459,493,826,935,949`; stubs `/api/command` y `/api/shell` (`crates/mcode-http/src/main.rs:1727-1734`); `mcode-http` 404 (`:2317`); `mcd/1` sin métodos (`crates/mcode-core/MCD_SCHEMA.md:25-55`).
 - **P1-06 — Eventos SSE incompletos para el TUI: tool progress, compaction, inbox, rename/move, skill.**
   - Fuente: TUI escucha `session.tool.called`, `session.compaction.started`, `session.inbox.enqueued`, `session.renamed`, `session.moved`, `session.skill.activated` (`/mnt/disk-c/Proyectos/opencode/packages/tui/src/mini/stream-v2.transport.ts:1068-1118,1305`; `packages/tui/src/mini/stream-v2.subagent.ts:653,786,966`; `packages/tui/src/app.tsx:1403`; `packages/tui/src/routes/session/rows.ts:269-270`); `mcode-http` emite solo los eventos de `crates/mcode-http/src/sse.rs:115-896`; reactor no emite `ToolStatus` (`docs/opencode-compat.md:102-104`).
-- **P1-07 — `mcode-http`: switchAgent es no-op y rename no persiste ni emite evento.**
+- **P1-07 — `mcode-http`: switchAgent es no-op y rename no persiste ni emite evento.** *(Resuelto en P1-A + fix de título 2026-12-18: rename persiste en `<state_dir>/titles/` y emite `session.renamed`.)*
   - Fuente: `/mnt/disk-c/Proyectos/opencode/packages/tui/src/component/prompt/index.tsx:1453`; `packages/protocol/src/groups/session.ts:319`; `mcode-http` responde 204 sin estado (`crates/mcode-http/src/main.rs:2211-2224`); `PATCH /api/session/:id` solo guarda título en memoria (`:2060-2086`); existe `session.rename` en `mcd/1` (`crates/mcode-core/MCD_SCHEMA.md:30`).
 - **P1-08 — `mcode-http`: stubs con éxito falso (`data: []`) en vez de implementación o error tipado.**
   - Fuente: `/api/skill|reference|command|plugin|mcp|form|pty|shell` (`crates/mcode-http/src/main.rs:1727-1745`), `/api/experimental/job|automation` (`:1749-1754`), `/api/config/shell` (`:1793-1795`), `inbox`/`diff` (`:2280-2286`). El TUI interpreta listas vacías como “no hay nada” y luego falla al invocar la acción (`packages/tui/src/component/dialog-mcp.tsx:130`; `packages/tui/src/routes/session/composer/shell-tab.tsx:104`).
@@ -298,11 +298,11 @@ Criterios de aceptación:
 - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `tear-mbt` (reconstruir binarios), `measure_mem.sh` con `mcode-http` ≤ 8 MiB USS.
 - No añadir dependencias; `cargo check --lib -p mcode-core` y los dos cross-checks `no_std` si se toca `mcode-core`.
 
-Estado de implementación: **P1-A implementado** (2026-12-18). Detalle:
+Estado de implementación: **P1-A y P1-B implementados** (2026-12-18). Detalle P1-A:
 - `mcd/1` aditivo: `session.messages`, `session.undo_to`, `session.fork`, `session.queue.list` (`crates/mcode-core/src/mcd.rs`, `crates/mcode-core/MCD_SCHEMA.md`).
 - `mcode-http`: `POST /api/session/:id/fork|compact|command|revert/stage|revert/commit`, `DELETE /api/session/:id/revert`, `GET/PATCH/DELETE /api/session/:id/inbox[/:inboxID]`, `POST /api/session/:id/agent` (solo `build`), `GET /api/command` real; `move|synthetic|shell` y stubs `skill|reference|plugin|mcp|form|pty|shell|job|automation|diff` devuelven 501 tipado.
 - SSE v2 nuevos: `session.renamed`, `session.revert.staged|cleared|committed`, `session.compaction.started|ended`.
-- Limitación conocida: `PATCH /api/session/:id` y `command rename` mantienen el título en memoria del proceso (`titles`), no como sidecar persistente, porque cambiar el nombre en `mcd/1` cambiaría el ID externo `ses_<name>`; ver `docs/opencode-compat.md`.
+- Títulos persistentes (fix 2026-12-18): `PATCH /api/session/:id`, `command rename`, creación y fork escriben `<state_dir>/titles/<name>.title` (atómico `0600`, máx. 4096 B; Landlock RW solo en `titles/`); se cargan al reiniciar sin cambiar el ID `ses_<name>`. `DELETE` borra el sidecar. Ver `docs/opencode-compat.md` y `SECURITY.md`.
 - Tests: `crates/mcode-http/tests/http.rs` (flujo TUI: compact, revert stage/clear/commit, inbox patch/delete, fork, command, rename, agent 404, stubs 501).
 
 ### Bloque P1-B — Servidor ACP de `mcode` (`mcode-acp`) sobre `mcd/1`
@@ -318,6 +318,36 @@ Criterios de aceptación:
 - Test de integración con un cliente ACP mínimo (script propio en `tear-mbt` o test de `mcode-acp`): `initialize` → `session/new` → `session/prompt` con streaming → `session/request_permission` → allow/deny → `session/cancel` → `session/list` → `session/load`/`resume` → `session/close`.
 - Verificación de que `dsh-subagent-acp` puede lanzar `mcode-acp` como subagente (si DSH está disponible en el entorno) o, si no, dejar el script de interoperabilidad documentado.
 - `MCD_SCHEMA.md` actualizado con métodos/eventos nuevos; tests de codec/`no_std` verdes; gates completos y `measure_mem.sh` si es binario nuevo (objetivo de memoria a fijar; no debe superar el presupuesto del daemon).
+
+**Estado: implementado (2026-12-18).** Detalle:
+- Binario `crates/mcode-acp` (stdio NDJSON JSON-RPC 2.0, `protocolVersion = 1`, reactor `poll(2)` sin `tokio`/`async-trait`; deps `mcode-core`, `libc`, `serde`, `serde_json`). Una conexión `mcd/1` persistente por sesión ACP (eventos + `turn.send/cancel` + `permissions.reply`); conexiones temporales bloqueantes (timeout 2 s) para `session.list`, `session.close`, `model.list`, `session.messages`, `plan.*`, `model.set`, `effort.set`.
+- `mcd/1` aditivo: `session.close` (descarga de memoria sin borrar WAL; turno activo `E_BUSY`; nombre desconocido `closed:false`) en `mcode-core`, `mcode-daemon` y `MCD_SCHEMA.md`.
+- `initialize` anuncia `loadSession`, `sessionCapabilities.{list,resume,close}`, `promptCapabilities` solo texto (`image:false`, `audio:false`, `embeddedContext:false`), `authMethods:[]`.
+- `session/new` (`acp-<pid>-<n>` → `session.create`), `session/list`, `session/load` (replay WAL paginado en 100, tope 10.000 mensajes), `session/resume`, `session/close`, `session/prompt`, `session/cancel`, `session/set_mode` (`default|plan`), `session/set_config_option` (`model|effort`).
+- Eventos: `session/update` (`user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`, `tool_call_update`, `current_mode_update`, `config_option_update`) y request servidor→cliente `session/request_permission` (opciones `allow_once`/`allow_session`/`deny` con kinds `allow_once`/`allow_always`/`reject_once`).
+- Errores JSON-RPC tipados: `-32700` parse, `-32600` request inválida, `-32601` método no soportado, `-32602` params inválidos (incluye `cwd` no absoluto, `mcpServers`/`additionalDirectories` no vacíos, prompt no-texto), `-32002` sesión ocupada/cerrando, `-32004` sesión desconocida, `-32000` fallo del daemon.
+- Test de cliente ACP con daemon Unix mock multi-conexión: `crates/mcode-acp/tests/acp.rs` (initialize, new, prompt con streaming, permiso allow, cancel, list, load, resume, close, mode, config, busy, método desconocido y errores de params). No se ejecutó DSH real (requiere runtime Node/DSH); la interoperabilidad queda documentada: configurar el backend ACP out-of-process de DSH con comando `mcode-acp` y `MCODE_SOCK=/run/mcode/control.sock` (`MCODE_WORKDIR` si el daemon no se arranca con el workdir esperado).
+- `session/load` y `session/resume` comprueban la existencia con `session.list` antes de `session.open`, porque el daemon recrea sesiones inexistentes al abrirlas (`E_NOT_FOUND` → `-32004` sin crear una vacía).
+- `session/load` pagina `session.messages` en bloques de 100 y reduce el bloque (hasta 1) si una página excede el frame inline de 64 KiB por tool-calls densas; un único mensaje mayor de 64 KiB sigue fallando con `-32000` (el daemon no hace spill en `session.messages`).
+- Límites: el daemon tiene un único `--workdir` global; el `cwd` ACP se valida absoluto y se guarda por sesión, pero las herramientas siguen confinadas al workdir del daemon. `session/list` devuelve `cwd` como `MCODE_WORKDIR`/directorio actual para sesiones no abiertas. Prompts limitados por `MAX_MCD_LINE = 64 KiB` inline. EOF en stdin cierra las sesiones abiertas (para no agotar `MAX_SESSIONS = 32`).
+- Memoria: `acp_elf_bytes=190592`, `acp_idle` USS `216 KiB` (gate `8192 KiB`); ver `BENCH.md` §8.
+
+**Matriz ACP ↔ `mcd/1`:**
+
+| ACP (cliente → `mcode-acp`) | `mcd/1` | Notas |
+|---|---|---|
+| `initialize` | — | local; `protocolVersion=1`, capabilities reales |
+| `session/new` | `hello` + `session.create` + `model.list` (caché) | `sessionId` = nombre `acp-<pid>-<n>`; devuelve `modes` y `configOptions` |
+| `session/list` | `session.list` | filtro local por `cwd`; título = nombre de sesión |
+| `session/load` | `hello` + `session.open` + `session.messages` (paginado, 100) + `plan.get` | replay `user_message_chunk`/`agent_message_chunk`; tope 10.000 mensajes |
+| `session/resume` | `hello` + `session.open` + `plan.get` | sin replay |
+| `session/close` | `session.close` (o `turn.cancel` → `session.close` si hay turno activo) | respuesta diferida hasta confirmar |
+| `session/prompt` | `turn.send` (conexión persistente) | respuesta al `turn.done`: `ok`→`end_turn`, `length`→`max_tokens`, `content_filter`→`refusal`, `cancelled`→`cancelled`; error → JSON-RPC error |
+| `session/cancel` (notificación o request) | `turn.cancel` | no bloqueante |
+| `session/set_mode` | `plan.set` | `default`→`on:false`, `plan`→`on:true`; emite `current_mode_update` |
+| `session/set_config_option` | `model.set` / `effort.set` | emite `config_option_update` y devuelve `configOptions` |
+| cliente → `session/request_permission` response | `permissions.reply` | `allow_once`/`allow_session`/`deny`; error o cancelado → `deny` |
+| `session/update` (servidor → cliente) | `turn.delta`, `turn.done`, `permissions.prompt` | `turn.delta` texto/razón → chunks; `tool_status` → `tool_call_update`; `permissions.prompt` → `session/request_permission` |
 
 ### Bloque P2-A — Superficies avanzadas de OpenCode
 

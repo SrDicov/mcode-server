@@ -437,3 +437,45 @@ Hecho:
   descubre.
 
 Pendiente: confirmar `MEMORY_GATES_PASS` con el descubrimiento perezoso; commit.
+
+## Checkpoint 2026-12-18 — P1-B `mcode-acp` + fix de título
+
+P1-B (servidor ACP stdio sobre `mcd/1`):
+- Nuevo crate/binario `crates/mcode-acp` (`tokio`-free, reactor `poll(2)`):
+  `initialize`, `session/new|list|load|resume|close|prompt|cancel|set_mode|set_config_option`;
+  eventos `session/update` y request servidor→cliente `session/request_permission`.
+  Conexión `mcd/1` persistente por sesión (eventos + turnos + permissions) y
+  conexiones temporales para RPCs cortos. Mapeo completo en
+  `docs/agent-harness-compat.md` (P1-B + matriz ACP ↔ `mcd/1`).
+- `mcd/1` aditivo: `session.close` en `mcode-core/src/mcd.rs`,
+  `mcode-daemon/src/{session,reactor}.rs` y `MCD_SCHEMA.md`; test de codec en
+  `mcd.rs`.
+- Tests: `crates/mcode-acp/tests/acp.rs` (mock daemon Unix multi-conexión,
+  cliente ACP hijo, golden JSON-RPC de initialize/new/prompt/streaming/permiso/
+  cancel/mode/config/list/load/resume/close/errores).
+- `scripts/measure_mem.sh` añade `mcode-acp` a build, `acp_elf_bytes` y
+  `acp_idle` (gate 8192 KiB USS); medido 190,592 B ELF / 216 KiB USS en
+  `BENCH.md` §8.
+- `AGENTS.md`, `README.md`, `docs/agent-harness-compat.md` y CI actualizados.
+
+Fix de título OpenCode (sin cambiar `ses_<name>`):
+- `mcode-http` persiste títulos en `<state_dir>/titles/<name>.title` (0600,
+  atómico `tmp + fsync + rename`, máx. 4096 B) para `PATCH /api/session/:id`,
+  `command rename`, creación con título y fork; carga al arrancar; `DELETE`
+  borra el sidecar.
+- Landlock: RW solo en `<state_dir>/titles/` (además de RO en `sessions/`,
+  `media/`, `workdir`); test de confinamiento actualizado y test unitario
+  `titles_persist_roundtrip_and_remove`; test e2e verifica el título tras
+  reiniciar `mcode-http`.
+- Docs: `docs/opencode-compat.md` y `SECURITY.md`.
+
+Verificación (Gates): `cargo fmt --check`, `cargo clippy --workspace
+--all-targets -- -D warnings`, `cargo test --workspace`, `cargo test
+--release -p mcode-core -- --ignored`, `tear-mbt`, `measure_mem.sh`,
+cross-check `no_std` y `shellcheck`. Reviewer independiente: **APROBADO**;
+sus 3 gaps se cerraron antes del commit: test de daemon `session.close`
+(`session.rs` unitario + `reactor.rs` e2e de wire con WAL preservado y
+`E_NOT_FOUND` por id), test ACP de cierre con prompt activo
+(`turn.cancel → turn.done(cancelled) → session.close`), y reintento de página
+en `session/load` si una página de 100 mensajes excede el frame de 64 KiB.
+Pendiente: autorización de commit; P2-A/P3 no autorizados aún.

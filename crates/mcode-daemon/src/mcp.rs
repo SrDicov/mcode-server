@@ -305,6 +305,61 @@ impl Drop for McpClient {
     }
 }
 
+/// Aggregates configured server names across session tool contexts into
+/// `(name, status, error)` rows: connected wins over failed over pending.
+#[must_use]
+pub fn mcp_status_rows(
+    names: &[String],
+    managers: &[&McpManager],
+) -> Vec<(String, &'static str, Option<String>)> {
+    let mut rows = Vec::with_capacity(names.len());
+    for (idx, name) in names.iter().enumerate() {
+        if idx >= MAX_SERVERS {
+            rows.push((
+                name.clone(),
+                "failed",
+                Some(format!(
+                    "not started: configured beyond MAX_SERVERS ({MAX_SERVERS})"
+                )),
+            ));
+            continue;
+        }
+        let mut connected = false;
+        let mut failed: Option<String> = None;
+        for mgr in managers {
+            match mgr.server_state(name) {
+                ServerState::Connected => {
+                    connected = true;
+                    break;
+                }
+                ServerState::Failed(e) => {
+                    if failed.is_none() {
+                        failed = Some(e);
+                    }
+                }
+                ServerState::Pending => {}
+            }
+        }
+        let (status, err) = if connected {
+            ("connected", None)
+        } else if let Some(e) = failed {
+            ("failed", Some(e))
+        } else {
+            ("pending", None)
+        };
+        rows.push((name.clone(), status, err));
+    }
+    rows
+}
+
+/// Per-context lifecycle state of a configured MCP server.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServerState {
+    Connected,
+    Failed(String),
+    Pending,
+}
+
 /// Collection of active confined MCP servers and deduplicated exposed tool definitions.
 #[derive(Default)]
 pub struct McpManager {
@@ -351,6 +406,27 @@ impl McpManager {
             }
         }
         mgr
+    }
+
+    /// Runtime status of one configured server name in this tool context.
+    #[must_use]
+    pub fn server_state(&self, server_name: &str) -> ServerState {
+        if self.clients.iter().any(|c| c.server_name == server_name) {
+            return if self
+                .clients
+                .iter()
+                .any(|c| c.server_name == server_name && !c.dead)
+            {
+                ServerState::Connected
+            } else {
+                ServerState::Failed("MCP server connection closed".into())
+            };
+        }
+        let prefix = format!("{server_name}: ");
+        self.startup_errors
+            .iter()
+            .find_map(|e| e.strip_prefix(&prefix))
+            .map_or(ServerState::Pending, |e| ServerState::Failed(e.to_string()))
     }
 
     #[must_use]
@@ -705,14 +781,51 @@ done
         assert_eq!(mgr.tools.len(), 1);
         assert_eq!(mgr.tools[0].exposed, "mcp__demo__echo");
 
+        assert_eq!(mgr.server_state("demo"), ServerState::Connected);
+
+        // Aggregation: a live context wins over a failed one; extra configs cap at MAX_SERVERS.
+        let mut broken = McpManager::default();
+        broken.startup_errors.push("demo: boom".into());
+        broken.startup_errors.push("solo: down".into());
+        let mut names: Vec<String> = vec!["demo".into(), "solo".into(), "idle".into()];
+        names.extend((0..MAX_SERVERS + 1).map(|i| format!("extra{i}")));
+        let rows = mcp_status_rows(&names, &[&mgr, &broken]);
+        assert_eq!(rows[0].1, "connected");
+        assert!(rows[0].2.is_none());
+        assert_eq!(rows[1].1, "failed");
+        assert_eq!(rows[1].2.as_deref(), Some("down"));
+        assert_eq!(rows[2].1, "pending");
+        assert_eq!(rows[MAX_SERVERS - 1].1, "pending");
+        assert_eq!(rows[MAX_SERVERS].1, "failed");
+        assert!(
+            rows[MAX_SERVERS]
+                .2
+                .as_deref()
+                .is_some_and(|e| e.contains("MAX_SERVERS"))
+        );
+        drop(broken);
+
         let ok = mgr.call_tool("mcp__demo__echo", r#"{"msg":"hi"}"#).unwrap();
         assert_eq!(ok, "pong-mcp");
 
         // Crashing the MCP child returns an error string and does not crash the daemon.
         let crashed = mgr.call_tool("mcp__demo__echo", r#"{"msg":"crash"}"#);
         assert!(crashed.is_err());
+        assert!(matches!(mgr.server_state("demo"), ServerState::Failed(_)));
 
         drop(mgr);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn server_state_reports_pending_and_startup_failures() {
+        let mut mgr = McpManager::default();
+        assert_eq!(mgr.server_state("docs"), ServerState::Pending);
+        mgr.startup_errors.push("docs: spawn failed".into());
+        assert_eq!(
+            mgr.server_state("docs"),
+            ServerState::Failed("spawn failed".into())
+        );
+        assert_eq!(mgr.server_state("other"), ServerState::Pending);
     }
 }

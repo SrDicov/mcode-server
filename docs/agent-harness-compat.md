@@ -29,8 +29,8 @@ Cada afirmación lleva fuente: `archivo:línea` local o URL de documentación. C
 
 ### 2.1 `mcd/1` (socket Unix, contrato congelado)
 
-- Métodos activos: `hello`, `health`, `logs.tail`, `audit.tail`, `metrics.snapshot`; `session.open/create/list/remove/rename/compact/undo/clear`; `turn.send/cancel`; eventos `turn.delta/reset/done`; `model.list/get/set`, `effort.set`; `media.ingest/fetch` (`crates/mcode-core/MCD_SCHEMA.md:13-55`).
-- **No existe** `session.messages/history`, `session.fork`, `session.command`, `session.shell`, `session.revert`, `worktree`, `shell/pty`, `jobs`, listado de skills/commands/plugins/MCP, ni credentials/integrations (`crates/mcode-core/MCD_SCHEMA.md:25-55`; `docs/opencode-compat.md:97-100`).
+- Métodos activos: `hello`, `health`, `logs.tail`, `audit.tail`, `metrics.snapshot`, `mcp.list`; `session.open/create/list/remove/close/rename/compact/undo/undo_to/clear/messages/fork/queue.list`; `turn.send/cancel`; eventos `turn.delta/reset/done`; `model.list/get/set`, `effort.set`; `permissions.get/reply`; `media.ingest/fetch` (`crates/mcode-core/MCD_SCHEMA.md`).
+- **No existe** `session.shell`, `session.revert`, `worktree`, `shell/pty`, `jobs`, listado de skills/commands/plugins, runtime MCP add/remove/connect/disconnect, ni credentials/integrations (`crates/mcode-core/MCD_SCHEMA.md`; `docs/opencode-compat.md:97-100`).
 - `turn.delta` declara `block.kind` `text|reasoning|code|tool_status|notice` (`crates/mcode-core/MCD_SCHEMA.md:40`), pero el reactor actualmente solo emite `Reasoning` y `Text`, no `ToolStatus` (`docs/opencode-compat.md:102-104`).
 - `plan.get/set` y `permissions.get/reply` figuran como reservados/fail-closed en el documento de esquema (`crates/mcode-core/MCD_SCHEMA.md:50-51`), aunque el reactor ya tiene `handle_permissions_get/reply` y `send_permissions_prompt` (`crates/mcode-daemon/src/reactor.rs:1237-1331`). [Nota: el árbol de trabajo tiene cambios sin commitear en `MCD_SCHEMA.md`, `mcd.rs` y `reactor.rs`; este estado es el observado, no el del commit `88850aa`.]
 - Límites: `MAX_SESSIONS = 32` en `crates/mcode-daemon/src/session.rs:23`; `MAX_QUEUE = 4` y WAL append-only con compactación/undo (`crates/mcode-core/MCD_SCHEMA.md:26-33`, `crates/mcode-daemon/src/session.rs:552-591`).
@@ -69,7 +69,7 @@ Cada afirmación lleva fuente: `archivo:línea` local o URL de documentación. C
 
 **Funciones esperadas y cobertura por `mcd/1` + `mcode-http`**
 - Chat/prompt/streaming, historial, interrupción, permisos, modelos/effort, adjuntos, provider/model/agent/fs: cubiertos en el MVP con las limitaciones de `docs/opencode-compat.md:93-113,115-120,122-127,129-178`.
-- Superficies avanzadas P2-A: `GET /api/session/:id/context` es real (WAL activo); el resto (`worktree*`, `shell/pty*`, `experimental.persistentPty*`, `mcp*`, `experimental.job.cancel`, `automation*`, `migration.v1`, `credential*`, `integration*` connect/wellknown, `form*`, `context/usage|raw`, `log`, `export`, `background`, `view`, `environment`, `move`, `synthetic`, `diff`, `steer`) devuelven `501 E_UNSUPPORTED` tipado (ver §5 P2-A); nunca éxito falso.
+- Superficies avanzadas P2-A: `GET /api/session/:id/context` (WAL activo) y `GET /api/mcp` (lista MCP configurados vía `mcp.list`) son reales; el resto (`worktree*`, `shell/pty*`, `experimental.persistentPty*`, `/api/mcp/resource*`, `experimental.mcp*` gestión runtime, `experimental.job.cancel`, `automation*`, `migration.v1`, `credential*`, `integration*` connect/wellknown, `form*`, `context/usage|raw`, `log`, `export`, `background`, `view`, `environment`, `move`, `synthetic`, `diff`, `steer`, `session/shell`) devuelven `501 E_UNSUPPORTED` tipado (ver §5 P2-A); nunca éxito falso.
 - Eventos que el TUI consume y que `mcode-http` no emite hoy o solo sintetiza parcialmente: `session.tool.*`, `session.compaction.*`, `session.inbox.*`, `session.renamed/moved`, `session.skill.activated`, `form.*` (observado en `packages/tui/src/mini/stream-v2.transport.ts:1068-1118`, `packages/tui/src/mini/stream-v2.subagent.ts:653,786,966`, `packages/tui/src/routes/session/rows.ts:269-270`, `packages/tui/src/app.tsx:1403`; emisión actual en `crates/mcode-http/src/sse.rs:115-896`, `docs/opencode-compat.md:102-104`).
 
 **Gaps**
@@ -184,7 +184,7 @@ Leyenda: ✅ cubierto por `mcode` hoy; 🟡 parcial, sintetizado o posible con a
 
 | Función / dimensión | OpenCode 2.5.1 | Pi | Fx | Claude Code | Antigravity | DSH |
 |---|---|---|---|---|---|---|
-| `mcode-http` como backend directo (HTTP+SSE) | 🟡 TUI P1 (chat, revert, compact, fork, inbox, títulos); P2-A: `/context` real y resto 501 `E_UNSUPPORTED` | ❌ no consume HTTP | ❌ no consume HTTP | ❌ sin servidor HTTP documentado | ❌ sin servidor HTTP documentado | ❌ Web usa Typert RPC/WS propio |
+| `mcode-http` como backend directo (HTTP+SSE) | 🟡 TUI P1 (chat, revert, compact, fork, inbox, títulos); P2-A: `/context` y `GET /api/mcp` reales, resto 501 `E_UNSUPPORTED` | ❌ no consume HTTP | ❌ no consume HTTP | ❌ sin servidor HTTP documentado | ❌ sin servidor HTTP documentado | ❌ Web usa Typert RPC/WS propio |
 | Consumo de `mcd/1` por la herramienta | ❌ socket interno | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `mcode` como servidor ACP | ✅ `mcode-acp` v1 (P1-B) | ❌ | ❌ (Fx es servidor ACP) | ❌ no documentado | ❌ (Antigravity es servidor ACP) | 🟡 `mcode-acp` configurable en `subagent-acp` (documentado, no ejecutado con DSH) |
 | `mcode` como servidor RPC/SDK de la herramienta | ❌ (ya usa HTTP) | ❌ RPC JSONL/SDK Node | ❌ ACP/libfx | ❌ CLI stream-json/Agent SDK | ❌ ACP/SDK Python | ❌ SDK JSON-RPC NDJSON |
@@ -201,9 +201,10 @@ Leyenda: ✅ cubierto por `mcode` hoy; 🟡 parcial, sintetizado o posible con a
 | Fork de sesión | ✅ `session.fork` en `mcd/1` + `POST /api/session/:id/fork` (P1-A) | 🟡 tree propio | ❌ ACP lista pero no fork | 🟡 `--fork-session` | ❌ | ❌ ACP sin fork |
 | Inbox/cola de mensajes | ✅ GET/PATCH/DELETE inbox sobre `session.queue.list`/`turn.cancel` (P1-A); `steer` 501 tipado | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Comandos slash / skills list | 🟡 `session.command` compact/undo/clear/rename (P1-A); `/api/skill` 501 tipado | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Shell/PTY/terminal | 🟡 501 `E_UNSUPPORTED` tipado (`/api/shell*`, `/api/pty*`, `persistent-pty*`) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Shell/PTY/terminal | 🟡 501 `E_UNSUPPORTED` tipado (`/api/shell*`, `/api/pty*`, `persistent-pty*`); `session/shell` 501 remite a prompt + tool `bash` | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Worktrees / mover sesión | 🟡 501 `E_UNSUPPORTED` tipado (`/api/worktree*`, `session/move`) | ❌ | ❌ | ❌ | ❌ | ❌ |
 | MCP (mcode cliente stdio) | 🟡 solo stdio | 🟡 docs MCP; stdio no verificado | 🟡 | 🟡 | 🟡 solo stdio vs HTTP | 🟡 solo stdio |
+| Panel MCP en `mcode-http` | 🟡 `GET /api/mcp` real (`mcp.list`, estado connected/pending/failed); connect/disconnect runtime 501 `E_UNSUPPORTED` (config estática) | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Skills `.agents/skills` | 🟡 grupo `skill` existe; ruta no verificada | ✅ | 🟡 `.fx/skills` distinto | ❌ `.claude/skills` | ✅ | 🟡 repo usa `.agents/skills`; discovery no verificada |
 | Hooks lifecycle | ❌ `mcode` solo `pre_tool` | ❌ extensiones TS | ❌ | ❌ | ❌ | ❌ |
 | Subagentes | ❌ tool `subagent` stub; TUI jobs 404 | ✅ propio | ✅ propio | ✅ propio | ✅ propio | ✅ propio + `subagent-acp` |
@@ -245,7 +246,7 @@ Criterio: **P1** = bloquea el uso real de `mcode` con una TUI/GUI objetivo o imp
 
 ### P2
 
-- **P2-01 — `mcode-http`: superficies avanzadas de OpenCode TUI.** *(Parcial 2026-12-18: `/api/session/:id/context` real; todas las demás rutas P2-A conocidas devuelven `501` con `{"error":"E_UNSUPPORTED"}` tipado — nunca éxito falso — con test de matriz en `crates/mcode-http/tests/http.rs`; ver bloque P2-A.)*
+- **P2-01 — `mcode-http`: superficies avanzadas de OpenCode TUI.** *(Parcial 2026-12-18: `/api/session/:id/context` y `GET /api/mcp` reales; todas las demás rutas P2-A conocidas devuelven `501` con `{"error":"E_UNSUPPORTED"}` tipado — nunca éxito falso — con test de matriz en `crates/mcode-http/tests/http.rs`; ver bloque P2-A.)*
   - Worktree (`/mnt/disk-c/Proyectos/opencode/packages/tui/src/component/dialog-workspaces.tsx:83,107,244,270,318`; `packages/protocol/src/groups/worktree.ts`), shell/PTY (`packages/tui/src/routes/session/index.tsx:3466`; `packages/tui/src/context/session-terminals.tsx:37,104`; `packages/protocol/src/groups/shell.ts`, `pty.ts`, `persistent-pty.ts`), MCP panel (`packages/tui/src/component/dialog-mcp.tsx:130`; `packages/protocol/src/groups/mcp.ts`), jobs/automation (`packages/tui/src/routes/session/composer/scripts-tab.tsx:115`; `packages/protocol/src/groups/job.ts`, `automation.ts`), migración v1 (`packages/tui/src/component/migration-overlay.tsx:29`), credentials/integrations (`packages/protocol/src/groups/credential.ts`, `integration.ts`), forms/user questions (`packages/protocol/src/groups/form.ts`; `session.form.*` en `session.ts:853-915`), context/usage (`session.ts:577-639`), export/log/background (`session.ts:248,778,826`). `mcode-http` no los atiende (`crates/mcode-http/src/main.rs:2011-2317`).
 - **P2-02 — Servidor SDK JSON-RPC de DSH en `mcode`.**
   - Fuente: `/mnt/disk-c/Proyectos/deepseek-harness/packages/sdk/protocol/README.md:12,34-57,84`; `docs/cli-help.md:130-154`; `packages/sdk/server/tests/plugin-apply.spec.ts:192-347` (ejemplos de métodos). No hay implementación en `mcode` (`crates/mcode-core/MCD_SCHEMA.md:13-55`, `crates/mcode-http/src/main.rs`).
@@ -356,13 +357,13 @@ Alcance: worktree (`/api/worktree*`), shell/PTY (`/api/shell*`, `/api/pty*`, `ex
 
 Criterios: tests por endpoint; matriz actualizada a ✅/🟡; gates completos; sin deps nuevas.
 
-**Estado: implementado como bloque honesto (2026-12-18).**
-- **Implementado real:** `GET /api/session/:id/context` (`mcode-http`) reutiliza la lectura WAL de `GET /api/session/:id/message` (el daemon compacta el WAL en sitio, así que el transcript almacenado es el contexto activo).
+**Estado: implementado como bloque honesto (2026-12-18; completado MCP list 2026-12-18).**
+- **Implementado real:** `GET /api/session/:id/context` (`mcode-http`) reutiliza la lectura WAL de `GET /api/session/:id/message` (el daemon compacta el WAL en sitio, así que el transcript almacenado es el contexto activo). `GET /api/mcp` devuelve `{"location":{"directory":...},"data":[{"name","status":{"status":"connected"|"pending"|"failed","error"?}}]}` desde el método aditivo `mcp.list` de `mcd/1` (solo metadatos de configuración global; nunca command/env).
 - **Todas las demás rutas P2-A conocidas devuelven `501` con cuerpo tipado `{"error":"E_UNSUPPORTED","message":"<feature> is not supported by mcode-http"}`**, nunca éxito falso ni 404 engañoso:
-  - Globales: `/api/worktree*`, `/api/shell*`, `/api/pty*`, `/api/experimental/persistent-pty*`, `/api/mcp*`, `/api/experimental/mcp*`, `/api/experimental/job*`, `/api/experimental/automation*`, `/api/credential*`, `/api/integration/:id/*`, `/api/form*`, `/api/experimental/migration*`, `/api/experimental/usage*`, `/api/config/shell`, `/api/experimental/session/*` (export/import/stats/context-usage/context-raw/log/skill; `wait` sí funciona), `/api/experimental/integration*` y `/api/experimental/client-mcp*`.
-  - De sesión: `form*`, `context/usage|raw`, `log`, `background`, `view`, `environment`, `generate`, `move`, `shell`, `synthetic`, `diff`, `steer`.
-- **Por qué 501 y no implementación:** worktree requiere escritura git en `--workdir` (hoy Landlock RO) y shell/PTY requiere un gestor de procesos/PTY nuevo en el daemon; MCP panel/credentials/forms necesitarían métodos `mcd/1` nuevos. Ninguna es una dependencia añadida ni un stub con éxito falso. Quedan listadas como trabajo futuro real (no bloquean el uso P1/TUI).
-- **Test:** `p2a_surfaces_are_typed_unsupported_and_context_reads_wal` en `crates/mcode-http/tests/http.rs` crea sesión, verifica `/context` 200 y recorre 37 rutas/métodos P2-A + `PATCH inbox` con `steer` (38 asserts) exigiendo `501` + `E_UNSUPPORTED`.
+  - Globales: `/api/worktree*`, `/api/shell*`, `/api/pty*`, `/api/experimental/persistent-pty*`, `/api/mcp/resource*`, `/api/experimental/mcp*` (gestión runtime con mensaje específico), `/api/experimental/job*`, `/api/experimental/automation*`, `/api/credential*`, `/api/integration/:id/*`, `/api/form*`, `/api/experimental/migration*`, `/api/experimental/usage*`, `/api/config/shell`, `/api/experimental/session/*` (export/import/stats/context-usage/context-raw/log/skill; `wait` sí funciona), `/api/experimental/integration*` y `/api/experimental/client-mcp*`.
+  - De sesión: `form*`, `context/usage|raw`, `log`, `background`, `view`, `environment`, `generate`, `move`, `shell`, `synthetic`, `diff`, `steer`. `POST /api/session/:id/shell` responde 501 con mensaje explícito: usar `POST /api/session/:id/prompt` con la tool `bash`.
+- **Por qué 501 y no implementación:** worktree requiere escritura git en `--workdir` (hoy Landlock RO); shell/PTY requiere un gestor de procesos/PTY nuevo y `session/shell` un método de ejecución directa de shell confinado; MCP runtime add/remove/connect/disconnect no existe porque `config.json` es estática y los servidores se arrancan por contexto de herramientas de sesión (reconectar exige reiniciar sesión/daemon); credentials/forms necesitarían métodos `mcd/1` nuevos. Ninguna es una dependencia añadida ni un stub con éxito falso. Quedan listadas como trabajo futuro real (no bloquean el uso P1/TUI).
+- **Test:** `p2a_surfaces_are_typed_unsupported_and_context_reads_wal` en `crates/mcode-http/tests/http.rs` crea sesión, verifica `/context` 200 y `GET /api/mcp` 200 (3 estados), recorre las rutas P2-A 501 + `PATCH inbox` con `steer` exigiendo `501` + `E_UNSUPPORTED`, y comprueba que el mensaje de `session/shell` menciona la tool `bash`.
 
 ### Bloque P2-B — Servidor SDK JSON-RPC de DSH y skills/subagentes
 

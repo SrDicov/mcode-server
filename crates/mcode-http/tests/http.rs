@@ -501,6 +501,14 @@ fn handle_daemon_client(
                 "id": id,
                 "result": {"session_id": 1, "items": []}
             }),
+            "mcp.list" => json!({
+                "id": id,
+                "result": {"servers": [
+                    {"name": "docs", "status": "connected"},
+                    {"name": "broken", "status": "failed", "error": "spawn failed"},
+                    {"name": "later", "status": "pending"}
+                ]}
+            }),
             "session.fork" => {
                 let src = params["name"].as_str().unwrap_or("").to_string();
                 let new_name = params["new_name"].as_str().unwrap_or("fork").to_string();
@@ -948,7 +956,6 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
         "/api/skill",
         "/api/reference",
         "/api/plugin",
-        "/api/mcp",
         "/api/form",
         "/api/pty",
         "/api/shell",
@@ -1475,13 +1482,31 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
     let session_skill = format!("/api/experimental/session/{ses_id}/skill");
     let session_stats = format!("/api/experimental/session/{ses_id}/stats");
     let session_import = format!("/api/experimental/session/{ses_id}/import");
+    // MCP panel list is real (GET /api/mcp); runtime connect/disconnect stay 501.
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/api/mcp",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200, "mcp list: {b}");
+    let mcp: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(mcp["location"]["directory"], workdir.to_str().unwrap());
+    assert_eq!(mcp["data"][0]["name"], "docs");
+    assert_eq!(mcp["data"][0]["status"]["status"], "connected");
+    assert!(mcp["data"][0]["status"].get("error").is_none());
+    assert_eq!(mcp["data"][1]["status"]["status"], "failed");
+    assert_eq!(mcp["data"][1]["status"]["error"], "spawn failed");
+    assert_eq!(mcp["data"][2]["status"]["status"], "pending");
+
     let routes: Vec<(&str, &str)> = vec![
         ("GET", "/api/worktree"),
         ("POST", "/api/worktree"),
         ("GET", "/api/shell"),
         ("POST", "/api/shell"),
         ("POST", "/api/pty"),
-        ("GET", "/api/mcp"),
+        ("GET", "/api/mcp/resource"),
         ("POST", "/api/experimental/mcp/srv/connect"),
         ("POST", "/api/experimental/mcp/srv/disconnect"),
         ("GET", "/api/experimental/job"),
@@ -1532,6 +1557,24 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
     assert_eq!(s, 501, "steer: {b}");
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["error"], "E_UNSUPPORTED");
+
+    // Session shell is a typed 501 that points at the supported bash path.
+    let (s, _, b) = http_call(
+        port,
+        "POST",
+        &shell_path,
+        &[("Authorization", &basic_hdr)],
+        r#"{"command":"echo hi"}"#,
+    );
+    assert_eq!(s, 501, "session shell: {b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["error"], "E_UNSUPPORTED");
+    assert!(
+        v["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("bash tool")),
+        "shell rationale must point to the bash tool: {b}"
+    );
 
     stop.store(true, Ordering::Relaxed);
     let _ = daemon_thread.join();

@@ -28,7 +28,7 @@ use daemon::{DaemonEvent, DaemonPool, DaemonResponse, create_sealed_memfd};
 use sse::{EncodedEvent, SseFormat, SseTranslator, now_ms};
 use types::{
     CreateSessionReq, DEFAULT_AGENT_ID, DEFAULT_PROVIDER_ID, LocationProjectRef, LocationPublicRef,
-    McdHealthResult, McdMediaIngestResult, McdModelEntry, McdModelListResult,
+    McdHealthResult, McdMcpListResult, McdMediaIngestResult, McdModelEntry, McdModelListResult,
     McdPermissionsGetResult, McdSessionListResult, McdSessionRemovedResult, McdSessionSummary,
     McdTurnAcceptedResult, ModelRefInput, ModelRefOut, MsgTimeCreated, PROJECT_ID, PatchSessionReq,
     TokenUsageOut, V1HealthResp, V1PathResp, V1PermissionReplyReq, V1ProjectInfo, V1PromptReq,
@@ -1077,6 +1077,7 @@ enum PendingOpKind {
         ver: ApiVer,
         name: String,
     },
+    McpList,
     MediaIngest {
         job: Box<PromptJob>,
     },
@@ -1935,10 +1936,25 @@ impl HttpServer {
                 let raw = encode_json_http(200, &resp, ka);
                 self.send_raw_http(client_id, &raw, ka);
             }
+            ("GET", "/api/mcp") => {
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "mcp.list",
+                    &EmptyJson {},
+                    PendingOpKind::McpList,
+                );
+            }
+            (_, path) if path.starts_with("/api/experimental/mcp/") => {
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "runtime MCP management (servers are configured statically in config.json and started per session)",
+                );
+            }
             ("GET", "/api/skill")
             | ("GET", "/api/reference")
             | ("GET", "/api/plugin")
-            | ("GET", "/api/mcp")
             | ("GET", "/api/form")
             | ("GET", "/api/pty")
             | ("GET", "/api/shell") => {
@@ -2527,10 +2543,15 @@ impl HttpServer {
                     _ => self.send_client_error(client_id, ka, 404, "Command not found"),
                 }
             }
-            ("POST", [_, "move"]) | ("POST", [_, "synthetic"]) | ("POST", [_, "shell"])
-                if ver == ApiVer::V2 =>
-            {
+            ("POST", [_, "move"]) | ("POST", [_, "synthetic"]) if ver == ApiVer::V2 => {
                 self.send_unsupported(client_id, ka, "this session surface");
+            }
+            ("POST", [_, "shell"]) => {
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "session shell (use POST /api/session/:id/prompt with the bash tool)",
+                );
             }
             ("GET", [_, "context"]) if ver == ApiVer::V2 => {
                 // mcode compacts the WAL in place, so the stored transcript is
@@ -3293,6 +3314,55 @@ impl HttpServer {
                     },
                     ka,
                 );
+            }
+            PendingOpKind::McpList => {
+                let Ok(mcp) = serde_json::from_str::<McdMcpListResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad mcp.list result");
+                    return;
+                };
+                #[derive(Serialize)]
+                struct McpStatusOut<'a> {
+                    status: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    error: Option<&'a str>,
+                }
+                #[derive(Serialize)]
+                struct McpServerOut<'a> {
+                    name: &'a str,
+                    status: McpStatusOut<'a>,
+                }
+                #[derive(Serialize)]
+                struct McpListResp<'a> {
+                    location: LocationPublicRef<'a>,
+                    data: Vec<McpServerOut<'a>>,
+                }
+                let data: Vec<McpServerOut<'_>> = mcp
+                    .servers
+                    .iter()
+                    .map(|s| {
+                        let status = match s.status.as_str() {
+                            "connected" | "pending" | "failed" => s.status.as_str(),
+                            _ => "failed",
+                        };
+                        let error = if status == "failed" {
+                            Some(s.error.as_deref().unwrap_or("unknown MCP error"))
+                        } else {
+                            None
+                        };
+                        McpServerOut {
+                            name: s.name.as_str(),
+                            status: McpStatusOut { status, error },
+                        }
+                    })
+                    .collect();
+                let resp = McpListResp {
+                    location: LocationPublicRef {
+                        directory: &self.cfg.workdir,
+                    },
+                    data,
+                };
+                let raw = encode_json_http(200, &resp, ka);
+                self.send_raw_http(cid, &raw, ka);
             }
             PendingOpKind::Providers {
                 ver,

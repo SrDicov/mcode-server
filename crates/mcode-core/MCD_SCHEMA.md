@@ -52,6 +52,9 @@ Stable error codes: `E_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_TIMEOUT`, `E_BUSY`,
 - `model.set` params: `{"session_id"?:u64,"session"?:str,"model":str}` -> result: `{"session_id":u64,"model":str,"effort":str}` (writes `RecordKind::ModelSet` to WAL)
 - `effort.set` params: `{"session_id"?:u64,"session"?:str,"effort":"low"|"medium"|"high"}` -> result: `{"session_id":u64,"model":str,"effort":str}`
 
+### MCP
+- `mcp.list` params: `{}` -> result: `{"servers":[{"name":str,"status":"connected"|"pending"|"failed","error"?:str}]}` (additive; global configured MCP servers only, never exposes command/env/args). `connected` when an active session tool context holds a live client, `failed` with the startup/connection error, `pending` until a session initializes its tool context; a server configured beyond `MAX_SERVERS` (8) reports `failed`. Runtime add/remove/connect/disconnect do not exist in `mcd/1`.
+
 ## Reserved Phase 2+ Methods (Fail-Closed `E_UNSUPPORTED` in Phase 1)
 - `plan.get`, `plan.set`, `permissions.get`, `permissions.reply` (or `E_NOT_FOUND` for stale id). Any upstream LLM `tool_calls` chunk in Phase 1 fails closed with `turn.done { status:"error", error_code:"E_UNSUPPORTED" }` (superseded in Phase 2 by sandboxed tool execution).
 

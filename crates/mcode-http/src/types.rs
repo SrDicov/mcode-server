@@ -175,6 +175,20 @@ pub struct McdQueueListResult {
 }
 
 #[derive(Deserialize)]
+pub struct McdMcpServer {
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct McdMcpListResult {
+    pub servers: Vec<McdMcpServer>,
+}
+
+#[derive(Deserialize)]
 #[allow(dead_code)]
 pub struct McdSessionActionResult {
     #[serde(default)]

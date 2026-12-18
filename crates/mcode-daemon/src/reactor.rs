@@ -16,19 +16,20 @@ use mcode_core::caps::CapMatrix;
 use mcode_core::ir::{BlockKind, MessageBlock, Span, SpanKind, SpanRange};
 use mcode_core::json_scan::{FixedBuf, JsonCursor};
 use mcode_core::mcd::{
-    ErrorCode, HealthSnapshot, LogEntryView, MessageView, Method, ModelEntry, PermissionDecision,
-    SessionSummary, ToolCallView, TurnStatus, parse_audit_tail, parse_effort_set,
-    parse_hello_params, parse_logs_tail, parse_media_fetch, parse_media_ingest, parse_model_set,
-    parse_permissions_reply, parse_request_line, parse_session_fork, parse_session_messages,
-    parse_session_rename, parse_session_selector, parse_session_undo_to, parse_turn_cancel,
-    parse_turn_send, write_audit_tail_result, write_error, write_health_result, write_hello_result,
-    write_logs_tail_result, write_media_fetch_result, write_media_ingest_result_text,
-    write_metrics_snapshot_result, write_model_list_result, write_model_state_result,
-    write_permissions_prompt, write_session_closed_result, write_session_fork_result,
-    write_session_list_result, write_session_messages_result, write_session_open_result,
-    write_session_queue_list_result, write_session_removed_result, write_session_renamed_result,
-    write_session_undo_to_result, write_session_wal_action_result, write_turn_accepted_result,
-    write_turn_cancel_result, write_turn_delta, write_turn_done, write_turn_reset,
+    ErrorCode, HealthSnapshot, LogEntryView, McpServerStatus, MessageView, Method, ModelEntry,
+    PermissionDecision, SessionSummary, ToolCallView, TurnStatus, parse_audit_tail,
+    parse_effort_set, parse_hello_params, parse_logs_tail, parse_media_fetch, parse_media_ingest,
+    parse_model_set, parse_permissions_reply, parse_request_line, parse_session_fork,
+    parse_session_messages, parse_session_rename, parse_session_selector, parse_session_undo_to,
+    parse_turn_cancel, parse_turn_send, write_audit_tail_result, write_error, write_health_result,
+    write_hello_result, write_logs_tail_result, write_mcp_list_result, write_media_fetch_result,
+    write_media_ingest_result_text, write_metrics_snapshot_result, write_model_list_result,
+    write_model_state_result, write_permissions_prompt, write_session_closed_result,
+    write_session_fork_result, write_session_list_result, write_session_messages_result,
+    write_session_open_result, write_session_queue_list_result, write_session_removed_result,
+    write_session_renamed_result, write_session_undo_to_result, write_session_wal_action_result,
+    write_turn_accepted_result, write_turn_cancel_result, write_turn_delta, write_turn_done,
+    write_turn_reset,
 };
 use mcode_core::model_caps::supports_mime;
 use mcode_core::slot::{FdEntry, FdKind, SessionState};
@@ -41,7 +42,7 @@ use crate::ipc::{
     PendingPermission, PermissionBroker, ReplyOutcome, create_sealed_memfd, recv_bytes_with_fds,
     send_fd_with_bytes,
 };
-use crate::mcp::McpManager;
+use crate::mcp::{McpManager, mcp_status_rows};
 use crate::media::{MAX_MEDIA_BYTES, MediaStore, read_regular_fd_capped};
 use crate::memory::{DiagLog, IoSlot, IoSlotPool, read_smaps_rollup};
 use crate::provider::{
@@ -974,6 +975,7 @@ impl DaemonReactor {
                 }
             }
             Method::SessionList => self.handle_session_list(req_id, out),
+            Method::McpList => self.handle_mcp_list(req_id, out),
             Method::SessionRemove => self.handle_session_remove(req_id, env.params_raw, out),
             Method::SessionClose => self.handle_session_close(req_id, env.params_raw, out),
             Method::SessionRename => self.handle_session_rename(req_id, env.params_raw, out),
@@ -1782,6 +1784,24 @@ impl DaemonReactor {
         }
         write_session_list_result(out, req_id, &summaries)
             .map_err(|c| Error::Mcd(c, "session.list overflow".into()))
+    }
+
+    fn handle_mcp_list(&mut self, req_id: u64, out: &mut [u8]) -> Result<usize> {
+        self.ensure_runtime_cfg()?;
+        let names: Vec<String> = self.runtime_cfg.mcp_servers.keys().cloned().collect();
+        let guards: Vec<_> = self.tool_ctxs.iter().map(|ctx| ctx.mcp.borrow()).collect();
+        let managers: Vec<&McpManager> = guards.iter().map(|m| &**m).collect();
+        let rows = mcp_status_rows(&names, &managers);
+        let views: Vec<McpServerStatus<'_>> = rows
+            .iter()
+            .map(|(name, status, err)| McpServerStatus {
+                name: name.as_str(),
+                status,
+                error: err.as_deref(),
+            })
+            .collect();
+        write_mcp_list_result(out, req_id, &views)
+            .map_err(|c| Error::Mcd(c, "mcp.list overflow".into()))
     }
 
     fn handle_session_remove(

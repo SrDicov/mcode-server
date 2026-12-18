@@ -494,3 +494,52 @@ Pendiente: autorización de commit; P2-A/P3 no autorizados aún.
 - Docs: matriz `docs/agent-harness-compat.md` y `docs/opencode-compat.md` §5b.
 - Motivo de no implementar worktree/shell/PTY/MCP/forms: requieren escritura git en
   `--workdir`, gestor PTY o métodos `mcd/1` nuevos. Queda como trabajo real futuro.
+
+## Checkpoint 2026-12-18 — Bloque A (producción) + Bloque B (MCP panel y shell)
+
+### Bloque A
+- Remoto `origin https://github.com/SrDicov/mcode-server` (público) y rama
+  `feat/adapters-telegram-whatsapp` subida (`bc5c3e8`, `180918d`, `aa2b953`).
+- `docs/deploy-state.md`: sistema Void+runit, servicios verificados (daemon,
+  http Tailscale `100.125.0.87:4096`, tg), socket/estado, arranque tras reboot
+  (login + Linger, límite conocido sin systemd), verificación, redespliegue.
+- aarch64: zig 0.13.0 pin con sha256 verificado, cross-build `build-std`,
+  `smoke_aarch64.sh` → `AARCH64_QEMU_PASS`.
+- CI run 50407817268: job `test` y musl x86_64 verdes; falló el smoke qemu
+  porque Ubuntu 26.04 ya no instala `qemu-user-static` (paquete virtual).
+  Workflow corregido con fallback `qemu-user-binfmt`/`qemu-user` y
+  comprobación del binario `qemu-aarch64(-static)`. Pendiente re-push.
+
+### Bloque B
+- B.1 MCP panel: método aditivo `mcd/1` `mcp.list` (`mcode-core/src/mcd.rs`,
+  documentado en `MCD_SCHEMA.md`) devuelve `{servers:[{name,status,error?}]}`
+  solo de la config global (nunca command/env); `mcode-daemon` deriva
+  `connected` (cliente vivo en algún tool ctx), `failed` (startup error o
+  cierre) o `pending` (aún sin ctx), con `MAX_SERVERS=8` como límite.
+  `GET /api/mcp` en `mcode-http` responde `{location:{directory},data:[...]}`;
+  add/remove/connect/disconnect runtime siguen `501 E_UNSUPPORTED` (config
+  estática, servidores se arrancan per-session).
+- B.2 Shell: `POST /api/session/:id/shell` → `501 E_UNSUPPORTED` con mensaje
+  que remite a `POST /api/session/:id/prompt` + tool `bash` (no hay ejecución
+  directa de shell en `mcd/1`).
+- Tests: `mcp_list_method_and_result_roundtrip` (core),
+  `server_state_reports_pending_and_startup_failures` (daemon),
+  `p2a_surfaces_are_typed_unsupported_and_context_reads_wal` (http: `GET
+  /api/mcp` 200 con 3 estados y mensaje de shell verificado).
+- Docs: `docs/agent-harness-compat.md`, `docs/opencode-compat.md`.
+
+### Gates (2026-12-18)
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`, fuzzers release `--ignored` (3 x 1M),
+  `tear-mbt` → `TEAR_MBT_PASS`, cross-checks `no_std` (lib, x86_64-none,
+  aarch64-musl), `shellcheck` + `bash -n`, `measure_mem.sh` →
+  `MEMORY_GATES_PASS` (cold 1196, warm 1416, real-TLS 1440 KiB USS).
+- Reviewer independiente: **APROBADO con reservas, sin bloqueantes**. Cerrados:
+  `docs/deploy-state.md` aclara que los binarios desplegados son previos a
+  P1-B/P2-A y que falta instalar `mcode-acp`; test de agregación MCP
+  (`mcp_status_rows`: connected gana a failed, `MAX_SERVERS`, pending) +
+  `Connected`/`Failed` tras crash en el mock real; `POST /session/:id/shell`
+  responde 501 también en v1. No aplicados (fuera de alcance): estado
+  `startup_errors` como mapa estructurado y refresco `try_wait()` de hijo
+  muerto en reposo (el estado se corrige en la siguiente llamada).
+- Pendiente: autorización de commit por bloque y re-push del fix CI.

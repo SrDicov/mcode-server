@@ -98,6 +98,7 @@ pub enum Method {
     LogsTail,
     MetricsSnapshot,
     Health,
+    McpList,
 }
 
 impl Method {
@@ -135,6 +136,7 @@ impl Method {
             Method::LogsTail => "logs.tail",
             Method::MetricsSnapshot => "metrics.snapshot",
             Method::Health => "health",
+            Method::McpList => "mcp.list",
         }
     }
 
@@ -172,6 +174,7 @@ impl Method {
             "logs.tail" => Some(Method::LogsTail),
             "metrics.snapshot" => Some(Method::MetricsSnapshot),
             "health" => Some(Method::Health),
+            "mcp.list" => Some(Method::McpList),
             _ => None,
         }
     }
@@ -1177,6 +1180,14 @@ pub struct SessionSummary<'a> {
     pub queue_len: u32,
 }
 
+/// One globally configured MCP server reported by mcp.list (never exposes command/env).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct McpServerStatus<'a> {
+    pub name: &'a str,
+    pub status: &'a str,
+    pub error: Option<&'a str>,
+}
+
 fn write_session_fields(w: &mut FixedBuf<'_>, s: &SessionSummary<'_>) -> Result<(), JsonError> {
     w.write_bytes(b"\"session_id\":")?;
     w.write_u64(s.session_id)?;
@@ -1466,6 +1477,36 @@ pub fn write_session_queue_list_result(
             w.write_u64(*turn_id)?;
             w.write_bytes(b",\"prompt\":")?;
             w.write_json_str(prompt)?;
+            w.push(b'}')?;
+        }
+        w.write_bytes(b"]}}\n")
+    })()?;
+    Ok(w.len())
+}
+
+/// Writes mcp.list result line.
+pub fn write_mcp_list_result(
+    out: &mut [u8],
+    id: u64,
+    servers: &[McpServerStatus<'_>],
+) -> Result<usize, ErrorCode> {
+    let mut w = FixedBuf::new(out);
+    (|| -> Result<(), JsonError> {
+        w.write_bytes(b"{\"id\":")?;
+        w.write_u64(id)?;
+        w.write_bytes(b",\"result\":{\"servers\":[")?;
+        for (i, s) in servers.iter().enumerate() {
+            if i > 0 {
+                w.push(b',')?;
+            }
+            w.write_bytes(b"{\"name\":")?;
+            w.write_json_str(s.name)?;
+            w.write_bytes(b",\"status\":")?;
+            w.write_json_str(s.status)?;
+            if let Some(err) = s.error {
+                w.write_bytes(b",\"error\":")?;
+                w.write_json_str(err)?;
+            }
             w.push(b'}')?;
         }
         w.write_bytes(b"]}}\n")
@@ -1879,6 +1920,33 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&out[..n]).unwrap();
         assert_eq!(v["result"]["closed"], true);
         assert_eq!(v["result"]["name"], "alpha");
+    }
+
+    #[test]
+    fn mcp_list_method_and_result_roundtrip() {
+        let env = parse_request_line(br#"{"id":11,"method":"mcp.list","params":{}}"#).unwrap();
+        assert_eq!(env.method, Method::McpList);
+        assert_eq!(Method::McpList.as_str(), "mcp.list");
+        let mut out = [0u8; 256];
+        let servers = [
+            McpServerStatus {
+                name: "docs",
+                status: "connected",
+                error: None,
+            },
+            McpServerStatus {
+                name: "bad",
+                status: "failed",
+                error: Some("spawn failed \"x\"\n"),
+            },
+        ];
+        let n = write_mcp_list_result(&mut out, 11, &servers).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out[..n]).unwrap();
+        assert_eq!(v["result"]["servers"][0]["name"], "docs");
+        assert_eq!(v["result"]["servers"][0]["status"], "connected");
+        assert!(v["result"]["servers"][0].get("error").is_none());
+        assert_eq!(v["result"]["servers"][1]["status"], "failed");
+        assert_eq!(v["result"]["servers"][1]["error"], "spawn failed \"x\"\n");
     }
 
     #[test]

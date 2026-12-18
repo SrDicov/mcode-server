@@ -31,10 +31,11 @@ máquina; no contiene secretos (solo rutas a ficheros 0600).
 - Estado: `/home/dicov/.mcode` (`MCODE_STATE_DIR`), workdir global
   `/home/dicov/Proyectos` (`MCODE_WORKDIR`), modo `--yolo` (`MCODE_YOLO=1`).
 - Logs: `/home/dicov/.local/state/mcode/{daemon,http,tg,runsvdir}.log` (0600).
-- Binarios desplegados: `/home/dicov/.local/bin/{mcode-daemon,mcode-http,mcode-cli,mcode-tg}`
-  (construidos el 2026-12-18 07:09, previos a P1-B/P2-A; `mcode-acp` aún no
-  está instalado en `~/.local/bin`). Reconstruir e instalar P1-B/P2-A/B según
-  "Redespliegue" para activarlos en la PC.
+- Binarios desplegados: `/home/dicov/.local/bin/{mcode-daemon,mcode-http,mcode-cli,mcode-tg,mcode-acp}`
+  reconstruidos musl el 2026-12-18 (incluyen P1-B, P2-A y Bloque B) e
+  instalados atómicamente; servicios reiniciados y verificados:
+  `GET /api/mcp` → 200, `POST /api/session/x/shell` → 501 `E_UNSUPPORTED`
+  (menciona `bash`), `GET /api/info` → 200 con auth y 401 sin auth.
 
 ## Acceso HTTP / OpenCode Mobile
 
@@ -93,8 +94,15 @@ Salida observada de `mcode-cli doctor`: `proto: mcd/1`, `daemon_version: 0.1.0`,
 ## Redespliegue de binarios locales
 
 ```sh
-cargo build --release -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http -p mcode-acp
-install -m 0755 target/release/mcode-{daemon,cli,tg,http,acp} ~/.local/bin/
+RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort" \
+  cargo +nightly -Zunstable-options -Z build-std=std,panic_abort \
+  build --release --target x86_64-unknown-linux-musl \
+  -p mcode-daemon -p mcode-cli -p mcode-tg -p mcode-http -p mcode-acp
+for b in mcode-daemon mcode-cli mcode-tg mcode-http mcode-acp; do
+  install -m 0755 "target/x86_64-unknown-linux-musl/release/$b" ~/.local/bin/.$b.new
+  mv -f ~/.local/bin/.$b.new ~/.local/bin/$b
+done
+SVDIR=~/.local/share/mcode/service sv restart mcode-daemon mcode-http mcode-tg
 # mcode-acp no tiene servicio runit; se invoca por stdio (ver docs/opencode-compat.md)
 SVDIR="$HOME/.local/share/mcode/service" sv restart mcode-daemon mcode-http
 ```

@@ -547,6 +547,15 @@ Pendiente: autorización de commit; P2-A/P3 no autorizados aún.
   `origin/feat/adapters-telegram-whatsapp`.
 - CI run **50409923510 verde**: `test`, musl x86_64, musl aarch64, gate ELF y
   aarch64 qemu smoke OK.
+- Despliegue local 2026-12-18: revisión de secretos del repo público (sin
+  `.env`/`config.json` trackeados; únicos matches: lectura de env en
+  `auth.rs`/`mcode-tg-user`, token dummy de `scripts/measure_mem.sh` con
+  cuerpo repetido, docs y fixtures protobuf). Binarios musl
+  `mcode-{daemon,cli,tg,http,acp}` reconstruidos e instalados atómicamente;
+  `sv restart mcode-{daemon,http,tg}` OK; verificado en vivo `mcode-cli
+  doctor`, `GET /api/info` 200/401, `GET /api/mcp` 200 (0 servidores
+  configurados), `POST /api/session/x/shell` 501 `E_UNSUPPORTED` con
+  `bash` en el mensaje.
 - Siguiente paso manual del usuario: probar OpenCode Mobile en el teléfono con
   `http://100.125.0.87:4096`, usuario `opencode` y password de
   `~/.config/mcode/http.pass`.

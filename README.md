@@ -49,7 +49,6 @@ aarch64 needs zig 0.13.0 and extra env vars; see `AGENTS.md` ("Cross build").
 ## Run
 
 ```sh
-export MCODE_API_KEY=...          # or DEEPSEEK_API_KEY / OPENAI_API_KEY, or ~/.mcode/auth (0600)
 cargo run -p mcode-daemon -- --sock /tmp/mcode.sock --workdir "$PWD"
 ```
 
@@ -57,17 +56,38 @@ cargo run -p mcode-daemon -- --sock /tmp/mcode.sock --workdir "$PWD"
   `$XDG_RUNTIME_DIR/mcode/control.sock` > `/tmp/mcode-<uid>/control.sock`.
 - State: `~/.mcode/` (`MCODE_STATE_DIR`). `--standalone` isolates socket/state
   under `/tmp/mcode-test-<pid>*` and never touches `~/.mcode` or `XDG_RUNTIME_DIR`.
-- Provider defaults: `https://api.deepseek.com`, model `deepseek-chat`, effort
-  `medium` (`--base-url`, `--model`, `--effort`, or `MCODE_BASE_URL`,
-  `MCODE_MODEL`, `MCODE_EFFORT`).
-- Official models (`MCODE_OFFICIAL_MODELS`, default `deepseek-flash,deepseek-v4-pro`)
-  route directly to `MCODE_OFFICIAL_BASE_URL` (`https://api.deepseek.com`) when
-  `MCODE_OFFICIAL_API_KEY` / `DEEPSEEK_API_KEY` or `~/.mcode/auth.deepseek` (`0600`)
-  is set, or `~/.mcode/auth` holds a key distinct from `MCODE_API_KEY`.
+- Providers and models are declared in `config.json` (`providers[]`, see below);
+  there are no `--base-url`/`--model` flags. Effort is `--effort` or
+  `MCODE_EFFORT` (`low|medium|high`, default `medium`). The default model is the
+  first model of `default_provider` (or of the first provider).
+- Model metadata (context, max output, vision, reasoning efforts, wallet) is
+  discovered from each provider's `GET /v1/models` and public catalog on the
+  first `model.list`; `MCODE_DISCOVER=0` disables discovery and keeps the
+  declared values.
 - Config: `MCODE_CONFIG` (non-empty) disables the project overlay; otherwise
   `$XDG_CONFIG_HOME/mcode/config.json` or `~/.config/mcode/config.json`.
   `<workdir>/.mcode/config.json` is untrusted: only `permissions` and
   `prompt_timeout_s` are honored.
+
+Example `config.json`:
+
+```json
+{
+  "default_provider": "openkodo",
+  "providers": [
+    {
+      "id": "openkodo",
+      "name": "OpenKodo",
+      "base_url": "https://api.openkodo.ai/v1",
+      "api_key_env": "OPENKODO_API_KEY",
+      "models": [{ "id": "deepseek-v4.1-flash-1214" }]
+    }
+  ]
+}
+```
+
+Each provider takes `id`, `name`, `base_url`, `api_key` or `api_key_env`, and
+`models[]` (`id` plus optional `context`, `output`, `vision` overrides).
 
 Client:
 
@@ -91,9 +111,9 @@ cargo run -p mcode-tg
 
 Optional: `TELEGRAM_API_BASE`, `TELEGRAM_POLL_TIMEOUT_S`, `STT_API_URL`,
 `STT_API_KEY`, `STT_MODEL`, `STT_REQUEST_FORMAT` (`multipart`|`json`),
-`STT_LANGUAGE`. Voice notes/audio use DeepSeek ASR automatically when
-`MCODE_OFFICIAL_API_KEY`/`DEEPSEEK_API_KEY` or `~/.mcode/auth(.deepseek)`
-(`0600`) is present (`POST /v1/tools/asr`), with `STT_API_URL`/`STT_API_KEY` as
+`STT_LANGUAGE`. Voice notes/audio use the first configured provider's ASR when
+`providers[]` in `config.json` has a key (`api_key`/`api_key_env`)
+(`POST /v1/tools/asr`), with `STT_API_URL`/`STT_API_KEY` as
 Whisper-compatible override. If the current model is text-only, images are
 OCR/described via `deepseek-flash` (`DEEPSEEK_OCR_MODEL` override) and injected
 as prompt text; image-capable models receive the media natively.
@@ -117,10 +137,9 @@ cargo run -p mcode-wa
 
 First run prints a terminal QR on stderr (`qrencode` not required); scan it with
 WhatsApp > Linked devices. Session persists in `MCODE_WA_DB`; text, image, PDF,
-audio/media attachments use `media.ingest` over `SCM_RIGHTS`. With
-`MCODE_OFFICIAL_API_KEY`/`DEEPSEEK_API_KEY` or `~/.mcode/auth(.deepseek)`
-(`0600`, `DEEPSEEK_BASE_URL`/`DEEPSEEK_OCR_MODEL` overridable), voice/audio
-notes use DeepSeek ASR and images use DeepSeek vision OCR when the active model
+audio/media attachments use `media.ingest` over `SCM_RIGHTS`. With a keyed
+provider in `config.json` `providers[]` (`DEEPSEEK_OCR_MODEL` overridable),
+voice/audio notes use ASR and images use vision OCR when the active model
 is text-only. Incoming messages from groups or non-allowed senders are ignored.
 Text commands `/allow <id>`, `/always <id>`, `/deny <id>`, `/cancel` handle
 permissions/cancel.

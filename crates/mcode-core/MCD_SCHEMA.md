@@ -42,7 +42,7 @@ Stable error codes: `E_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_TIMEOUT`, `E_BUSY`,
 - `turn.done` event: `{"session_id":u64,"turn_id":u64,"status":"ok"|"cancelled"|"error","error_code"?:str,"message"?:str,"finish_reason"?:str,"usage":{"prompt_tokens":u32,"completion_tokens":u32,"reasoning_tokens":u32,"cache_hit":u32,"cache_miss":u32}}`
 
 ### Models
-- `model.list` params: `{}` -> result: `{"models":[{"id":str,"context_window":u32,"max_output":u32,"supports_reasoning":bool}]}`
+- `model.list` params: `{}` -> result: `{"models":[{"id":str,"context_window":u32,"max_output":u32,"supports_reasoning":bool,"efforts"?:[str]}]}` (`efforts` holds the provider's real reasoning variant ids, e.g. `["low","high","max"]`; omitted when the model advertises no effort control)
 - `model.get` params: `{"session_id"?:u64,"session"?:str}` -> result: `{"session_id":u64,"model":str,"effort":str}`
 - `model.set` params: `{"session_id"?:u64,"session"?:str,"model":str}` -> result: `{"session_id":u64,"model":str,"effort":str}` (writes `RecordKind::ModelSet` to WAL)
 - `effort.set` params: `{"session_id"?:u64,"session"?:str,"effort":"low"|"medium"|"high"}` -> result: `{"session_id":u64,"model":str,"effort":str}`

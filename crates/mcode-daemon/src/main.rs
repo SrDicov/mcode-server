@@ -1,6 +1,7 @@
 //! `mcode-daemon`: headless single-threaded `epoll` + sans-IO TLS agent server.
 
 mod config;
+mod discover;
 mod error;
 mod fs_safe;
 mod ipc;

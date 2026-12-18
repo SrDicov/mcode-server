@@ -131,36 +131,48 @@ Al auditar [`MCD_SCHEMA.md`](../crates/mcode-core/MCD_SCHEMA.md), `crates/mcode-
 Fuente de verdad de los campos: `packages/schema/src/{model,provider,agent,filesystem,location}.ts`
 y `packages/protocol/src/groups/{model,provider,agent,fs,location}.ts`. `mcode-http`
 nunca inventa números: `mcode_core::model_caps::ModelSpec` es la tabla estática
-por modelo y el catálogo del daemon (`model.list`) es el fallback para ids desconocidos.
+por modelo y el catálogo del daemon (`model.list`, descubierto best-effort de
+`/models` + `/api/public/models` del proveedor al primer `model.list`; `MCODE_DISCOVER=0`
+lo desactiva) es el fallback para ids desconocidos.
 
 - `GET /api/model` → `Location.response(Model.Info[])`: `id, modelID, providerID,
   name, capabilities{tools,input,output,temperature?}, variants[Variant],
   time{released}, cost[Cost], status, enabled, limit{context,input?,output}`.
-  `variants` es siempre un array (no `null`), vacío si el modelo no razona;
-  cada variante es `{ id, settings: { reasoningEffort } }` (`low|medium|high`).
+  `variants` es siempre un array (no `null`), vacío si el modelo no declara
+  control de esfuerzo; cada variante es `{ id, settings: { reasoningEffort } }`
+  con los ids reales del catálogo (`low|high|max`, `none|high`, `minimal|...`).
   `limit.input` solo se emite si el modelo lo declara; un modelo conocido usa
   `context_window/max_output` del spec, nunca una mezcla incoherente con el
   catálogo (evita `input > context`).
-- `GET /api/model/default` → `Location.response(UndefinedOr(Model.Info))`;
-  actualmente devuelve un `Model.Ref` (`{id, providerID}`) del modelo por defecto.
-  // ponytail: el schema pide `Model.Info` completo; se emite solo el Ref hasta que
-  // haya un modelo por defecto fijo seleccionado. Se ampliará si la TUI lo exige.
+- `GET /api/model/default` → `Location.response(UndefinedOr(Model.Info))`: el
+  primer modelo de `model.list` (el modelo por defecto del daemon) como
+  `Model.Info` completo, o `data` ausente si no hay modelos.
 - `GET /api/provider[/:id]` → `Location.response(Provider.Info)` con
-  `{ id, name, integrationID, activation, package }` (sin `models`; el mapa de
+  `{ id, name, integrationID, activation, package:"" }` (sin `models`; el mapa de
   modelos solo existe en la respuesta v1 `GET /provider`/`/config/providers`).
 - `GET /api/agent[/:id]` → `Location.response(Agent.Info[])` / `Agent.Info` con
-  `{ id:"build", name, request{headers,body}, description, mode:"primary",
-  hidden:false, permissions:[] }`; 404 si el id no es el agente por defecto.
+  `{ id:"build", name, request{settings:{},headers:{},body:{}}, description,
+  mode:"primary", hidden:false, permissions:[allow *, ask read *.env/*.env.*,
+  allow read *.env.example] }` (default de `Agent.Info.default` del schema 2.5.1);
+  404 si el id no es el agente por defecto.
 - `GET /api/location` → `Location.PublicInfo` `{ directory, project{ id, directory,
   canonical } }`. `GET /api/project` → `Project.Info[]`. `GET /path` (v1) →
   `{ state, config, worktree, directory }`.
 - `GET /api/fs/list?path=`, `GET /api/fs/find?query=`, `GET /api/fs/read/{path}` →
   `Location.response(FileSystem.Entry[])` (`{ path, type: file|directory }`) o
-  bytes. Todo confinado al `--workdir` (canonicalizado; escapa → error).
+  bytes. Aceptan `location[directory]` (debe ser absoluto y resolver dentro de
+  `--workdir`) y `path` absoluto o relativo; todo se canonicaliza con
+  `fs::canonicalize` y debe quedar contenido en el `--workdir` (escapar o
+  symlink fuera → 404). Límite aceptado: OpenCode permite `path` fuera del
+  location; aquí se falla cerrado por la frontera Landlock del adapter.
 - `GET /api/session/:id` tras `DELETE /api/session/:id` (204) devuelve **404**: el
   GET comprueba la existencia en disco antes de `session.open`, porque el daemon
   recrea la sesión al abrirla por nombre (`SessionManager::resolve_idx` →
   `open_or_create(name,false)`). Sin esto, un GET resucitaba sesiones borradas.
-- `variant`↔`effort`: `POST /api/session/:id/model {"model":{...,"variant":"high"}}`
-  mapea `low|medium|high` a `effort.set` y responde 204; el valor queda visible en
-  `GET /api/session/:id` (`model.variant`) y en eventos (`session.step.started`).
+- `variant`↔`effort`: `POST /api/session/:id/model {"model":{...,"variant":"max"}}`
+  (y `POST /api/session` con `model.variant`) mapea el id real a effort interno
+  (`none|minimal|low→low`, `medium→medium`, `high|xhigh|max→high`) vía
+  `effort.set` y responde 204; el daemon solo acepta `low|medium|high`. El
+  variant elegido se conserva por sesión y se emite en `GET /api/session/:id`
+  (`model.variant`) y en `session.step.started`; al reabrir una sesión sin mapa
+  en memoria se deriva del spec del modelo.

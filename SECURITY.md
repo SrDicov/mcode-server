@@ -54,8 +54,10 @@ This document states the trust boundaries and fail-closed guarantees of `mcode-d
    non-loopback binds unless `MCODE_HTTP_PASSWORD` or `MCODE_HTTP_PASSWORD_FILE` (`0600`) is set; checks
    HTTP Basic / `?auth_token` credentials via constant-time SHA-256 comparison, emitting `WWW-Authenticate`
    only on missing or `navigate` `Sec-Fetch-Mode`. Self-confines after binding with seccomp (no exec) and
-   Landlock read-only strictly on `<state_dir>/sessions/` and `<state_dir>/media/` + Unix socket connect
-   (never `<state_dir>/auth`). Attachment uploads are capped at 8 files × 16 MiB per prompt, decoded
+   Landlock read-only strictly on `<state_dir>/sessions/`, `<state_dir>/media/` and the configured `--workdir`
+   + Unix socket connect (never `<state_dir>/auth`). `/api/fs/*` reads only under the canonical `--workdir`;
+   `location[directory]` and `path` (absolute or relative) are canonicalized and must stay inside it
+   (symlinks/`..` escaping → 404). Attachment uploads are capped at 8 files × 16 MiB per prompt, decoded
    only from `data:` URLs, and passed to the daemon as sealed `memfd`s via `media.ingest` (`SCM_RIGHTS`).
 
    **4c. Additional adapters.** `mcode-wa` (WhatsApp Web via `wa-rs`), `mcode-wa-cloud` (WhatsApp

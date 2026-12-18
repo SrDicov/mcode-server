@@ -211,6 +211,12 @@ pub struct ModelEntry {
     pub max_output: u32,
     pub supports_reasoning: bool,
     pub input: &'static [&'static str],
+    /// Reasoning efforts the model accepts (`low|medium|high|...`).
+    pub efforts: Vec<String>,
+    /// Whether the provider requires wallet balance for this model.
+    pub wallet_only: bool,
+    /// Where the metadata came from: `"config"` (declared) or `"discovered"`.
+    pub source: &'static str,
 }
 
 /// Effective daemon/session configuration (`hooks`, `plugins`, and `mcpServers` are strictly global-only).
@@ -242,6 +248,24 @@ impl Default for RuntimeConfig {
             providers: Vec::new(),
             default_provider: None,
         }
+    }
+}
+
+impl ProviderEntry {
+    /// Merges a discovered model into this provider, replacing a declared
+    /// entry with the same id or appending it. Discovered data wins.
+    pub fn merge_discovered(&mut self, m: ModelEntry) {
+        if let Some(slot) = self.models.iter_mut().find(|e| e.id == m.id) {
+            *slot = m;
+        } else {
+            self.models.push(m);
+        }
+    }
+
+    /// Model ids as `&str` slices, for `mcode_core::providers::ProviderConfig`.
+    #[must_use]
+    pub fn model_ids(&self) -> Vec<&str> {
+        self.models.iter().map(|m| m.id.as_str()).collect()
     }
 }
 
@@ -311,17 +335,28 @@ fn resolve_providers(raw: &[RawProvider]) -> Result<Vec<ProviderEntry>> {
                 continue;
             }
             let caps = mcode_core::model_caps::model_caps(mid);
+            let spec = mcode_core::model_caps::model_spec(mid);
             models.push(ModelEntry {
                 id: mid.to_string(),
-                context_window: rm.context.unwrap_or(128_000),
-                max_output: rm.output.unwrap_or(8_192),
-                supports_reasoning: mcode_core::model_caps::model_spec(mid)
-                    .is_some_and(|s| s.supports_reasoning),
+                context_window: rm
+                    .context
+                    .or_else(|| spec.map(|s| s.context_window))
+                    .unwrap_or(128_000),
+                max_output: rm
+                    .output
+                    .or_else(|| spec.map(|s| s.max_output))
+                    .unwrap_or(8_192),
+                supports_reasoning: spec.is_some_and(|s| s.supports_reasoning),
                 input: if rm.vision.unwrap_or(false) {
                     &["text", "image"]
                 } else {
                     caps.input
                 },
+                efforts: spec
+                    .map(|s| s.variants.iter().map(|v| (*v).to_string()).collect())
+                    .unwrap_or_default(),
+                wallet_only: spec.is_some_and(|s| s.wallet_only),
+                source: "config",
             });
         }
         out.push(ProviderEntry {

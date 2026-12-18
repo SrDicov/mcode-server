@@ -25,6 +25,22 @@ pub struct ModelSpec {
     pub variants: &'static [&'static str],
     pub temperature: Option<bool>,
     pub free: bool,
+    /// Whether the provider requires wallet balance (discovered, not guessed).
+    pub wallet_only: bool,
+}
+
+impl ModelSpec {
+    /// Context window, or input limit when the provider caps input below it.
+    #[must_use]
+    pub fn context(&self) -> u32 {
+        self.context_window
+    }
+
+    /// Whether `effort` is one of this model's reasoning efforts.
+    #[must_use]
+    pub fn supports_effort(&self, effort: &str) -> bool {
+        self.variants.contains(&effort)
+    }
 }
 
 const TEXT: &[&str] = &["text"];
@@ -32,7 +48,14 @@ const TEXT_IMAGE: &[&str] = &["text", "image"];
 const TEXT_IMAGE_PDF: &[&str] = &["text", "image", "pdf"];
 const TEXT_IMAGE_VIDEO_PDF: &[&str] = &["text", "image", "video", "pdf"];
 const TEXT_IMAGE_AUDIO_VIDEO: &[&str] = &["text", "image", "audio", "video"];
-const REASONING_VARIANTS: &[&str] = &["low", "medium", "high"];
+const TEXT_IMAGE_VIDEO: &[&str] = &["text", "image", "video"];
+
+const NO_VARIANTS: &[&str] = &[];
+const EFFORT_LOW_HIGH_MAX: &[&str] = &["low", "high", "max"];
+const EFFORT_HIGH_MAX: &[&str] = &["high", "max"];
+const EFFORT_NONE_HIGH: &[&str] = &["none", "high"];
+const EFFORT_MUSE: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_NEMOTRON: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
 
 #[allow(clippy::too_many_arguments)]
 const fn spec(
@@ -42,6 +65,7 @@ const fn spec(
     max_output: u32,
     input_limit: Option<u32>,
     supports_reasoning: bool,
+    variants: &'static [&'static str],
     input: &'static [&'static str],
     temperature: Option<bool>,
     free: bool,
@@ -56,13 +80,10 @@ const fn spec(
         supports_tools: true,
         input,
         output: TEXT,
-        variants: if supports_reasoning {
-            REASONING_VARIANTS
-        } else {
-            &[]
-        },
+        variants,
         temperature,
         free,
+        wallet_only: false,
     }
 }
 
@@ -74,6 +95,7 @@ static MODELS: &[ModelSpec] = &[
         393_216,
         None,
         true,
+        EFFORT_LOW_HIGH_MAX,
         TEXT_IMAGE,
         Some(true),
         false,
@@ -85,6 +107,7 @@ static MODELS: &[ModelSpec] = &[
         393_216,
         None,
         true,
+        EFFORT_HIGH_MAX,
         TEXT,
         Some(true),
         false,
@@ -96,6 +119,7 @@ static MODELS: &[ModelSpec] = &[
         8_192,
         None,
         false,
+        NO_VARIANTS,
         TEXT,
         Some(true),
         false,
@@ -107,6 +131,7 @@ static MODELS: &[ModelSpec] = &[
         65_536,
         None,
         true,
+        NO_VARIANTS,
         TEXT,
         Some(false),
         false,
@@ -118,6 +143,7 @@ static MODELS: &[ModelSpec] = &[
         262_144,
         None,
         true,
+        NO_VARIANTS,
         TEXT,
         Some(true),
         true,
@@ -129,6 +155,7 @@ static MODELS: &[ModelSpec] = &[
         32_000,
         Some(160_000),
         true,
+        NO_VARIANTS,
         TEXT,
         Some(true),
         true,
@@ -140,6 +167,7 @@ static MODELS: &[ModelSpec] = &[
         32_000,
         None,
         true,
+        NO_VARIANTS,
         TEXT_IMAGE_AUDIO_VIDEO,
         Some(true),
         true,
@@ -151,6 +179,7 @@ static MODELS: &[ModelSpec] = &[
         32_000,
         None,
         true,
+        EFFORT_LOW_HIGH_MAX,
         TEXT_IMAGE,
         Some(true),
         true,
@@ -162,6 +191,7 @@ static MODELS: &[ModelSpec] = &[
         65_536,
         Some(983_040),
         true,
+        EFFORT_NONE_HIGH,
         TEXT_IMAGE,
         Some(true),
         true,
@@ -173,6 +203,7 @@ static MODELS: &[ModelSpec] = &[
         131_072,
         None,
         true,
+        NO_VARIANTS,
         TEXT,
         None,
         true,
@@ -184,6 +215,7 @@ static MODELS: &[ModelSpec] = &[
         270_000,
         None,
         true,
+        EFFORT_MUSE,
         TEXT_IMAGE_VIDEO_PDF,
         Some(true),
         true,
@@ -195,6 +227,7 @@ static MODELS: &[ModelSpec] = &[
         262_144,
         None,
         true,
+        NO_VARIANTS,
         TEXT,
         Some(true),
         true,
@@ -206,6 +239,7 @@ static MODELS: &[ModelSpec] = &[
         131_072,
         Some(1_048_576),
         true,
+        EFFORT_NEMOTRON,
         TEXT_IMAGE,
         Some(true),
         true,
@@ -217,6 +251,7 @@ static MODELS: &[ModelSpec] = &[
         4_194_304,
         None,
         true,
+        EFFORT_LOW_HIGH_MAX,
         TEXT_IMAGE_PDF,
         Some(false),
         true,
@@ -272,6 +307,50 @@ pub fn supports_mime(model_id: &str, mime: &str) -> bool {
     model_caps(model_id).input.contains(&modality)
 }
 
+/// Maps a provider effort or variant name onto the daemon's `low|medium|high` levels.
+#[must_use]
+pub fn map_effort(variant: &str) -> Option<&'static str> {
+    let v = variant.trim();
+    let eq = |s: &str| v.eq_ignore_ascii_case(s);
+    if eq("none") || eq("minimal") || eq("low") {
+        Some("low")
+    } else if eq("medium") {
+        Some("medium")
+    } else if eq("high") || eq("xhigh") || eq("max") {
+        Some("high")
+    } else {
+        None
+    }
+}
+
+/// Maps catalog modality MIME types onto the static capability slices.
+#[must_use]
+pub fn modalities_from_mimes(mimes: &[&str]) -> &'static [&'static str] {
+    let (mut image, mut audio, mut video, mut pdf) = (false, false, false, false);
+    for mime in mimes {
+        match mime_modality(mime) {
+            Some("image") => image = true,
+            Some("audio") => audio = true,
+            Some("video") => video = true,
+            Some("pdf") => pdf = true,
+            _ => {}
+        }
+    }
+    if audio && video {
+        TEXT_IMAGE_AUDIO_VIDEO
+    } else if video && pdf {
+        TEXT_IMAGE_VIDEO_PDF
+    } else if video {
+        TEXT_IMAGE_VIDEO
+    } else if pdf && image {
+        TEXT_IMAGE_PDF
+    } else if image {
+        TEXT_IMAGE
+    } else {
+        TEXT
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,13 +374,20 @@ mod tests {
         assert_eq!(flash.context_window, 1_048_576);
         assert_eq!(flash.max_output, 393_216);
         assert!(flash.supports_reasoning);
-        assert_eq!(flash.variants, REASONING_VARIANTS);
+        assert_eq!(flash.variants, EFFORT_LOW_HIGH_MAX);
         assert!(flash.supports_tools);
 
         let flint = model_spec("flint-v1.1-free").unwrap();
         assert_eq!(flint.context_window, 262_144);
         assert_eq!(flint.max_output, 262_144);
+        assert!(flint.supports_reasoning);
+        assert!(flint.variants.is_empty());
         assert!(flint.free);
+
+        let hy4 = model_spec("hy4-flash-free").unwrap();
+        assert_eq!(hy4.variants, EFFORT_NONE_HIGH);
+        let muse = model_spec("muse-ember-1.1-free").unwrap();
+        assert_eq!(muse.variants, EFFORT_MUSE);
 
         let savant = model_spec("subq-savant-1.4-free").unwrap();
         assert_eq!(savant.context_window, 4_194_304);
@@ -312,6 +398,22 @@ mod tests {
         assert!(!chat.supports_reasoning);
         assert!(chat.variants.is_empty());
         assert!(model_spec("totally-unknown").is_none());
+    }
+
+    #[test]
+    fn efforts_and_modalities_map_to_daemon_levels() {
+        assert_eq!(map_effort("none"), Some("low"));
+        assert_eq!(map_effort("MAX"), Some("high"));
+        assert_eq!(map_effort("medium"), Some("medium"));
+        assert_eq!(map_effort("bogus"), None);
+        assert_eq!(
+            modalities_from_mimes(&["text/plain", "image/png", "audio/wav", "video/mp4"]),
+            TEXT_IMAGE_AUDIO_VIDEO
+        );
+        assert_eq!(
+            modalities_from_mimes(&["text/plain", "application/pdf"]),
+            TEXT
+        );
     }
 
     #[test]

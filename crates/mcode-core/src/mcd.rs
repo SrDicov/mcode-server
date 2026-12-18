@@ -1288,6 +1288,8 @@ pub struct ModelEntry<'a> {
     pub context_window: u32,
     pub max_output: u32,
     pub supports_reasoning: bool,
+    /// Reasoning efforts accepted by the model; empty omits the field.
+    pub efforts: &'a [&'a str],
 }
 
 /// Writes `model.list` result line.
@@ -1313,6 +1315,16 @@ pub fn write_model_list_result(
             w.write_u64(u64::from(m.max_output))?;
             w.write_bytes(b",\"supports_reasoning\":")?;
             w.write_bool(m.supports_reasoning)?;
+            if !m.efforts.is_empty() {
+                w.write_bytes(b",\"efforts\":[")?;
+                for (j, e) in m.efforts.iter().enumerate() {
+                    if j > 0 {
+                        w.push(b',')?;
+                    }
+                    w.write_json_str(e)?;
+                }
+                w.push(b']')?;
+            }
             w.push(b'}')?;
         }
         w.write_bytes(b"]}}\n")

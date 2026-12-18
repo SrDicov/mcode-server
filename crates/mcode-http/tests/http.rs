@@ -650,6 +650,7 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     let workdir = root.join("repo");
     fs::create_dir_all(&sessions_dir).unwrap();
     fs::create_dir_all(&workdir).unwrap();
+    fs::write(workdir.join("hello.txt"), b"hi").unwrap();
     fs::write(state_dir.join("auth"), b"provider-secret").unwrap();
     let sock_path = root.join("ctl.sock");
 
@@ -812,6 +813,46 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     let agents: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(agents["data"][0]["id"], "build");
     assert_eq!(agents["data"][0]["mode"], "primary");
+    assert_eq!(
+        agents["data"][0]["request"]["settings"],
+        serde_json::json!({})
+    );
+    assert_eq!(
+        agents["data"][0]["permissions"][0],
+        serde_json::json!({"action": "*", "resource": "*", "effect": "allow"})
+    );
+
+    let wd = workdir.to_str().unwrap();
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        &format!("/api/fs/list?location%5Bdirectory%5D={wd}"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200, "fs list location failed: {b}");
+    let list: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(list["location"]["directory"], wd);
+    assert_eq!(list["data"][0]["path"], "hello.txt");
+
+    let (s, _, _) = http_call(
+        port,
+        "GET",
+        "/api/fs/list?location%5Bdirectory%5D=/etc",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 404, "location outside workdir must fail closed");
+
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        &format!("/api/fs/read/hello.txt?location%5Bdirectory%5D={wd}"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    assert_eq!(b, "hi");
 
     for path in [
         "/api/skill",

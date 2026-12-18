@@ -434,6 +434,7 @@ pub struct DaemonReactor {
     retained_turns: Vec<RetainedTurn>,
     scratch: Option<IoSlot>,
     started_at: Instant,
+    discovered: bool,
     landlock_abi: u8,
     cgroup_kill: bool,
     draining: bool,
@@ -495,6 +496,7 @@ impl DaemonReactor {
             retained_turns: Vec::new(),
             scratch: None,
             started_at: Instant::now(),
+            discovered: false,
             landlock_abi: detect_landlock_abi(),
             cgroup_kill: detect_cgroup_kill(),
             draining: false,
@@ -984,10 +986,30 @@ impl DaemonReactor {
             }
             Method::TurnCancel => self.handle_turn_cancel(req_id, env.params_raw, out),
             Method::ModelList => {
+                // Discover real metadata from the providers' catalogs once,
+                // lazily, so cold boot stays TLS-free. Best effort.
+                if !self.discovered {
+                    self.discovered = true;
+                    if std::env::var("MCODE_DISCOVER").ok().as_deref() != Some("0")
+                        && let Err(e) =
+                            crate::discover::refresh(&mut self.cfg.providers, &mut self.tls)
+                    {
+                        eprintln!("mcode-daemon: provider discovery skipped: {e}");
+                    }
+                }
                 let mut entries: Vec<ModelEntry<'_>> = Vec::new();
+                let effort_owned: Vec<Vec<&str>> = self
+                    .cfg
+                    .providers
+                    .iter()
+                    .flat_map(|p| p.models.iter())
+                    .map(|m| m.efforts.iter().map(String::as_str).collect())
+                    .collect();
+                let mut ei = 0;
                 for p in &self.cfg.providers {
                     for m in &p.models {
                         if entries.iter().any(|e| e.id == m.id) {
+                            ei += 1;
                             continue;
                         }
                         entries.push(ModelEntry {
@@ -995,7 +1017,9 @@ impl DaemonReactor {
                             context_window: m.context_window,
                             max_output: m.max_output,
                             supports_reasoning: m.supports_reasoning,
+                            efforts: &effort_owned[ei],
                         });
+                        ei += 1;
                     }
                 }
                 if let Some(pos) = entries.iter().position(|e| e.id == self.cfg.default_model) {
@@ -2759,6 +2783,9 @@ mod tests {
                     max_output: 8_192,
                     supports_reasoning: false,
                     input: &["text"],
+                    efforts: Vec::new(),
+                    wallet_only: false,
+                    source: "config",
                 }],
             }],
             default_provider: Some("test".into()),
@@ -2962,6 +2989,9 @@ mod tests {
                     max_output: 8_192,
                     supports_reasoning: false,
                     input: &["text"],
+                    efforts: Vec::new(),
+                    wallet_only: false,
+                    source: "config",
                 }],
             }],
             default_provider: Some("test".into()),
@@ -3076,6 +3106,9 @@ mod tests {
                     max_output: 8_192,
                     supports_reasoning: false,
                     input: &["text"],
+                    efforts: Vec::new(),
+                    wallet_only: false,
+                    source: "config",
                 }],
             }],
             default_provider: Some("test".into()),
@@ -3722,6 +3755,9 @@ mod tests {
                         max_output: 393_216,
                         supports_reasoning: true,
                         input: &["text"],
+                        efforts: Vec::new(),
+                        wallet_only: false,
+                        source: "config",
                     }],
                 },
                 crate::config::ProviderEntry {
@@ -3736,6 +3772,9 @@ mod tests {
                             max_output: 65_536,
                             supports_reasoning: true,
                             input: &["text", "image"],
+                            efforts: Vec::new(),
+                            wallet_only: false,
+                            source: "config",
                         },
                         crate::config::ModelEntry {
                             id: "deepseek-v4-pro".into(),
@@ -3743,6 +3782,9 @@ mod tests {
                             max_output: 131_072,
                             supports_reasoning: true,
                             input: &["text"],
+                            efforts: Vec::new(),
+                            wallet_only: false,
+                            source: "config",
                         },
                     ],
                 },

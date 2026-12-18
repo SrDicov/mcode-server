@@ -147,17 +147,21 @@ prints `CGROUP_DELEGATED_PASS`.
 
 ## Runtime / config contract
 
-- Daemon flags: `--sock`, `--state-dir`, `--standalone`, `--yolo`, `--base-url`,
-  `--model`, `--effort low|medium|high`. Env: `MCODE_BASE_URL`, `MCODE_MODEL`,
-  `MCODE_EFFORT`, `MCODE_STATE_DIR`, `MCODE_SOCK`.
+- Daemon flags: `--sock`, `--state-dir`, `--standalone`, `--yolo`, `--workdir`,
+  `--effort low|medium|high`. Env: `MCODE_EFFORT`, `MCODE_STATE_DIR`,
+  `MCODE_SOCK`, `MCODE_WORKDIR`, `MCODE_DISCOVER` (`0` disables catalog discovery).
 - CLI: `mcode-cli [--sock PATH] <ask|models|sessions|health|doctor|migrate>`.
   `ask` without a TTY fails closed unless `--yolo`; `migrate --from <clarkode> --to <mcode>`.
 - `--standalone` isolates socket/state under `/tmp/mcode-test-<pid>` and must not
   touch `~/.mcode` or `XDG_RUNTIME_DIR`.
 - State dir is `~/.mcode/` (`MCODE_STATE_DIR`), isolated from `~/.clarkode/`
   (`CLARKODE_STATE_DIR` is only the migrator source).
-- API key order: `MCODE_API_KEY` > `DEEPSEEK_API_KEY` > `OPENAI_API_KEY` >
-  `~/.mcode/auth` (`0600`). No D-Bus/keyring.
+- Providers are declared in `config.json` `providers[]` (`id`, `name`,
+  `base_url`, `api_key`/`api_key_env`, `models[]` with optional
+  `context`/`output`/`vision`); `default_provider` picks the default model. There
+  are no `--base-url`/`--model` flags and no `MCODE_BASE_URL/MODEL/MODELS/API_KEY/
+  OFFICIAL_*` env. The daemon discovers model metadata from each provider's
+  `GET /v1/models` + public catalog on the first `model.list` (best effort).
 - Config: `MCODE_CONFIG` (non-empty) wins and **disables** project overlay;
   otherwise `$XDG_CONFIG_HOME/mcode/config.json` / `~/.config/mcode/config.json`.
   Project `<workdir>/.mcode/config.json` is untrusted: only `permissions` and

@@ -159,6 +159,8 @@ pub struct McdModelEntry {
     pub max_output: u32,
     #[serde(default)]
     pub supports_reasoning: bool,
+    #[serde(default)]
+    pub efforts: Vec<String>,
 }
 
 #[derive(Deserialize)]

@@ -412,3 +412,28 @@ Pendiente: adapters (tg/wa/wa-cloud/tg-user leen `providers` para ASR/OCR en vez
 `MCODE_OFFICIAL_*`); `mcode-http` usa el provider de `providers`; scripts de gates
 (`measure_mem.sh`, `smoke_aarch64.sh`) y `tear-mbt` que arrancan el daemon con env;
 docs (`README.md`, `AGENTS.md`, `deploy/README.md`); OpenKodo en `config.json`.
+
+## Checkpoint 2026-12-17 (ronda 3) — descubrimiento automático de modelos
+
+Problema: los modelos de OpenKodo se listaban mal (reasoning=false, sin efforts,
+contexto repetido) porque los metí a mano en config.json. Debe detectarse solo.
+
+Hecho:
+- `mcode-core::model_caps::ModelSpec` gana `wallet_only` y helpers `context()` /
+  `supports_effort()`; los efforts reales de OpenKodo viven ahí
+  (`none|low|high|max` → `low|high`; `low|medium|high`; muse `minimal..max`).
+- `mcode-daemon/src/discover.rs`: consulta `GET {base}/v1/models` (auth) y
+  `GET {base root}/api/public/models` (catálogo) con la misma pila TLS del reactor
+  (`UpstreamTransport`, poll con deadline), y fusiona contexto, salida máxima,
+  vision, efforts mapeados y wallet_only sobre lo declarado. Best effort: si no hay
+  red, se conserva lo de config. Tests unitarios del parseo/merge y de las URLs.
+- Es **perezoso**: se ejecuta una sola vez al primer `model.list` (campo
+  `discovered` en `DaemonReactor`), no en `bind`, para no cargar TLS en frío
+  (la ronda anterior subió `cold_idle` a 1328 KiB > 1228 y falló el gate).
+  `MCODE_DISCOVER=0` lo desactiva; tear-mbt lo fija a 0 (su mock cuenta peticiones).
+- `model.list` (mcd/1) añade `efforts[]` opcional por modelo; `mcode-http` los usa
+  en `variants` en vez de solo el spec estático.
+- config.json del usuario: OpenKodo queda con solo `id` por modelo; el resto se
+  descubre.
+
+Pendiente: confirmar `MEMORY_GATES_PASS` con el descubrimiento perezoso; commit.

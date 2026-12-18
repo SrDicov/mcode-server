@@ -241,6 +241,10 @@ fn start_mock_telegram_server() -> (
 }
 
 fn main() {
+    // The mock upstreams count requests; discovery would add catalog probes
+    // that this behavioral test does not model, so it stays off here.
+    // SAFETY: single-threaded setup before any test thread is spawned.
+    unsafe { std::env::set_var("MCODE_DISCOVER", "0") };
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()

@@ -15,6 +15,10 @@ pub struct ProviderConfig<'a> {
     pub api_key: Option<&'a str>,
     /// Advertised model ids served by this provider.
     pub models: &'a [&'a str],
+    /// Reasoning efforts the provider advertises for the models (discovered).
+    pub efforts: &'a [&'a str],
+    /// Per-model context/output overrides keyed by model id (discovered).
+    pub limits: &'a [(&'a str, u32, u32)],
 }
 
 /// One `providers[]` entry as written in `config.json`.
@@ -74,6 +78,8 @@ mod tests {
                 base_url: "https://a/v1",
                 api_key: Some("ka"),
                 models: A_MODELS,
+                efforts: &[],
+                limits: &[],
             },
             ProviderConfig {
                 id: "b",
@@ -81,6 +87,8 @@ mod tests {
                 base_url: "https://b/v1",
                 api_key: None,
                 models: B_MODELS,
+                efforts: &[],
+                limits: &[],
             },
         ];
         assert_eq!(provider_for_model(&providers, "a2").unwrap().id, "a");

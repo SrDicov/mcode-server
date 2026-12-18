@@ -870,6 +870,7 @@ enum PendingOpKind {
         title_override: Option<String>,
         requested_model: Option<String>,
         requested_effort: Option<&'static str>,
+        requested_variant: Option<String>,
     },
     SessionSetModelAfterCreate {
         ver: ApiVer,
@@ -883,6 +884,7 @@ enum PendingOpKind {
     SessionSwitchModel {
         name: String,
         effort: Option<&'static str>,
+        variant: Option<String>,
     },
     SessionSwitchEffort {
         name: String,
@@ -1665,17 +1667,20 @@ impl HttpServer {
                     .find(|(k, _)| k == "path")
                     .map(|(_, v)| v.as_str())
                     .unwrap_or("");
-                match list_dir_entries(Path::new(&self.cfg.workdir), rel) {
-                    Ok(entries) => {
-                        let resp = FsListOut {
-                            location: LocationPublicRef {
-                                directory: &self.cfg.workdir,
-                            },
-                            data: entries,
-                        };
-                        let raw = encode_json_http(200, &resp, ka);
-                        self.send_raw_http(client_id, &raw, ka);
-                    }
+                match fs_location_root(&self.cfg.workdir, &req) {
+                    Ok((root, display)) => match list_dir_entries(&root, rel) {
+                        Ok(entries) => {
+                            let resp = FsListOut {
+                                location: LocationPublicRef {
+                                    directory: &display,
+                                },
+                                data: entries,
+                            };
+                            let raw = encode_json_http(200, &resp, ka);
+                            self.send_raw_http(client_id, &raw, ka);
+                        }
+                        Err(e) => self.send_client_error(client_id, ka, 404, &e),
+                    },
                     Err(e) => self.send_client_error(client_id, ka, 404, &e),
                 }
             }
@@ -1686,27 +1691,34 @@ impl HttpServer {
                     .find(|(k, _)| k == "query")
                     .map(|(_, v)| v.as_str())
                     .unwrap_or("");
-                match find_entries(Path::new(&self.cfg.workdir), query) {
-                    Ok(entries) => {
-                        let resp = FsListOut {
-                            location: LocationPublicRef {
-                                directory: &self.cfg.workdir,
-                            },
-                            data: entries,
-                        };
-                        let raw = encode_json_http(200, &resp, ka);
-                        self.send_raw_http(client_id, &raw, ka);
-                    }
+                match fs_location_root(&self.cfg.workdir, &req) {
+                    Ok((root, display)) => match find_entries(&root, query) {
+                        Ok(entries) => {
+                            let resp = FsListOut {
+                                location: LocationPublicRef {
+                                    directory: &display,
+                                },
+                                data: entries,
+                            };
+                            let raw = encode_json_http(200, &resp, ka);
+                            self.send_raw_http(client_id, &raw, ka);
+                        }
+                        Err(e) => self.send_client_error(client_id, ka, 404, &e),
+                    },
                     Err(e) => self.send_client_error(client_id, ka, 404, &e),
                 }
             }
             (_, path) if m == "GET" && path.starts_with("/api/fs/read/") => {
                 let rel = percent_decode(path.strip_prefix("/api/fs/read/").unwrap_or(""));
-                match read_workdir_file(Path::new(&self.cfg.workdir), &rel) {
-                    Ok(bytes) => {
-                        let resp = build_http_response(200, "application/octet-stream", &bytes, ka);
-                        self.send_raw_http(client_id, &resp, ka);
-                    }
+                match fs_location_root(&self.cfg.workdir, &req) {
+                    Ok((root, _)) => match read_workdir_file(&root, &rel) {
+                        Ok(bytes) => {
+                            let resp =
+                                build_http_response(200, "application/octet-stream", &bytes, ka);
+                            self.send_raw_http(client_id, &resp, ka);
+                        }
+                        Err(e) => self.send_client_error(client_id, ka, 404, &e),
+                    },
                     Err(e) => self.send_client_error(client_id, ka, 404, &e),
                 }
             }
@@ -2233,6 +2245,11 @@ impl HttpServer {
                     .as_ref()
                     .and_then(|m| m.variant())
                     .and_then(map_variant_to_effort);
+                let variant = req
+                    .model
+                    .as_ref()
+                    .and_then(|m| m.variant())
+                    .map(str::to_string);
                 if let Err(e) = self.pool.ensure_session_stream(&name) {
                     let status = if e.contains("E_NOT_FOUND") { 404 } else { 503 };
                     self.send_client_error(client_id, ka, status, &e);
@@ -2254,6 +2271,7 @@ impl HttpServer {
                     PendingOpKind::SessionSwitchModel {
                         name: name.clone(),
                         effort,
+                        variant,
                     },
                 );
             }
@@ -2326,6 +2344,11 @@ impl HttpServer {
         };
 
         let requested_model = req.model.as_ref().map(|m| m.model_id().to_string());
+        let requested_variant = req
+            .model
+            .as_ref()
+            .and_then(|m| m.variant())
+            .map(str::to_string);
         let requested_effort = req
             .model
             .as_ref()
@@ -2348,6 +2371,7 @@ impl HttpServer {
                 title_override,
                 requested_model,
                 requested_effort,
+                requested_variant,
             },
         );
     }
@@ -2785,7 +2809,13 @@ impl HttpServer {
                 }
                 if model_default {
                     let info = ml.models.first().map(|m| {
-                        v2_model_info(&m.id, m.context_window, m.max_output, m.supports_reasoning)
+                        v2_model_info(
+                            &m.id,
+                            m.context_window,
+                            m.max_output,
+                            m.supports_reasoning,
+                            &m.efforts,
+                        )
                     });
                     #[derive(Serialize)]
                     struct DefResp<'a> {
@@ -2816,6 +2846,7 @@ impl HttpServer {
                                 m.context_window,
                                 m.max_output,
                                 m.supports_reasoning,
+                                &m.efforts,
                             )
                         })
                         .collect();
@@ -2841,7 +2872,13 @@ impl HttpServer {
                 for m in &ml.models {
                     model_map.insert(
                         m.id.as_str(),
-                        v2_model_info(&m.id, m.context_window, m.max_output, m.supports_reasoning),
+                        v2_model_info(
+                            &m.id,
+                            m.context_window,
+                            m.max_output,
+                            m.supports_reasoning,
+                            &m.efforts,
+                        ),
                     );
                 }
                 let prov = V2ProviderInfo {
@@ -2976,6 +3013,7 @@ impl HttpServer {
                 title_override,
                 requested_model,
                 requested_effort,
+                requested_variant,
             } => {
                 let Ok(summary) = serde_json::from_str::<McdSessionSummary>(&raw) else {
                     self.send_client_error(cid, ka, 502, "Bad session.create result");
@@ -2990,6 +3028,14 @@ impl HttpServer {
                 }
                 self.session_models
                     .insert(name.clone(), summary.model.clone());
+                match requested_variant {
+                    Some(v) => {
+                        self.session_efforts.insert(name.clone(), v);
+                    }
+                    None => {
+                        self.session_efforts.remove(&name);
+                    }
+                }
                 let _ = self.pool.ensure_session_stream(&name);
                 let effort = requested_effort.filter(|e| *e != summary.effort);
                 if let Some(model) = requested_model.filter(|m| m != &summary.model) {
@@ -3094,13 +3140,25 @@ impl HttpServer {
                 self.broadcast_sse(&ev);
                 self.reply_session_info(cid, ka, ver, &summary);
             }
-            PendingOpKind::SessionSwitchModel { name, effort } => {
+            PendingOpKind::SessionSwitchModel {
+                name,
+                effort,
+                variant,
+            } => {
                 #[derive(serde::Deserialize)]
                 struct ModelState {
                     model: String,
                 }
                 if let Ok(ms) = serde_json::from_str::<ModelState>(&raw) {
                     self.session_models.insert(name.clone(), ms.model);
+                }
+                match variant {
+                    Some(v) => {
+                        self.session_efforts.insert(name.clone(), v);
+                    }
+                    None => {
+                        self.session_efforts.remove(&name);
+                    }
                 }
                 if let Some(effort) = effort {
                     #[derive(Serialize)]
@@ -3137,6 +3195,14 @@ impl HttpServer {
                 self.cached_default_model = summary.model.clone();
                 self.session_models
                     .insert(name.clone(), summary.model.clone());
+                match variant_for_effort(&summary.model, &summary.effort) {
+                    Some(v) => {
+                        self.session_efforts.insert(name.clone(), v);
+                    }
+                    None => {
+                        self.session_efforts.remove(&name);
+                    }
+                }
                 let _ = name;
                 self.reply_session_info(cid, ka, ver, &summary);
             }
@@ -3153,6 +3219,7 @@ impl HttpServer {
                 self.wal.invalidate(&name);
                 self.titles.remove(&name);
                 self.session_models.remove(&name);
+                self.session_efforts.remove(&name);
                 let ev = self.sse.session_deleted(&name);
                 self.broadcast_sse(&ev);
                 match ver {
@@ -3507,6 +3574,7 @@ impl HttpServer {
         }
         #[derive(Serialize)]
         struct RequestOverlay<'a> {
+            settings: HashMap<&'a str, &'a str>,
             headers: HashMap<&'a str, &'a str>,
             body: HashMap<&'a str, &'a str>,
         }
@@ -3534,13 +3602,35 @@ impl HttpServer {
             id: DEFAULT_AGENT_ID,
             name: DEFAULT_AGENT_ID,
             request: RequestOverlay {
+                settings: HashMap::new(),
                 headers: HashMap::new(),
                 body: HashMap::new(),
             },
             description: "M-Code default agent",
             mode: "primary",
             hidden: false,
-            permissions: Vec::new(),
+            permissions: vec![
+                PermissionRule {
+                    action: "*",
+                    resource: "*",
+                    effect: "allow",
+                },
+                PermissionRule {
+                    action: "read",
+                    resource: "*.env",
+                    effect: "ask",
+                },
+                PermissionRule {
+                    action: "read",
+                    resource: "*.env.*",
+                    effect: "ask",
+                },
+                PermissionRule {
+                    action: "read",
+                    resource: "*.env.example",
+                    effect: "allow",
+                },
+            ],
         };
         let location = LocationPublicRef {
             directory: &self.cfg.workdir,
@@ -3793,13 +3883,39 @@ struct FsListOut<'a> {
     data: Vec<FsEntryOut>,
 }
 
+fn fs_location_root(workdir: &str, req: &ParsedHttpReq) -> Result<(PathBuf, String), String> {
+    let root = fs::canonicalize(workdir).map_err(|e| format!("workdir unavailable: {e}"))?;
+    let Some(loc) = req
+        .query
+        .iter()
+        .find(|(k, _)| k == "location[directory]")
+        .map(|(_, v)| v.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((root, workdir.to_string()));
+    };
+    let requested = Path::new(loc);
+    if !requested.is_absolute() {
+        return Err("location directory must be absolute".into());
+    }
+    let canon = fs::canonicalize(requested).map_err(|_| "location not found".to_string())?;
+    if !canon.starts_with(&root) {
+        return Err("location directory escapes workdir".into());
+    }
+    Ok((canon, loc.to_string()))
+}
+
 fn resolve_workdir_path(workdir: &Path, rel: &str) -> Result<PathBuf, String> {
     let root = fs::canonicalize(workdir).map_err(|e| format!("workdir unavailable: {e}"))?;
-    let cleaned = rel.trim().trim_start_matches('/');
-    if cleaned.is_empty() {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
         return Ok(root);
     }
-    let candidate = root.join(cleaned);
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        root.join(trimmed)
+    };
     let canon = fs::canonicalize(&candidate).map_err(|_| "path not found".to_string())?;
     if !canon.starts_with(&root) {
         return Err("path escapes workdir".into());
@@ -3808,12 +3924,17 @@ fn resolve_workdir_path(workdir: &Path, rel: &str) -> Result<PathBuf, String> {
 }
 
 fn list_dir_entries(workdir: &Path, rel: &str) -> Result<Vec<FsEntryOut>, String> {
+    let root = fs::canonicalize(workdir).map_err(|e| format!("workdir unavailable: {e}"))?;
     let dir = resolve_workdir_path(workdir, rel)?;
     let meta = fs::metadata(&dir).map_err(|_| "path not found".to_string())?;
     if !meta.is_dir() {
         return Err("path is not a directory".into());
     }
-    let base = rel.trim().trim_matches('/');
+    let base = dir
+        .strip_prefix(&root)
+        .map_err(|_| "path escapes workdir".to_string())?
+        .to_string_lossy()
+        .into_owned();
     let mut entries: Vec<FsEntryOut> = Vec::new();
     let rd = fs::read_dir(&dir).map_err(|e| format!("read dir: {e}"))?;
     for ent in rd.flatten().take(2000) {
@@ -3947,6 +4068,18 @@ fn build_v1_session_info<'a>(
     }
 }
 
+/// Finds the real variant id a model advertises for an internal effort level.
+fn variant_for_effort(model: &str, effort: &str) -> Option<String> {
+    let candidates: &[&str] = match mcode_core::model_caps::model_spec(model) {
+        Some(spec) if !spec.variants.is_empty() => spec.variants,
+        _ => return None,
+    };
+    candidates
+        .iter()
+        .find(|v| map_variant_to_effort(v) == Some(effort))
+        .map(|v| (*v).to_string())
+}
+
 fn map_variant_to_effort(variant: &str) -> Option<&'static str> {
     match variant.trim().to_ascii_lowercase().as_str() {
         "none" | "minimal" | "low" => Some("low"),
@@ -3961,6 +4094,7 @@ fn v2_model_info<'a>(
     context: u32,
     output: u32,
     supports_reasoning: bool,
+    discovered_efforts: &'a [String],
 ) -> V2ModelInfo<'a> {
     let spec = mcode_core::model_caps::model_spec(id);
     let caps = mcode_core::model_caps::model_caps(id);
@@ -3969,22 +4103,22 @@ fn v2_model_info<'a>(
     let context = spec.map_or(context, |s| s.context_window);
     let output = spec.map_or(output, |s| s.max_output);
     let supports_reasoning = spec.map_or(supports_reasoning, |s| s.supports_reasoning);
-    let variants = if supports_reasoning {
-        spec.map(|s| {
-            s.variants
-                .iter()
-                .map(|v| V2ModelVariant {
-                    id: v,
-                    settings: V2ModelVariantSettings {
-                        reasoning_effort: v,
-                    },
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let effort_ids: Vec<&str> = if !discovered_efforts.is_empty() {
+        discovered_efforts.iter().map(String::as_str).collect()
+    } else if supports_reasoning {
+        spec.map(|s| s.variants.to_vec()).unwrap_or_default()
     } else {
         Vec::new()
     };
+    let variants: Vec<V2ModelVariant<'_>> = effort_ids
+        .iter()
+        .map(|v| V2ModelVariant {
+            id: v,
+            settings: V2ModelVariantSettings {
+                reasoning_effort: v,
+            },
+        })
+        .collect();
     let cost = if spec.is_some_and(|s| s.free) {
         vec![V2ModelCost {
             input: 0.0,

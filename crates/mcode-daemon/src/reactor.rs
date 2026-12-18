@@ -219,24 +219,31 @@ pub struct DaemonConfig {
     pub state_dir: PathBuf,
     pub standalone: bool,
     pub yolo: bool,
-    pub base_url: BaseUrl,
     pub default_model: String,
     pub default_effort: String,
-    pub api_key: Option<String>,
-    pub official_base_url: BaseUrl,
-    pub official_api_key: Option<String>,
-    pub official_models: Vec<String>,
+    /// Declared upstreams from `config.json`; empty means no provider is configured.
+    pub providers: Vec<crate::config::ProviderEntry>,
+    pub default_provider: Option<String>,
     pub version: &'static str,
     pub workdir: PathBuf,
 }
 
 impl DaemonConfig {
-    fn upstream_for_model(&self, model: &str) -> (&BaseUrl, Option<&str>) {
-        if self.official_api_key.is_some() && self.official_models.iter().any(|m| m == model) {
-            (&self.official_base_url, self.official_api_key.as_deref())
-        } else {
-            (&self.base_url, self.api_key.as_deref())
-        }
+    /// Resolves `(base_url, api_key)` for `model`: the provider that lists it,
+    /// else the default provider, else the first provider. `None` when no
+    /// provider is configured.
+    fn upstream_for_model(&self, model: &str) -> Option<(&str, Option<&str>)> {
+        let p = self
+            .providers
+            .iter()
+            .find(|p| p.models.iter().any(|m| m.id == model))
+            .or_else(|| {
+                self.default_provider
+                    .as_deref()
+                    .and_then(|id| self.providers.iter().find(|p| p.id == id))
+            })
+            .or_else(|| self.providers.first())?;
+        Some((&p.base_url, p.api_key.as_deref()))
     }
 }
 
@@ -977,36 +984,23 @@ impl DaemonReactor {
             }
             Method::TurnCancel => self.handle_turn_cancel(req_id, env.params_raw, out),
             Method::ModelList => {
-                let env_models = std::env::var("MCODE_MODELS").ok();
-                let mut catalog =
-                    crate::session::model_catalog(env_models.as_deref(), &self.cfg.default_model);
-                if self.cfg.official_api_key.is_some() {
-                    for id in &self.cfg.official_models {
-                        if !catalog.iter().any(|(known, ..)| known == id) {
-                            let spec = mcode_core::model_caps::model_spec(id);
-                            let (context_window, max_output, supports_reasoning) = spec
-                                .map(|s| (s.context_window, s.max_output, s.supports_reasoning))
-                                .unwrap_or((1_048_576, 393_216, true));
-                            catalog.push((
-                                id.clone(),
-                                context_window,
-                                max_output,
-                                supports_reasoning,
-                            ));
+                let mut entries: Vec<ModelEntry<'_>> = Vec::new();
+                for p in &self.cfg.providers {
+                    for m in &p.models {
+                        if entries.iter().any(|e| e.id == m.id) {
+                            continue;
                         }
+                        entries.push(ModelEntry {
+                            id: &m.id,
+                            context_window: m.context_window,
+                            max_output: m.max_output,
+                            supports_reasoning: m.supports_reasoning,
+                        });
                     }
                 }
-                let entries: Vec<ModelEntry<'_>> = catalog
-                    .iter()
-                    .map(
-                        |(id, context_window, max_output, supports_reasoning)| ModelEntry {
-                            id,
-                            context_window: *context_window,
-                            max_output: *max_output,
-                            supports_reasoning: *supports_reasoning,
-                        },
-                    )
-                    .collect();
+                if let Some(pos) = entries.iter().position(|e| e.id == self.cfg.default_model) {
+                    entries.rotate_left(pos);
+                }
                 write_model_list_result(out, req_id, &entries)
                     .map_err(|c| Error::Mcd(c, "model.list overflow".into()))
             }
@@ -1480,9 +1474,24 @@ impl DaemonReactor {
         };
         let tools = self.tools_json_for_session(pt.session_id);
         let model = self.sessions.sessions[sidx].model.clone();
-        let (base_url, api_key) = self.cfg.upstream_for_model(&model);
+        let Some((base_url, api_key)) = self.cfg.upstream_for_model(&model) else {
+            self.finish_parked_error(
+                pt,
+                ErrorCode::Internal,
+                "no provider configured for model".to_string(),
+            );
+            return;
+        };
+        let Ok(base_url) = BaseUrl::parse(base_url) else {
+            self.finish_parked_error(
+                pt,
+                ErrorCode::Internal,
+                "invalid provider base url".to_string(),
+            );
+            return;
+        };
         let req_bytes = match build_chat_http_request_with_media(
-            base_url,
+            &base_url,
             api_key,
             &model,
             &self.sessions.sessions[sidx].messages,
@@ -1498,7 +1507,6 @@ impl DaemonReactor {
                 return;
             }
         };
-        let base_url = base_url.clone();
         let io_slot = match self.pool.acquire() {
             Ok(s) => s,
             Err(e) => {
@@ -1947,7 +1955,14 @@ impl DaemonReactor {
         let sid = self.sessions.sessions[sidx].session_id;
         let tools_json = self.tools_json_for_session(sid);
         let model = self.sessions.sessions[sidx].model.clone();
-        let (base_url, api_key) = self.cfg.upstream_for_model(&model);
+        let Some((base_url, api_key)) = self.cfg.upstream_for_model(&model) else {
+            return Err(Error::Mcd(
+                ErrorCode::Internal,
+                "no provider configured for model".into(),
+            ));
+        };
+        let base_url =
+            BaseUrl::parse(base_url).map_err(|e| Error::Mcd(ErrorCode::Internal, e.to_string()))?;
         let extra = TranscriptMsg {
             seq: self.sessions.sessions[sidx].next_seq,
             role: Role::User,
@@ -1957,7 +1972,7 @@ impl DaemonReactor {
             tool_call_id: None,
         };
         let req_bytes = build_chat_http_request_with_media(
-            base_url,
+            &base_url,
             api_key,
             &model,
             &self.sessions.sessions[sidx].messages,
@@ -1967,7 +1982,6 @@ impl DaemonReactor {
             &self.cfg.workdir,
             Some(&self.sessions.sessions[sidx].effort),
         )?;
-        let base_url = base_url.clone();
         let seq = self.sessions.sessions[sidx].begin_user_turn(turn_id, prompt, media, wal_max)?;
         let io_slot = self.pool.acquire()?;
         if let Some(slot) = self.sessions.slab.slots.get_mut(slot_idx as usize) {
@@ -2704,7 +2718,7 @@ fn emit_slices_into_client(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_OFFICIAL_BASE_URL, now_ms};
+    use crate::session::{DEFAULT_EFFORT, DEFAULT_MODEL, now_ms};
     use std::fs::File;
     use std::io::{BufRead, Read};
     use std::net::TcpListener;
@@ -2732,13 +2746,22 @@ mod tests {
             state_dir,
             standalone: true,
             yolo: false,
-            base_url: BaseUrl::parse(base_url).unwrap(),
             default_model: DEFAULT_MODEL.to_string(),
             default_effort: DEFAULT_EFFORT.to_string(),
-            api_key: Some("test-key".into()),
-            official_base_url: BaseUrl::parse(DEFAULT_OFFICIAL_BASE_URL).unwrap(),
-            official_api_key: None,
-            official_models: Vec::new(),
+            providers: vec![crate::config::ProviderEntry {
+                id: "test".into(),
+                name: "Test".into(),
+                base_url: base_url.to_string(),
+                api_key: Some("test-key".into()),
+                models: vec![crate::config::ModelEntry {
+                    id: DEFAULT_MODEL.to_string(),
+                    context_window: 128_000,
+                    max_output: 8_192,
+                    supports_reasoning: false,
+                    input: &["text"],
+                }],
+            }],
+            default_provider: Some("test".into()),
             version: "0.1.0",
             workdir: std::env::current_dir().unwrap(),
         };
@@ -2926,13 +2949,22 @@ mod tests {
             state_dir: state_dir.clone(),
             standalone: false,
             yolo: false,
-            base_url: BaseUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
             default_model: DEFAULT_MODEL.to_string(),
             default_effort: DEFAULT_EFFORT.to_string(),
-            api_key: Some("test-key".into()),
-            official_base_url: BaseUrl::parse(DEFAULT_OFFICIAL_BASE_URL).unwrap(),
-            official_api_key: None,
-            official_models: Vec::new(),
+            providers: vec![crate::config::ProviderEntry {
+                id: "test".into(),
+                name: "Test".into(),
+                base_url: format!("http://127.0.0.1:{port}"),
+                api_key: Some("test-key".into()),
+                models: vec![crate::config::ModelEntry {
+                    id: DEFAULT_MODEL.to_string(),
+                    context_window: 128_000,
+                    max_output: 8_192,
+                    supports_reasoning: false,
+                    input: &["text"],
+                }],
+            }],
+            default_provider: Some("test".into()),
             version: "0.1.0",
             workdir: std::env::current_dir().unwrap(),
         };
@@ -3031,13 +3063,22 @@ mod tests {
             state_dir,
             standalone: true,
             yolo,
-            base_url: BaseUrl::parse(base_url).unwrap(),
             default_model: DEFAULT_MODEL.to_string(),
             default_effort: DEFAULT_EFFORT.to_string(),
-            api_key: Some("test-key".into()),
-            official_base_url: BaseUrl::parse(DEFAULT_OFFICIAL_BASE_URL).unwrap(),
-            official_api_key: None,
-            official_models: Vec::new(),
+            providers: vec![crate::config::ProviderEntry {
+                id: "test".into(),
+                name: "Test".into(),
+                base_url: base_url.to_string(),
+                api_key: Some("test-key".into()),
+                models: vec![crate::config::ModelEntry {
+                    id: DEFAULT_MODEL.to_string(),
+                    context_window: 128_000,
+                    max_output: 8_192,
+                    supports_reasoning: false,
+                    input: &["text"],
+                }],
+            }],
+            default_provider: Some("test".into()),
             version: "0.1.0",
             workdir,
         };
@@ -3661,35 +3702,67 @@ mod tests {
     }
 
     #[test]
-    fn official_models_route_to_official_upstream_only_with_key() {
-        let mut cfg = DaemonConfig {
+    fn models_route_to_the_provider_that_lists_them_with_fallback() {
+        let cfg = DaemonConfig {
             sock_path: PathBuf::new(),
             state_dir: PathBuf::new(),
             standalone: true,
             yolo: false,
-            base_url: BaseUrl::parse("http://127.0.0.1:8090/v1").unwrap(),
             default_model: DEFAULT_MODEL.to_string(),
             default_effort: DEFAULT_EFFORT.to_string(),
-            api_key: Some("relay-key".into()),
-            official_base_url: BaseUrl::parse(DEFAULT_OFFICIAL_BASE_URL).unwrap(),
-            official_api_key: Some("official-key".into()),
-            official_models: vec!["deepseek-flash".into(), "deepseek-v4-pro".into()],
+            providers: vec![
+                crate::config::ProviderEntry {
+                    id: "relay".into(),
+                    name: "Relay".into(),
+                    base_url: "http://127.0.0.1:8090/v1".into(),
+                    api_key: Some("relay-key".into()),
+                    models: vec![crate::config::ModelEntry {
+                        id: "deepseek-v4.1-flash-free".into(),
+                        context_window: 1_048_576,
+                        max_output: 393_216,
+                        supports_reasoning: true,
+                        input: &["text"],
+                    }],
+                },
+                crate::config::ProviderEntry {
+                    id: "openkodo".into(),
+                    name: "OpenKodo".into(),
+                    base_url: "https://api.openkodo.ai/v1".into(),
+                    api_key: Some("official-key".into()),
+                    models: vec![
+                        crate::config::ModelEntry {
+                            id: "deepseek-flash".into(),
+                            context_window: 1_000_000,
+                            max_output: 65_536,
+                            supports_reasoning: true,
+                            input: &["text", "image"],
+                        },
+                        crate::config::ModelEntry {
+                            id: "deepseek-v4-pro".into(),
+                            context_window: 1_000_000,
+                            max_output: 131_072,
+                            supports_reasoning: true,
+                            input: &["text"],
+                        },
+                    ],
+                },
+            ],
+            default_provider: Some("relay".into()),
             version: "0.1.0",
             workdir: PathBuf::new(),
         };
-        let (url, key) = cfg.upstream_for_model("deepseek-flash");
-        assert_eq!(url.host_header(), "api.deepseek.com");
+        let (url, key) = cfg.upstream_for_model("deepseek-flash").unwrap();
+        assert!(url.contains("openkodo"));
         assert_eq!(key, Some("official-key"));
-        let (url, key) = cfg.upstream_for_model("deepseek-v4-pro");
-        assert_eq!(url.host_header(), "api.deepseek.com");
+        let (url, key) = cfg.upstream_for_model("deepseek-v4-pro").unwrap();
+        assert!(url.contains("openkodo"));
         assert_eq!(key, Some("official-key"));
-        let (url, key) = cfg.upstream_for_model("deepseek-v4.1-flash-free");
-        assert!(url.host_header().contains("127.0.0.1"));
+        let (url, key) = cfg.upstream_for_model("deepseek-v4.1-flash-free").unwrap();
+        assert!(url.contains("127.0.0.1"));
         assert_eq!(key, Some("relay-key"));
-
-        cfg.official_api_key = None;
-        let (url, key) = cfg.upstream_for_model("deepseek-flash");
-        assert!(url.host_header().contains("127.0.0.1"));
+        // Unknown model falls back to the default provider.
+        let (url, key) = cfg.upstream_for_model("mystery").unwrap();
+        assert!(url.contains("127.0.0.1"));
         assert_eq!(key, Some("relay-key"));
     }
 }

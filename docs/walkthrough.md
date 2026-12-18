@@ -385,3 +385,30 @@ reconstruyó y re-verificó todo el estado final:
 - Gates re-ejecutados: `cargo fmt --check` 0; `cargo clippy --workspace --all-targets
   -D warnings` 0; `cargo test --workspace` 164 passed / 0 failed; `tear-mbt`
   `TEAR_MBT_PASS`; `measure_mem.sh` `MEMORY_GATES_PASS`.
+
+## Checkpoint 2026-12-17 (ronda 2) — proveedores declarativos en config.json
+
+Decisión del usuario: lista plana `providers` en `config.json`, migrando a solo
+`config.json` (sin `MCODE_BASE_URL`/`MCODE_API_KEY`/`MCODE_MODELS`/`MCODE_OFFICIAL_*`
+ni `--base-url`/`--model` para proveedores), y "todo, adapters incluidos".
+
+Hecho (daemon + core):
+- `mcode-core/src/providers.rs` (`#![no_std]`): `ProviderConfig<'a>` + `provider_for_model`
+  / `provider_by_id` (contrato compartido). Test `routes_models_to_their_provider_and_reports_unknown`.
+- `mcode-daemon/src/config.rs`: `providers[]` y `default_provider` en `RawConfigFile`;
+  `ProviderEntry`/`ModelEntry`; `resolve_providers` valida ids, deduplica modelos y
+  rellena límites desde `model_caps` salvo `context`/`output`/`vision` declarados.
+- `DaemonConfig` ya no tiene `base_url/api_key/official_*`: `providers` + `default_provider`.
+  `upstream_for_model` enruta por modelo (fallback al proveedor por defecto/primero).
+- `parse_args` deriva el modelo por defecto del primer modelo del proveedor por defecto;
+  `--base-url/--model` y las env de proveedor eliminadas (`--effort` se mantiene).
+- `model.list` sirve el catálogo de `providers` (rotando el modelo por defecto primero).
+- Código muerto eliminado (`DEFAULT_BASE_URL`, `DEFAULT_OFFICIAL_*`, `resolve_api_key`,
+  `resolve_official_api_key`, `model_catalog`, `BUILTIN_MODELS`, `ModelSpec`) y sus tests.
+- `cargo check -p mcode-daemon --all-targets` sin warnings; `cargo test -p mcode-daemon`
+  56 passed / 0 failed.
+
+Pendiente: adapters (tg/wa/wa-cloud/tg-user leen `providers` para ASR/OCR en vez de
+`MCODE_OFFICIAL_*`); `mcode-http` usa el provider de `providers`; scripts de gates
+(`measure_mem.sh`, `smoke_aarch64.sh`) y `tear-mbt` que arrancan el daemon con env;
+docs (`README.md`, `AGENTS.md`, `deploy/README.md`); OpenKodo en `config.json`.

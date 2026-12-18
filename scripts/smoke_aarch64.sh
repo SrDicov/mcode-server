@@ -30,8 +30,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$QEMU" "$T/mcode-daemon" --sock "$tmp/sock" --state-dir "$tmp/state" \
-  --base-url http://127.0.0.1:9 >"$tmp/out" 2>"$tmp/err" &
+cfg="$tmp/config.json"
+printf '%s\n' '{"default_provider":"smoke","providers":[{"id":"smoke","name":"Smoke","base_url":"http://127.0.0.1:9","models":[{"id":"deepseek-chat"}]}]}' >"$cfg"
+
+MCODE_CONFIG="$cfg" "$QEMU" "$T/mcode-daemon" --sock "$tmp/sock" --state-dir "$tmp/state" \
+  >"$tmp/out" 2>"$tmp/err" &
 dp=$!
 i=0
 while [ ! -S "$tmp/sock" ] && [ "$i" -lt 50 ]; do i=$((i + 1)); sleep 0.1; done

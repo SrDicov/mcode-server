@@ -24,11 +24,8 @@ use crate::reactor::{
     DaemonConfig, DaemonReactor, create_shutdown_pipe, install_term_handlers, resolve_sock_path,
 };
 use crate::session::{
-    DEFAULT_BASE_URL, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_OFFICIAL_BASE_URL,
-    DEFAULT_OFFICIAL_MODELS, is_valid_effort, is_valid_model_id, resolve_api_key,
-    resolve_official_api_key, state_root,
+    DEFAULT_EFFORT, DEFAULT_MODEL, is_valid_effort, is_valid_model_id, state_root,
 };
-use crate::tls::BaseUrl;
 
 fn parse_args() -> Result<DaemonConfig> {
     let mut sock_override: Option<PathBuf> = None;
@@ -36,9 +33,6 @@ fn parse_args() -> Result<DaemonConfig> {
     let mut standalone = false;
     let mut yolo = false;
     let mut workdir_override: Option<PathBuf> = None;
-    let mut base_url_raw =
-        std::env::var("MCODE_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into());
-    let mut model = std::env::var("MCODE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
     let mut effort = std::env::var("MCODE_EFFORT").unwrap_or_else(|_| DEFAULT_EFFORT.into());
 
     let mut args = std::env::args().skip(1);
@@ -64,16 +58,6 @@ fn parse_args() -> Result<DaemonConfig> {
                         Error::Config("--workdir requires a path".into())
                     })?));
             }
-            "--base-url" => {
-                base_url_raw = args
-                    .next()
-                    .ok_or_else(|| Error::Config("--base-url requires a URL".into()))?;
-            }
-            "--model" => {
-                model = args
-                    .next()
-                    .ok_or_else(|| Error::Config("--model requires an identifier".into()))?;
-            }
             "--effort" => {
                 effort = args
                     .next()
@@ -85,8 +69,9 @@ fn parse_args() -> Result<DaemonConfig> {
             }
             "--help" | "-h" => {
                 println!(
-                    "mcode-daemon {}\nFlags: --sock PATH --state-dir PATH --standalone --yolo --base-url URL --model ID --effort LEVEL",
-                    env!("CARGO_PKG_VERSION")
+                    "mcode-daemon {}\nFlags: --sock PATH --state-dir PATH --standalone --yolo --workdir PATH --effort LEVEL\nProviders and models are configured in {}/mcode/config.json.",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| "~/.config".into()),
                 );
                 std::process::exit(0);
             }
@@ -96,9 +81,6 @@ fn parse_args() -> Result<DaemonConfig> {
         }
     }
 
-    if !is_valid_model_id(&model) {
-        return Err(Error::Config(format!("invalid model identifier {model:?}")));
-    }
     if !is_valid_effort(&effort) {
         return Err(Error::Config(format!(
             "invalid effort {effort:?} (expected low|medium|high)"
@@ -113,38 +95,39 @@ fn parse_args() -> Result<DaemonConfig> {
         state_root(state_override.as_deref())
     };
     let sock_path = resolve_sock_path(sock_override.as_deref(), standalone);
-    let base_url = BaseUrl::parse(&base_url_raw)?;
-    let api_key = resolve_api_key(&state_dir)?;
-    let official_base_url_raw = std::env::var("MCODE_OFFICIAL_BASE_URL")
-        .unwrap_or_else(|_| DEFAULT_OFFICIAL_BASE_URL.into());
-    let official_base_url = BaseUrl::parse(&official_base_url_raw)?;
-    let official_models: Vec<String> = std::env::var("MCODE_OFFICIAL_MODELS")
-        .unwrap_or_else(|_| DEFAULT_OFFICIAL_MODELS.into())
-        .split(',')
-        .map(str::trim)
-        .filter(|id| is_valid_model_id(id))
-        .map(str::to_string)
-        .collect();
-    let official_api_key = resolve_official_api_key(&state_dir, api_key.as_deref())?;
     let workdir = if let Some(p) = workdir_override {
         p.canonicalize()
             .map_err(|e| Error::Config(format!("invalid --workdir: {e}")))?
     } else {
         parse_workdir()?
     };
+    let runtime = config::load_config(&workdir)?;
+
+    // Default model/effort come from the configured providers: the default
+    // provider's first model, else the first provider, else an empty catalog.
+    let default_model = runtime
+        .default_provider
+        .as_deref()
+        .and_then(|id| runtime.provider_by_id(id))
+        .and_then(|p| p.models.first())
+        .or_else(|| runtime.providers.first().and_then(|p| p.models.first()))
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    if !is_valid_model_id(&default_model) {
+        return Err(Error::Config(format!(
+            "invalid model identifier {default_model:?}"
+        )));
+    }
 
     Ok(DaemonConfig {
         sock_path,
         state_dir,
         standalone,
         yolo,
-        base_url,
-        default_model: model,
+        default_model,
         default_effort: effort,
-        api_key,
-        official_base_url,
-        official_api_key,
-        official_models,
+        providers: runtime.providers,
+        default_provider: runtime.default_provider,
         version: env!("CARGO_PKG_VERSION"),
         workdir,
     })

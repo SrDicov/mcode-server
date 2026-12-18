@@ -21,17 +21,20 @@ struct DaemonChild {
     child: Child,
 }
 
-impl DaemonChild {
-    fn spawn(bin: &Path, args: &[&str]) -> Self {
-        let child = Command::new(bin)
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
-        Self { child }
-    }
+/// Writes a `config.json` whose single provider points at `base_url` and
+/// returns its path, so the daemon resolves its upstream from config only.
+fn write_provider_config(dir: &Path, base_url: &str) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join("config.json");
+    let body = format!(
+        r#"{{"default_provider":"mock","providers":[{{"id":"mock","name":"Mock","base_url":{base:?},"api_key":"test-key","models":[{{"id":"deepseek-chat","context":128000,"output":8192}}]}}]}}"#,
+        base = base_url
+    );
+    fs::write(&path, body).unwrap();
+    path
+}
 
+impl DaemonChild {
     fn spawn_with_env(bin: &Path, args: &[&str], envs: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(bin);
         cmd.args(args).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -260,6 +263,8 @@ fn main() {
 
     let (port, stop_srv, srv_handle) = start_mock_openai_server("mbt-ok");
     let base_url = format!("http://127.0.0.1:{port}");
+    let cfg_path = write_provider_config(&tmp, &base_url);
+    let cfg_s = cfg_path.to_str().unwrap();
 
     // 1. Live session turns + SIGKILL + stale .lock / socket recovery + partial WAL truncation.
     let sock = tmp.join("ctl.sock");
@@ -267,17 +272,16 @@ fn main() {
     let sock_s = sock.to_str().unwrap();
     let state_s = state.to_str().unwrap();
 
-    let mut d1 = DaemonChild::spawn(
+    let mut d1 = DaemonChild::spawn_with_env(
         &daemon_bin,
         &[
-            "--sock",
+"--sock",
             sock_s,
             "--state-dir",
             state_s,
-            "--base-url",
-            &base_url,
             "--yolo",
         ],
+        &[("MCODE_CONFIG", cfg_s)],
     );
     wait_for_sock(&sock, Duration::from_secs(3));
 
@@ -320,17 +324,16 @@ fn main() {
     }
 
     // Relaunch daemon on the same sock + state-dir: must recover lock, socket, and WAL prefix.
-    let mut d2 = DaemonChild::spawn(
+    let mut d2 = DaemonChild::spawn_with_env(
         &daemon_bin,
         &[
-            "--sock",
+"--sock",
             sock_s,
             "--state-dir",
             state_s,
-            "--base-url",
-            &base_url,
             "--yolo",
         ],
+        &[("MCODE_CONFIG", cfg_s)],
     );
     wait_for_sock(&sock, Duration::from_secs(3));
 
@@ -374,7 +377,8 @@ fn main() {
     fs::create_dir_all(&fake_xdg).unwrap();
 
     let d_standalone = Command::new(&daemon_bin)
-        .args(["--standalone", "--base-url", &base_url, "--yolo"])
+        .args(["--standalone", "--yolo"])
+        .env("MCODE_CONFIG", cfg_s)
         .env("HOME", &fake_home)
         .env("XDG_RUNTIME_DIR", &fake_xdg)
         .env_remove("MCODE_STATE_DIR")
@@ -437,11 +441,9 @@ fn main() {
             cap_sock_s,
             "--state-dir",
             cap_state_s,
-            "--base-url",
-            &base_url,
             "--yolo",
         ],
-        &[("MCODE_WAL_MAX_BYTES", "4096")],
+        &[("MCODE_WAL_MAX_BYTES", "4096"), ("MCODE_CONFIG", cfg_s)],
     );
     wait_for_sock(&cap_sock, Duration::from_secs(3));
     for i in 0..8 {
@@ -479,17 +481,16 @@ fn main() {
     let tg_state = tmp.join("tg-state");
     let tg_sock_s = tg_sock.to_str().unwrap();
     let tg_state_s = tg_state.to_str().unwrap();
-    let mut d_tg = DaemonChild::spawn(
+    let mut d_tg = DaemonChild::spawn_with_env(
         &daemon_bin,
         &[
-            "--sock",
+"--sock",
             tg_sock_s,
             "--state-dir",
             tg_state_s,
-            "--base-url",
-            &base_url,
             "--yolo",
         ],
+        &[("MCODE_CONFIG", cfg_s)],
     );
     wait_for_sock(&tg_sock, Duration::from_secs(3));
     let tg_api = format!("http://127.0.0.1:{tg_port}");
@@ -550,17 +551,16 @@ fn main() {
 
     d_tg.sigkill();
     drop(d_tg);
-    let mut d_tg2 = DaemonChild::spawn(
+    let mut d_tg2 = DaemonChild::spawn_with_env(
         &daemon_bin,
         &[
-            "--sock",
+"--sock",
             tg_sock_s,
             "--state-dir",
             tg_state_s,
-            "--base-url",
-            &base_url,
             "--yolo",
         ],
+        &[("MCODE_CONFIG", cfg_s)],
     );
     wait_for_sock(&tg_sock, Duration::from_secs(3));
     tg_fixture
@@ -589,17 +589,16 @@ fn main() {
     let http_sock_s = http_sock.to_str().unwrap();
     let http_state_s = http_state.to_str().unwrap();
     let http_work_s = http_work.to_str().unwrap();
-    let mut d_http = DaemonChild::spawn(
+    let mut d_http = DaemonChild::spawn_with_env(
         &daemon_bin,
         &[
-            "--sock",
+"--sock",
             http_sock_s,
             "--state-dir",
             http_state_s,
-            "--base-url",
-            &base_url,
             "--yolo",
         ],
+        &[("MCODE_CONFIG", cfg_s)],
     );
     wait_for_sock(&http_sock, Duration::from_secs(3));
 

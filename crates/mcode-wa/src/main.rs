@@ -131,6 +131,66 @@ fn default_state_dir() -> PathBuf {
     PathBuf::from(home).join(".mcode")
 }
 
+/// Global `config.json` path (`MCODE_CONFIG` > `$XDG_CONFIG_HOME/mcode` > `~/.config/mcode`).
+fn global_config_path() -> PathBuf {
+    if let Ok(v) = std::env::var("MCODE_CONFIG")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim()).join("mcode/config.json");
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".config/mcode/config.json")
+}
+
+#[derive(serde::Deserialize)]
+struct RawProvider {
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct RawProviders {
+    #[serde(default)]
+    providers: Vec<RawProvider>,
+}
+
+/// Resolves `(base_url, api_key)` for ASR/OCR from the first `providers[]`
+/// entry that has a key (`api_key`, then `api_key_env`).
+fn resolve_provider_model() -> Option<(String, String)> {
+    let raw = std::fs::read(global_config_path()).ok()?;
+    let cfg: RawProviders = serde_json::from_slice(&raw).ok()?;
+    for p in &cfg.providers {
+        let key = p
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                p.api_key_env
+                    .as_deref()
+                    .and_then(|v| std::env::var(v.trim()).ok())
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty())
+            });
+        if let Some(key) = key
+            && !p.base_url.trim().is_empty()
+        {
+            return Some((p.base_url.trim().to_string(), key));
+        }
+    }
+    None
+}
+
 #[derive(Clone)]
 struct DeepSeekConfig {
     base: String,
@@ -145,71 +205,13 @@ struct Config {
     deepseek: Option<DeepSeekConfig>,
 }
 
-fn read_auth_key(path: &Path) -> Result<Option<String>, String> {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Ok(None);
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode();
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "{} has group/other permissions ({mode:#o}); chmod 600 required",
-                path.display()
-            ));
-        }
-    }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let key = trimmed
-            .split_once('=')
-            .map_or(trimmed, |(_, value)| value.trim());
-        if !key.is_empty() {
-            return Ok(Some(key.to_string()));
-        }
-    }
-    Ok(None)
-}
-
 fn load_deepseek_config() -> Result<Option<DeepSeekConfig>, String> {
-    let mut key = None;
-    for var in ["MCODE_OFFICIAL_API_KEY", "DEEPSEEK_API_KEY"] {
-        if let Ok(v) = std::env::var(var) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                key = Some(trimmed.to_string());
-                break;
-            }
-        }
-    }
-    if key.is_none() {
-        let state = default_state_dir();
-        if let Some(k) = read_auth_key(&state.join("auth.deepseek"))? {
-            key = Some(k);
-        } else if let Some(k) = read_auth_key(&state.join("auth"))? {
-            key = Some(k);
-        }
-    }
-    let Some(api_key) = key else {
+    let Some((base, api_key)) = resolve_provider_model() else {
         return Ok(None);
     };
-    let base = std::env::var("MCODE_OFFICIAL_BASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("DEEPSEEK_BASE_URL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .unwrap_or_else(|| "https://api.deepseek.com".to_string());
     let base = base.trim().trim_end_matches('/').to_string();
     if !base.starts_with("http://") && !base.starts_with("https://") {
-        return Err("DEEPSEEK_BASE_URL must start with http:// or https://".into());
+        return Err("provider base_url must start with http:// or https://".into());
     }
     let ocr_model = std::env::var("DEEPSEEK_OCR_MODEL")
         .ok()

@@ -17,11 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::wal_io::{WAL_MIGRATING_TMP, WalWriter, replay_wal};
 
-pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
 pub const REASONER_MODEL: &str = "deepseek-reasoner";
-pub const DEFAULT_OFFICIAL_BASE_URL: &str = "https://api.deepseek.com";
-pub const DEFAULT_OFFICIAL_MODELS: &str = "deepseek-flash,deepseek-v4-pro";
 pub const DEFAULT_EFFORT: &str = "medium";
 const MAX_SESSIONS: usize = 32;
 
@@ -118,31 +115,6 @@ struct WalAuditPayload<'a> {
     detail: &'a str,
 }
 
-/// Static model capability descriptor.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct ModelSpec {
-    pub id: &'static str,
-    pub context_window: u32,
-    pub max_output: u32,
-    pub supports_reasoning: bool,
-}
-
-/// Built-in model catalog returned by `model.list`.
-pub const BUILTIN_MODELS: [ModelSpec; 2] = [
-    ModelSpec {
-        id: DEFAULT_MODEL,
-        context_window: 128_000,
-        max_output: 8_192,
-        supports_reasoning: false,
-    },
-    ModelSpec {
-        id: REASONER_MODEL,
-        context_window: 128_000,
-        max_output: 65_536,
-        supports_reasoning: true,
-    },
-];
-
 #[must_use]
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -174,125 +146,6 @@ pub fn configured_wal_max_bytes() -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&n| n >= 4096)
         .unwrap_or(DEFAULT_WAL_MAX_BYTES)
-}
-
-/// Resolves API key from env (`MCODE_API_KEY` > `DEEPSEEK_API_KEY` > `OPENAI_API_KEY`) or
-/// `~/.mcode/auth` (`0600`).
-pub fn resolve_api_key(state_dir: &Path) -> Result<Option<String>> {
-    for var in ["MCODE_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"] {
-        if let Ok(v) = std::env::var(var) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_string()));
-            }
-        }
-    }
-    read_auth_file(&state_dir.join("auth"))
-}
-
-/// Resolves the optional official DeepSeek key from env (`MCODE_OFFICIAL_API_KEY`,
-/// then `DEEPSEEK_API_KEY`), `~/.mcode/auth.deepseek`, or `~/.mcode/auth` when
-/// its key differs from the relay key (`main_key`).
-pub fn resolve_official_api_key(
-    state_dir: &Path,
-    main_key: Option<&str>,
-) -> Result<Option<String>> {
-    for var in ["MCODE_OFFICIAL_API_KEY", "DEEPSEEK_API_KEY"] {
-        if let Ok(v) = std::env::var(var) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_string()));
-            }
-        }
-    }
-    if let Some(key) = read_auth_file(&state_dir.join("auth.deepseek"))? {
-        return Ok(Some(key));
-    }
-    let auth_key = read_auth_file(&state_dir.join("auth"))?;
-    Ok(auth_key.filter(|k| Some(k.as_str()) != main_key))
-}
-
-fn read_auth_file(auth_path: &Path) -> Result<Option<String>> {
-    let Ok(meta) = fs::metadata(auth_path) else {
-        return Ok(None);
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode();
-        if mode & 0o077 != 0 {
-            return Err(Error::Mcd(
-                ErrorCode::PermissionDenied,
-                format!(
-                    "{} has group/other permissions ({mode:#o}); chmod 600 required",
-                    auth_path.display()
-                ),
-            ));
-        }
-    }
-    let raw = fs::read_to_string(auth_path)?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((_, val)) = trimmed.split_once('=') {
-            let k = val.trim();
-            if !k.is_empty() {
-                return Ok(Some(k.to_string()));
-            }
-        } else {
-            return Ok(Some(trimmed.to_string()));
-        }
-    }
-    Ok(None)
-}
-
-/// Resolves the advertised model catalog (`MCODE_MODELS` CSV overrides the built-in list).
-#[must_use]
-pub fn model_catalog(
-    env_models: Option<&str>,
-    default_model: &str,
-) -> Vec<(String, u32, u32, bool)> {
-    let mut out: Vec<(String, u32, u32, bool)> = match env_models.map(str::trim) {
-        Some(list) if !list.is_empty() => list
-            .split(',')
-            .map(str::trim)
-            .filter(|id| is_valid_model_id(id))
-            .fold(Vec::new(), |mut acc, id| {
-                if !acc.iter().any(|(known, ..)| known == id) {
-                    let spec = mcode_core::model_caps::model_spec(id);
-                    let (context_window, max_output, supports_reasoning) = spec
-                        .map(|s| (s.context_window, s.max_output, s.supports_reasoning))
-                        .unwrap_or((128_000, 8_192, false));
-                    acc.push((
-                        id.to_string(),
-                        context_window,
-                        max_output,
-                        supports_reasoning,
-                    ));
-                }
-                acc
-            }),
-        _ => Vec::new(),
-    };
-    if out.is_empty() {
-        out = BUILTIN_MODELS
-            .iter()
-            .map(|m| {
-                (
-                    m.id.to_string(),
-                    m.context_window,
-                    m.max_output,
-                    m.supports_reasoning,
-                )
-            })
-            .collect();
-    }
-    if let Some(pos) = out.iter().position(|(id, ..)| id == default_model) {
-        out.rotate_left(pos);
-    }
-    out
 }
 
 /// Validates a model identifier (`1..=128` printable non-space ASCII).
@@ -1047,57 +900,6 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
-    }
-
-    #[test]
-    fn catalog_env_overrides_builtins_and_pins_default_first() {
-        let builtin = model_catalog(None, DEFAULT_MODEL);
-        assert_eq!(builtin[0].0, DEFAULT_MODEL);
-        assert_eq!(builtin.len(), BUILTIN_MODELS.len());
-
-        let custom = model_catalog(Some(" alpha , beta , alpha ,, "), "beta");
-        let ids: Vec<&str> = custom.iter().map(|(id, ..)| id.as_str()).collect();
-        assert_eq!(ids, ["beta", "alpha"]);
-        assert_eq!(custom[0].1, 128_000);
-        assert!(model_catalog(Some(" , "), DEFAULT_MODEL)[0].0 == DEFAULT_MODEL);
-    }
-
-    #[test]
-    fn official_key_falls_back_to_auth_file_only_when_distinct_from_relay_key() {
-        if std::env::var_os("MCODE_OFFICIAL_API_KEY").is_some()
-            || std::env::var_os("DEEPSEEK_API_KEY").is_some()
-        {
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        let root = temp_state_dir("official_key");
-        fs::create_dir_all(&root).unwrap();
-        let auth = root.join("auth");
-        fs::write(&auth, "MCODE_API_KEY=sk-official\n").unwrap();
-        fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(
-            resolve_official_api_key(&root, Some("relay-key"))
-                .unwrap()
-                .as_deref(),
-            Some("sk-official")
-        );
-        assert_eq!(
-            resolve_official_api_key(&root, Some("sk-official")).unwrap(),
-            None
-        );
-        fs::write(root.join("auth.deepseek"), "sk-override\n").unwrap();
-        fs::set_permissions(
-            root.join("auth.deepseek"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-        assert_eq!(
-            resolve_official_api_key(&root, Some("sk-override"))
-                .unwrap()
-                .as_deref(),
-            Some("sk-override")
-        );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -113,6 +113,10 @@ PORT=$(cat "$PORT_FILE")
 
 SOCK="$TMP/ctl.sock"
 STATE="$TMP/state"
+CFG="$TMP/config.json"
+cat >"$CFG" <<EOF
+{"default_provider":"loop","providers":[{"id":"loop","name":"Loop","base_url":"https://127.0.0.1:$PORT","api_key":"test-key","models":[{"id":"deepseek-chat"}]}]}
+EOF
 
 RUNNER=()
 if [ "${MCODE_ASLR:-0}" != "1" ] && command -v setarch >/dev/null 2>&1; then
@@ -120,7 +124,7 @@ if [ "${MCODE_ASLR:-0}" != "1" ] && command -v setarch >/dev/null 2>&1; then
   RUNNER=(setarch "$(uname -m)" -R)
 fi
 
-"${RUNNER[@]}" "$DAEMON" --sock "$SOCK" --state-dir "$STATE" --base-url "https://127.0.0.1:$PORT" --yolo >/dev/null 2>"$TMP/daemon.log" &
+MCODE_CONFIG="$CFG" "${RUNNER[@]}" "$DAEMON" --sock "$SOCK" --state-dir "$STATE" --yolo >/dev/null 2>"$TMP/daemon.log" &
 DPID=$!
 
 for _ in $(seq 1 100); do
@@ -238,8 +242,12 @@ wait "$DPID" 2>/dev/null || true
 DPID=""
 SOCK2="$TMP/ctl2.sock"
 STATE2="$TMP/state2"
-"${RUNNER[@]}" env -i PATH="$PATH" HOME="$TMP/nohome" \
-  "$DAEMON" --sock "$SOCK2" --state-dir "$STATE2" --base-url "https://api.deepseek.com" --yolo \
+CFG2="$TMP/config-real.json"
+cat >"$CFG2" <<'EOF'
+{"default_provider":"ds","providers":[{"id":"ds","name":"DeepSeek","base_url":"https://api.deepseek.com","models":[{"id":"deepseek-chat"}]}]}
+EOF
+MCODE_CONFIG="$CFG2" "${RUNNER[@]}" env -i PATH="$PATH" HOME="$TMP/nohome" MCODE_CONFIG="$CFG2" \
+  "$DAEMON" --sock "$SOCK2" --state-dir "$STATE2" --yolo \
   >/dev/null 2>"$TMP/daemon-real.log" &
 DPID=$!
 for _ in $(seq 1 100); do

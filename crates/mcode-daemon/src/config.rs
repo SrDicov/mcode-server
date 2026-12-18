@@ -160,6 +160,57 @@ struct RawConfigFile {
     prompt_timeout_s: Option<u32>,
     #[serde(default)]
     allow_outside_reads: Option<bool>,
+    #[serde(default)]
+    providers: Vec<RawProvider>,
+    #[serde(default)]
+    default_provider: Option<String>,
+}
+
+/// One `providers[]` entry in `config.json`.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawProvider {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    models: Vec<RawProviderModel>,
+}
+
+/// One `providers[].models[]` entry; `context`/`output` override `model_caps`.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawProviderModel {
+    id: String,
+    #[serde(default)]
+    context: Option<u32>,
+    #[serde(default)]
+    output: Option<u32>,
+    #[serde(default)]
+    vision: Option<bool>,
+}
+
+/// A resolved provider (owned) as declared in `config.json`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderEntry {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub models: Vec<ModelEntry>,
+}
+
+/// A resolved model: id plus the limits advertised for it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelEntry {
+    pub id: String,
+    pub context_window: u32,
+    pub max_output: u32,
+    pub supports_reasoning: bool,
+    pub input: &'static [&'static str],
 }
 
 /// Effective daemon/session configuration (`hooks`, `plugins`, and `mcpServers` are strictly global-only).
@@ -172,6 +223,10 @@ pub struct RuntimeConfig {
     pub prompt_timeout_s: u32,
     pub allow_outside_reads: bool,
     pub ignored_project_executables: usize,
+    /// Declared upstreams; empty means the built-in default provider.
+    pub providers: Vec<ProviderEntry>,
+    /// Id of the provider whose first model is the default.
+    pub default_provider: Option<String>,
 }
 
 impl Default for RuntimeConfig {
@@ -184,7 +239,17 @@ impl Default for RuntimeConfig {
             prompt_timeout_s: mcode_core::DEFAULT_PROMPT_TIMEOUT_S,
             allow_outside_reads: false,
             ignored_project_executables: 0,
+            providers: Vec::new(),
+            default_provider: None,
         }
+    }
+}
+
+impl RuntimeConfig {
+    /// Resolves the provider with `id`.
+    #[must_use]
+    pub fn provider_by_id(&self, id: &str) -> Option<&ProviderEntry> {
+        self.providers.iter().find(|p| p.id == id)
     }
 }
 
@@ -203,6 +268,71 @@ pub fn global_config_path() -> PathBuf {
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(home).join(".config/mcode/config.json")
+}
+
+/// Resolves `providers[]`: validates ids, dedupes models, and fills limits from
+/// the static `model_caps` unless the entry overrides `context`/`output`/`vision`.
+fn resolve_providers(raw: &[RawProvider]) -> Result<Vec<ProviderEntry>> {
+    let mut out: Vec<ProviderEntry> = Vec::with_capacity(raw.len());
+    for rp in raw {
+        let id = rp.id.trim();
+        if !crate::session::is_valid_model_id(id) {
+            return Err(crate::error::Error::Config(format!(
+                "invalid provider id {:?}",
+                rp.id
+            )));
+        }
+        if out.iter().any(|p| p.id == id) {
+            return Err(crate::error::Error::Config(format!(
+                "duplicate provider id {id:?}"
+            )));
+        }
+        let key = rp
+            .api_key
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+            .or_else(|| {
+                rp.api_key_env
+                    .as_ref()
+                    .and_then(|v| std::env::var(v).ok())
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty())
+            });
+        let mut models: Vec<ModelEntry> = Vec::new();
+        for rm in &rp.models {
+            let mid = rm.id.trim();
+            if !crate::session::is_valid_model_id(mid) {
+                return Err(crate::error::Error::Config(format!(
+                    "invalid model id {:?} for provider {id:?}",
+                    rm.id
+                )));
+            }
+            if models.iter().any(|m| m.id == mid) {
+                continue;
+            }
+            let caps = mcode_core::model_caps::model_caps(mid);
+            models.push(ModelEntry {
+                id: mid.to_string(),
+                context_window: rm.context.unwrap_or(128_000),
+                max_output: rm.output.unwrap_or(8_192),
+                supports_reasoning: mcode_core::model_caps::model_spec(mid)
+                    .is_some_and(|s| s.supports_reasoning),
+                input: if rm.vision.unwrap_or(false) {
+                    &["text", "image"]
+                } else {
+                    caps.input
+                },
+            });
+        }
+        out.push(ProviderEntry {
+            id: id.to_string(),
+            name: rp.name.clone().unwrap_or_else(|| id.to_string()),
+            base_url: rp.base_url.trim().to_string(),
+            api_key: key,
+            models,
+        });
+    }
+    Ok(out)
 }
 
 /// Loads `global_config` and overlays safe project settings from `<workdir>/.mcode/config.json`
@@ -231,6 +361,8 @@ pub fn load_config(workdir: &Path) -> Result<RuntimeConfig> {
         if let Some(b) = parsed.allow_outside_reads {
             cfg.allow_outside_reads = b;
         }
+        cfg.providers = resolve_providers(&parsed.providers)?;
+        cfg.default_provider = parsed.default_provider;
     }
 
     if explicit_env_only {

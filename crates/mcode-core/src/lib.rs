@@ -15,6 +15,7 @@ pub mod ir;
 pub mod json_scan;
 pub mod mcd;
 pub mod model_caps;
+pub mod providers;
 pub mod slot;
 pub mod sse;
 pub mod wal;

@@ -219,50 +219,65 @@ fn default_state_dir() -> PathBuf {
     PathBuf::from(home).join(".mcode")
 }
 
-fn read_auth_key(path: &Path) -> Result<Option<String>, String> {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Ok(None);
-    };
-    #[cfg(unix)]
+/// Global `config.json` path (`MCODE_CONFIG` > `$XDG_CONFIG_HOME/mcode` > `~/.config/mcode`).
+fn global_config_path() -> PathBuf {
+    if let Ok(v) = std::env::var("MCODE_CONFIG")
+        && !v.trim().is_empty()
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode();
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "{} has group/other permissions ({mode:#o}); chmod 600 required",
-                path.display()
-            ));
-        }
+        return PathBuf::from(v.trim());
     }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let key = trimmed
-            .split_once('=')
-            .map_or(trimmed, |(_, value)| value.trim());
-        if !key.is_empty() {
-            return Ok(Some(key.to_string()));
-        }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim()).join("mcode/config.json");
     }
-    Ok(None)
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".config/mcode/config.json")
 }
 
-fn resolve_deepseek_key(state_dir: &Path) -> Result<Option<String>, String> {
-    for var in ["MCODE_OFFICIAL_API_KEY", "DEEPSEEK_API_KEY"] {
-        if let Ok(v) = std::env::var(var) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_string()));
-            }
+/// Raw `providers[]` entry from `config.json`.
+#[derive(serde::Deserialize)]
+struct RawProvider {
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct RawProviders {
+    #[serde(default)]
+    providers: Vec<RawProvider>,
+}
+
+/// Resolves `(base_url, api_key)` for ASR/OCR from the first `providers[]`
+/// entry that has a key (`api_key`, then `api_key_env`).
+fn resolve_provider_model() -> Option<(String, String)> {
+    let raw = std::fs::read(global_config_path()).ok()?;
+    let cfg: RawProviders = serde_json::from_slice(&raw).ok()?;
+    for p in &cfg.providers {
+        let key = p
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                p.api_key_env
+                    .as_deref()
+                    .and_then(|v| std::env::var(v.trim()).ok())
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty())
+            });
+        if let Some(key) = key
+            && !p.base_url.trim().is_empty()
+        {
+            return Some((p.base_url.trim().to_string(), key));
         }
     }
-    if let Some(key) = read_auth_key(&state_dir.join("auth.deepseek"))? {
-        return Ok(Some(key));
-    }
-    read_auth_key(&state_dir.join("auth"))
+    None
 }
 
 fn join_v1_path(base: &ApiBase, tail: &str) -> String {
@@ -323,17 +338,14 @@ fn load_config() -> Result<Config, String> {
         _ => DEFAULT_POLL_TIMEOUT_S,
     };
     let state_dir = default_state_dir();
-    let deepseek_key = resolve_deepseek_key(&state_dir)?;
-    let raw_ds_base = std::env::var("MCODE_OFFICIAL_BASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("DEEPSEEK_BASE_URL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
+    let _ = &state_dir;
+    let provider_model = resolve_provider_model();
+    let deepseek_key = provider_model.as_ref().map(|(_, k)| k.clone());
+    let raw_ds_base = provider_model
+        .as_ref()
+        .map(|(b, _)| b.clone())
         .unwrap_or_else(|| "https://api.deepseek.com".to_string());
-    let ds_base = ApiBase::parse_named(&raw_ds_base, "DEEPSEEK_BASE_URL")?;
+    let ds_base = ApiBase::parse_named(&raw_ds_base, "provider base_url")?;
     let ds_vision_model = std::env::var("DEEPSEEK_OCR_MODEL")
         .ok()
         .map(|v| v.trim().to_string())
@@ -5044,9 +5056,9 @@ mod tests {
     }
 
     #[test]
-    fn auth_key_reader_enforces_permissions_and_parses_lines() {
+    fn provider_model_resolves_first_provider_with_a_key() {
         let dir = std::env::temp_dir().join(format!(
-            "mcode-tg-auth-{}-{}",
+            "mcode-tg-prov-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -5054,18 +5066,26 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("auth");
-        std::fs::write(&path, "# comment\nDEEPSEEK_API_KEY=sk-test\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
-        assert!(read_auth_key(&path).is_err());
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        assert_eq!(read_auth_key(&path).unwrap().as_deref(), Some("sk-test"));
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":[
+                {"id":"nokey","base_url":"https://a/v1"},
+                {"id":"env","base_url":"https://b/v1","api_key_env":"MCODE_TG_TEST_KEY"},
+                {"id":"inline","base_url":"https://c/v1","api_key":"sk-inline"}
+            ]}"#,
+        )
+        .unwrap();
+        // SAFETY: test-only env mutation, serialized by the test harness name.
+        unsafe { std::env::set_var("MCODE_CONFIG", &path) };
+        unsafe { std::env::set_var("MCODE_TG_TEST_KEY", "sk-env") };
+        let got = resolve_provider_model();
+        unsafe { std::env::remove_var("MCODE_CONFIG") };
+        unsafe { std::env::remove_var("MCODE_TG_TEST_KEY") };
+        assert_eq!(
+            got,
+            Some(("https://b/v1".to_string(), "sk-env".to_string()))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

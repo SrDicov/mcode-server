@@ -16,15 +16,17 @@ use mcode_core::caps::CapMatrix;
 use mcode_core::ir::{BlockKind, MessageBlock, Span, SpanKind, SpanRange};
 use mcode_core::json_scan::{FixedBuf, JsonCursor};
 use mcode_core::mcd::{
-    ErrorCode, HealthSnapshot, LogEntryView, Method, ModelEntry, PermissionDecision,
-    SessionSummary, TurnStatus, parse_audit_tail, parse_effort_set, parse_hello_params,
-    parse_logs_tail, parse_media_fetch, parse_media_ingest, parse_model_set,
-    parse_permissions_reply, parse_request_line, parse_session_rename, parse_session_selector,
-    parse_turn_cancel, parse_turn_send, write_audit_tail_result, write_error, write_health_result,
-    write_hello_result, write_logs_tail_result, write_media_fetch_result,
-    write_media_ingest_result_text, write_metrics_snapshot_result, write_model_list_result,
-    write_model_state_result, write_permissions_prompt, write_session_list_result,
-    write_session_open_result, write_session_removed_result, write_session_renamed_result,
+    ErrorCode, HealthSnapshot, LogEntryView, MessageView, Method, ModelEntry, PermissionDecision,
+    SessionSummary, ToolCallView, TurnStatus, parse_audit_tail, parse_effort_set,
+    parse_hello_params, parse_logs_tail, parse_media_fetch, parse_media_ingest, parse_model_set,
+    parse_permissions_reply, parse_request_line, parse_session_fork, parse_session_messages,
+    parse_session_rename, parse_session_selector, parse_session_undo_to, parse_turn_cancel,
+    parse_turn_send, write_audit_tail_result, write_error, write_health_result, write_hello_result,
+    write_logs_tail_result, write_media_fetch_result, write_media_ingest_result_text,
+    write_metrics_snapshot_result, write_model_list_result, write_model_state_result,
+    write_permissions_prompt, write_session_fork_result, write_session_list_result,
+    write_session_messages_result, write_session_open_result, write_session_queue_list_result,
+    write_session_removed_result, write_session_renamed_result, write_session_undo_to_result,
     write_session_wal_action_result, write_turn_accepted_result, write_turn_cancel_result,
     write_turn_delta, write_turn_done, write_turn_reset,
 };
@@ -977,6 +979,10 @@ impl DaemonReactor {
             Method::SessionCompact | Method::SessionUndo | Method::SessionClear => {
                 self.handle_session_wal_op(req_id, env.method, env.params_raw, out)
             }
+            Method::SessionUndoTo => self.handle_session_undo_to(req_id, env.params_raw, out),
+            Method::SessionMessages => self.handle_session_messages(req_id, env.params_raw, out),
+            Method::SessionFork => self.handle_session_fork(req_id, env.params_raw, out),
+            Method::SessionQueueList => self.handle_session_queue_list(req_id, env.params_raw, out),
             Method::TurnSend => {
                 if self.draining {
                     Err(Error::Mcd(ErrorCode::Busy, "daemon shutting down".into()))
@@ -1015,8 +1021,13 @@ impl DaemonReactor {
                         entries.push(ModelEntry {
                             id: &m.id,
                             context_window: m.context_window,
+                            input_limit: m.input_limit,
                             max_output: m.max_output,
                             supports_reasoning: m.supports_reasoning,
+                            supports_tools: m.supports_tools,
+                            input: m.input,
+                            output: m.output,
+                            temperature: m.temperature,
                             efforts: &effort_owned[ei],
                         });
                         ei += 1;
@@ -1839,6 +1850,127 @@ impl DaemonReactor {
         }
         write_session_wal_action_result(out, req_id, sid, wal_bytes, flag_key, flag_val)
             .map_err(|c| Error::Mcd(c, "session wal result overflow".into()))
+    }
+
+    fn handle_session_undo_to(
+        &mut self,
+        req_id: u64,
+        params_raw: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let p = parse_session_undo_to(params_raw)
+            .map_err(|c| Error::Mcd(c, "invalid session.undo_to params".into()))?;
+        let mut name_buf = [0u8; 256];
+        let name = resolve_opt_name(p.selector.name, &mut name_buf)?;
+        let sidx = self.sessions.resolve_idx(p.selector.session_id, name)?;
+        let (undone, removed) = self
+            .sessions
+            .undo_to(p.selector.session_id, name, p.target_seq)?;
+        let s = &mut self.sessions.sessions[sidx];
+        let wal_bytes = s.writer.committed_len();
+        let sid = s.session_id;
+        if let Some(slot) = self.sessions.slab.slots.get_mut(s.slot_idx as usize) {
+            slot.wal_lsn = s.writer.next_lsn().saturating_sub(1);
+        }
+        write_session_undo_to_result(out, req_id, sid, wal_bytes, undone, removed)
+            .map_err(|c| Error::Mcd(c, "session.undo_to result overflow".into()))
+    }
+
+    fn handle_session_messages(
+        &mut self,
+        req_id: u64,
+        params_raw: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let p = parse_session_messages(params_raw)
+            .map_err(|c| Error::Mcd(c, "invalid session.messages params".into()))?;
+        let mut name_buf = [0u8; 256];
+        let name = resolve_opt_name(p.selector.name, &mut name_buf)?;
+        let sidx = self.sessions.resolve_idx(p.selector.session_id, name)?;
+        let s = &self.sessions.sessions[sidx];
+        let limit = p.limit.unwrap_or(1000).min(1000) as usize;
+        let selected: Vec<&crate::session::TranscriptMsg> = s
+            .messages
+            .iter()
+            .filter(|m| p.since_seq.is_none_or(|since| m.seq >= since))
+            .take(limit)
+            .collect();
+        let tool_calls: Vec<Vec<ToolCallView<'_>>> = selected
+            .iter()
+            .map(|m| {
+                m.tool_calls
+                    .iter()
+                    .map(|tc| ToolCallView {
+                        id: &tc.id,
+                        name: &tc.name,
+                        arguments: &tc.arguments,
+                    })
+                    .collect()
+            })
+            .collect();
+        let views: Vec<MessageView<'_>> = selected
+            .iter()
+            .zip(tool_calls.iter())
+            .map(|(m, tcs)| MessageView {
+                seq: m.seq,
+                role: m.role.as_str(),
+                content: &m.content,
+                tool_calls: tcs.as_slice(),
+                tool_call_id: m.tool_call_id.as_deref(),
+            })
+            .collect();
+        write_session_messages_result(out, req_id, s.session_id, &views)
+            .map_err(|c| Error::Mcd(c, "session.messages overflow".into()))
+    }
+
+    fn handle_session_fork(
+        &mut self,
+        req_id: u64,
+        params_raw: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let p = parse_session_fork(params_raw)
+            .map_err(|c| Error::Mcd(c, "invalid session.fork params".into()))?;
+        let mut name_buf = [0u8; 256];
+        let name = resolve_opt_name(p.selector.name, &mut name_buf)?;
+        let source_name = if let Some(sid) = p.selector.session_id {
+            let idx = self.sessions.resolve_idx(Some(sid), None)?;
+            self.sessions.sessions[idx].name.clone()
+        } else {
+            name.unwrap_or("default").to_string()
+        };
+        let mut new_buf = [0u8; 256];
+        let new_name = p
+            .new_name
+            .unescape_into(&mut new_buf)
+            .map_err(|_| Error::Mcd(ErrorCode::BadRequest, "invalid new_name".into()))?;
+        let (new_idx, count) =
+            self.sessions
+                .fork_session(None, Some(&source_name), new_name, p.before_seq)?;
+        let s = &self.sessions.sessions[new_idx];
+        write_session_fork_result(out, req_id, s.session_id, &s.name, &source_name, count)
+            .map_err(|c| Error::Mcd(c, "session.fork result overflow".into()))
+    }
+
+    fn handle_session_queue_list(
+        &mut self,
+        req_id: u64,
+        params_raw: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let sel = parse_session_selector(params_raw)
+            .map_err(|c| Error::Mcd(c, "invalid session.queue.list params".into()))?;
+        let mut name_buf = [0u8; 256];
+        let name = resolve_opt_name(sel.name, &mut name_buf)?;
+        let sidx = self.sessions.resolve_idx(sel.session_id, name)?;
+        let s = &self.sessions.sessions[sidx];
+        let items: Vec<(u64, &str)> = s
+            .queue
+            .iter()
+            .map(|q| (q.turn_id, q.prompt.as_str()))
+            .collect();
+        write_session_queue_list_result(out, req_id, s.session_id, &items)
+            .map_err(|c| Error::Mcd(c, "session.queue.list overflow".into()))
     }
 
     fn handle_model_set(
@@ -2780,9 +2912,13 @@ mod tests {
                 models: vec![crate::config::ModelEntry {
                     id: DEFAULT_MODEL.to_string(),
                     context_window: 128_000,
+                    input_limit: None,
                     max_output: 8_192,
                     supports_reasoning: false,
+                    supports_tools: true,
                     input: &["text"],
+                    output: &["text"],
+                    temperature: None,
                     efforts: Vec::new(),
                     wallet_only: false,
                     source: "config",
@@ -2986,9 +3122,13 @@ mod tests {
                 models: vec![crate::config::ModelEntry {
                     id: DEFAULT_MODEL.to_string(),
                     context_window: 128_000,
+                    input_limit: None,
                     max_output: 8_192,
                     supports_reasoning: false,
+                    supports_tools: true,
                     input: &["text"],
+                    output: &["text"],
+                    temperature: None,
                     efforts: Vec::new(),
                     wallet_only: false,
                     source: "config",
@@ -3103,9 +3243,13 @@ mod tests {
                 models: vec![crate::config::ModelEntry {
                     id: DEFAULT_MODEL.to_string(),
                     context_window: 128_000,
+                    input_limit: None,
                     max_output: 8_192,
                     supports_reasoning: false,
+                    supports_tools: true,
                     input: &["text"],
+                    output: &["text"],
+                    temperature: None,
                     efforts: Vec::new(),
                     wallet_only: false,
                     source: "config",
@@ -3752,9 +3896,13 @@ mod tests {
                     models: vec![crate::config::ModelEntry {
                         id: "deepseek-v4.1-flash-free".into(),
                         context_window: 1_048_576,
+                        input_limit: None,
                         max_output: 393_216,
                         supports_reasoning: true,
+                        supports_tools: true,
                         input: &["text"],
+                        output: &["text"],
+                        temperature: Some(true),
                         efforts: Vec::new(),
                         wallet_only: false,
                         source: "config",
@@ -3769,9 +3917,13 @@ mod tests {
                         crate::config::ModelEntry {
                             id: "deepseek-flash".into(),
                             context_window: 1_000_000,
+                            input_limit: None,
                             max_output: 65_536,
                             supports_reasoning: true,
+                            supports_tools: true,
                             input: &["text", "image"],
+                            output: &["text"],
+                            temperature: Some(true),
                             efforts: Vec::new(),
                             wallet_only: false,
                             source: "config",
@@ -3779,9 +3931,13 @@ mod tests {
                         crate::config::ModelEntry {
                             id: "deepseek-v4-pro".into(),
                             context_window: 1_000_000,
+                            input_limit: None,
                             max_output: 131_072,
                             supports_reasoning: true,
+                            supports_tools: true,
                             input: &["text"],
+                            output: &["text"],
+                            temperature: Some(true),
                             efforts: Vec::new(),
                             wallet_only: false,
                             source: "config",

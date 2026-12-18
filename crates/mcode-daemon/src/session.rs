@@ -328,6 +328,8 @@ impl ActiveSession {
         fs::rename(&tmp, &dst)?;
         fsync_dir(&self.dir)?;
         self.writer.restart(&dst)?;
+        let max_seq = keep_msgs.iter().map(|m| m.seq).max().unwrap_or(0);
+        self.next_seq = self.next_seq.max(max_seq.saturating_add(1));
         self.messages = keep_msgs;
         Ok(())
     }
@@ -866,6 +868,95 @@ impl SessionManager {
         self.sessions[idx].dir = dst.clone();
         self.sessions[idx].writer.restart(&dst.join(WAL_FILE))?;
         Ok(idx)
+    }
+
+    /// Copies a session's history prefix (`seq < before_seq`, or all) into a new session.
+    pub fn fork_session(
+        &mut self,
+        session_id: Option<u64>,
+        name: Option<&str>,
+        new_name: &str,
+        before_seq: Option<u32>,
+    ) -> Result<(usize, u32)> {
+        if !is_valid_session_name(new_name) {
+            return Err(Error::Mcd(
+                ErrorCode::BadRequest,
+                format!("invalid new_name {new_name:?}"),
+            ));
+        }
+        if self.sessions_root().join(new_name).exists()
+            || self.sessions.iter().any(|s| s.name == new_name)
+        {
+            return Err(Error::Mcd(
+                ErrorCode::Busy,
+                format!("target session {new_name:?} already exists"),
+            ));
+        }
+        let src_idx = self.resolve_idx(session_id, name)?;
+        let prefix: Vec<TranscriptMsg> = if let Some(boundary) = before_seq {
+            if !self.sessions[src_idx]
+                .messages
+                .iter()
+                .any(|m| m.seq == boundary)
+            {
+                return Err(Error::Mcd(
+                    ErrorCode::NotFound,
+                    format!("unknown message seq {boundary}"),
+                ));
+            }
+            self.sessions[src_idx]
+                .messages
+                .iter()
+                .filter(|m| m.seq < boundary)
+                .cloned()
+                .collect()
+        } else {
+            self.sessions[src_idx].messages.clone()
+        };
+        let model = self.sessions[src_idx].model.clone();
+        let effort = self.sessions[src_idx].effort.clone();
+        let count = prefix.len() as u32;
+        let new_idx = self.open_or_create(new_name, true)?;
+        self.sessions[new_idx].model = model;
+        self.sessions[new_idx].effort = effort;
+        self.sessions[new_idx].rewrite_wal_atomic(prefix)?;
+        Ok((new_idx, count))
+    }
+
+    /// Drops messages with `seq >= target_seq` from a session's WAL.
+    pub fn undo_to(
+        &mut self,
+        session_id: Option<u64>,
+        name: Option<&str>,
+        target_seq: u32,
+    ) -> Result<(bool, u32)> {
+        let idx = self.resolve_idx(session_id, name)?;
+        let s = &mut self.sessions[idx];
+        if s.active_turn_id.is_some() {
+            return Err(Error::Mcd(
+                ErrorCode::Busy,
+                "session has an active turn".to_string(),
+            ));
+        }
+        if !s.messages.iter().any(|m| m.seq == target_seq) {
+            return Err(Error::Mcd(
+                ErrorCode::NotFound,
+                format!("unknown message seq {target_seq}"),
+            ));
+        }
+        let before = s.messages.len();
+        let kept: Vec<TranscriptMsg> = s
+            .messages
+            .iter()
+            .filter(|m| m.seq < target_seq)
+            .cloned()
+            .collect();
+        let removed = (before - kept.len()) as u32;
+        if removed == 0 {
+            return Ok((false, 0));
+        }
+        s.rewrite_wal_atomic(kept)?;
+        Ok((true, removed))
     }
 
     /// Syncs WAL descriptors on all open sessions during graceful shutdown.

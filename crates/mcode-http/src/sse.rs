@@ -904,6 +904,146 @@ impl SseTranslator {
         )
     }
 
+    pub fn session_renamed(&mut self, session_name: &str, title: &str) -> EncodedEvent {
+        let sid = session_name_to_id(session_name);
+        #[derive(Serialize)]
+        struct V2Ren<'a> {
+            #[serde(rename = "sessionID")]
+            session_id: &'a str,
+            title: &'a str,
+        }
+        let v2 = self.encode_v2(
+            "session.renamed",
+            &V2Ren {
+                session_id: &sid,
+                title,
+            },
+        );
+        #[derive(Serialize)]
+        struct V1Props<'a> {
+            info: V1SessionInfo<'a>,
+        }
+        self.pair(
+            v2,
+            "session.updated",
+            &V1Props {
+                info: V1SessionInfo {
+                    id: sid,
+                    slug: session_name.to_string(),
+                    project_id: crate::types::PROJECT_ID,
+                    directory: &self.workdir,
+                    title: title.to_string(),
+                    version: crate::OPENCODE_COMPAT_VERSION,
+                    time: V1SessionTime {
+                        created: 0,
+                        updated: 0,
+                    },
+                },
+            },
+        )
+    }
+
+    pub fn session_revert_staged(&mut self, session_name: &str, message_id: &str) -> EncodedEvent {
+        let sid = session_name_to_id(session_name);
+        #[derive(Serialize)]
+        struct RevertData<'a> {
+            #[serde(rename = "messageID")]
+            message_id: &'a str,
+        }
+        #[derive(Serialize)]
+        struct V2Rev<'a> {
+            #[serde(rename = "sessionID")]
+            session_id: &'a str,
+            revert: RevertData<'a>,
+        }
+        let v2 = self.encode_v2(
+            "session.revert.staged",
+            &V2Rev {
+                session_id: &sid,
+                revert: RevertData { message_id },
+            },
+        );
+        self.pair(v2, "session.updated", &EmptyObj {})
+    }
+
+    pub fn session_revert_cleared(&mut self, session_name: &str) -> EncodedEvent {
+        let sid = session_name_to_id(session_name);
+        #[derive(Serialize)]
+        struct V2Rev<'a> {
+            #[serde(rename = "sessionID")]
+            session_id: &'a str,
+        }
+        let v2 = self.encode_v2("session.revert.cleared", &V2Rev { session_id: &sid });
+        self.pair(v2, "session.updated", &EmptyObj {})
+    }
+
+    pub fn session_revert_committed(
+        &mut self,
+        session_name: &str,
+        message_id: &str,
+    ) -> EncodedEvent {
+        let sid = session_name_to_id(session_name);
+        #[derive(Serialize)]
+        struct V2Rev<'a> {
+            #[serde(rename = "sessionID")]
+            session_id: &'a str,
+            to: &'a str,
+        }
+        let v2 = self.encode_v2(
+            "session.revert.committed",
+            &V2Rev {
+                session_id: &sid,
+                to: message_id,
+            },
+        );
+        self.pair(v2, "session.updated", &EmptyObj {})
+    }
+
+    pub fn compaction_started(
+        &mut self,
+        session_name: &str,
+        input_id: Option<&str>,
+    ) -> EncodedEvent {
+        let sid = session_name_to_id(session_name);
+        #[derive(Serialize)]
+        struct V2Started<'a> {
+            #[serde(rename = "sessionID")]
+            session_id: &'a str,
+            reason: &'static str,
+            #[serde(rename = "inputID", skip_serializing_if = "Option::is_none")]
+            input_id: Option<&'a str>,
+        }
+        let v2 = self.encode_v2(
+            "session.compaction.started",
+            &V2Started {
+                session_id: &sid,
+                reason: "manual",
+                input_id,
+            },
+        );
+        self.pair(v2, "session.updated", &EmptyObj {})
+    }
+
+    pub fn compaction_ended(&mut self, session_name: &str, text: &str) -> EncodedEvent {
+        let sid = session_name_to_id(session_name);
+        #[derive(Serialize)]
+        struct V2Ended<'a> {
+            #[serde(rename = "sessionID")]
+            session_id: &'a str,
+            reason: &'static str,
+            text: &'a str,
+        }
+        let v2 = self.encode_v2(
+            "session.compaction.ended",
+            &V2Ended {
+                session_id: &sid,
+                reason: "manual",
+                text,
+            },
+        );
+        self.pair(v2, "session.updated", &EmptyObj {})
+    }
+
     fn next_event_id(&mut self) -> String {
         let id = self.next_evt;
         self.next_evt += 1;

@@ -224,13 +224,14 @@ fn push_modality_token(mimes: &mut Vec<String>, token: &str) {
     }
 }
 
-/// Reads input modalities from models.dev v2 `modalities.input` or legacy `capabilities`.
-fn catalog_input(meta: Option<&Value>) -> Option<&'static [&'static str]> {
+/// Reads modalities of one kind (`input` or `output`) from models.dev v2
+/// `modalities.<key>`, with the legacy `capabilities` fallback for `input`.
+fn catalog_modalities(meta: Option<&Value>, key: &str) -> Option<&'static [&'static str]> {
     let m = meta?;
     let mut mimes: Vec<String> = Vec::new();
     if let Some(arr) = m
         .get("modalities")
-        .and_then(|v| v.get("input"))
+        .and_then(|v| v.get(key))
         .and_then(Value::as_array)
     {
         for x in arr {
@@ -238,7 +239,9 @@ fn catalog_input(meta: Option<&Value>) -> Option<&'static [&'static str]> {
                 mimes.push(s.to_string());
             }
         }
-    } else if let Some(caps) = m.get("capabilities") {
+    } else if key == "input"
+        && let Some(caps) = m.get("capabilities")
+    {
         match caps {
             Value::Array(a) => {
                 for x in a {
@@ -265,6 +268,26 @@ fn catalog_input(meta: Option<&Value>) -> Option<&'static [&'static str]> {
     } else {
         Some(mcode_core::model_caps::modalities_from_mimes(&refs))
     }
+}
+
+fn catalog_input(meta: Option<&Value>) -> Option<&'static [&'static str]> {
+    catalog_modalities(meta, "input")
+}
+
+fn catalog_tools(meta: Option<&Value>) -> Option<bool> {
+    let tools = meta?.get("capabilities")?.get("tools")?;
+    match tools {
+        Value::Bool(b) => Some(*b),
+        Value::Object(o) => o.get("supported").and_then(Value::as_bool),
+        _ => None,
+    }
+}
+
+fn catalog_temperature(meta: Option<&Value>) -> Option<bool> {
+    meta?
+        .get("capabilities")?
+        .get("temperature")
+        .and_then(Value::as_bool)
 }
 
 fn catalog_efforts(meta: Option<&Value>) -> Vec<String> {
@@ -302,15 +325,19 @@ fn discover_provider(provider: &mut ProviderEntry, id_models: &[&str], public: &
             .and_then(|m| {
                 u32_field(m, &["context_window", "context"]).or_else(|| limit_u32(m, "context"))
             })
-            .or_else(|| spec.map(|s| s.context_window))
             .or_else(|| existing.map(|e| e.context_window))
+            .or_else(|| spec.map(|s| s.context_window))
             .unwrap_or(128_000);
+        let input_limit = meta
+            .and_then(|m| limit_u32(m, "input"))
+            .or_else(|| existing.and_then(|e| e.input_limit))
+            .or_else(|| spec.and_then(|s| s.input_limit));
         let output = meta
             .and_then(|m| {
                 u32_field(m, &["max_output", "maxOutput"]).or_else(|| limit_u32(m, "output"))
             })
-            .or_else(|| spec.map(|s| s.max_output))
             .or_else(|| existing.map(|e| e.max_output))
+            .or_else(|| spec.map(|s| s.max_output))
             .unwrap_or(8_192);
         // A real catalog entry is authoritative even when it lists no effort
         // control; only absent catalog metadata falls back to declared values.
@@ -335,17 +362,33 @@ fn discover_provider(provider: &mut ProviderEntry, id_models: &[&str], public: &
                     |e| e.supports_reasoning,
                 )
             });
+        let supports_tools = catalog_tools(meta)
+            .or_else(|| existing.map(|e| e.supports_tools))
+            .or_else(|| spec.map(|s| s.supports_tools))
+            .unwrap_or(true);
+        let temperature = catalog_temperature(meta)
+            .or_else(|| existing.and_then(|e| e.temperature))
+            .or_else(|| spec.and_then(|s| s.temperature));
         let wallet_only = meta
             .and_then(|m| m.get("wallet_only"))
             .and_then(Value::as_bool)
             .unwrap_or_else(|| existing.is_some_and(|e| e.wallet_only));
-        let input = catalog_input(meta).unwrap_or(caps.input);
+        let input = catalog_input(meta)
+            .or_else(|| existing.map(|e| e.input))
+            .unwrap_or(caps.input);
+        let output_modalities = catalog_modalities(meta, "output")
+            .or_else(|| existing.map(|e| e.output))
+            .unwrap_or(caps.output);
         provider.merge_discovered(ModelEntry {
             id: (*id).to_string(),
             context_window: context,
+            input_limit,
             max_output: output,
             supports_reasoning,
+            supports_tools,
             input,
+            output: output_modalities,
+            temperature,
             efforts,
             wallet_only,
             source: if meta.is_some() {
@@ -424,9 +467,13 @@ mod tests {
                 .map(|m| ModelEntry {
                     id: (*m).to_string(),
                     context_window: 128_000,
+                    input_limit: None,
                     max_output: 8_192,
                     supports_reasoning: false,
+                    supports_tools: true,
                     input: &["text"],
+                    output: &["text"],
+                    temperature: None,
                     efforts: Vec::new(),
                     wallet_only: false,
                     source: "config",
@@ -441,10 +488,10 @@ mod tests {
             r#"[
               {"id":"m1","type":"chat","limit":{"context":1000000,"input":900000,"output":65536},
                "modalities":{"input":["text","image/jpeg"],"output":["text"]},
-               "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"effort":["none","low","high","max"]}}},
+               "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"effort":["none","low","high","max"]},"temperature":true}},
               {"id":"m2","type":"chat","limit":{"context":1048576,"output":524288},
                "modalities":{"input":["text"],"output":["text"]},
-               "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"effort":["minimal","low","medium","high","xhigh","max"]}}},
+               "capabilities":{"tools":{"supported":false},"reasoning":{"supported":true,"effort":["minimal","low","medium","high","xhigh","max"]},"temperature":false}},
               {"id":"m3","type":"chat","limit":{"context":200000,"input":160000,"output":32000},
                "modalities":{"input":["text","image/png"],"output":["text"]},
                "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true}}}
@@ -460,8 +507,12 @@ mod tests {
 
         let m1 = p.models.iter().find(|m| m.id == "m1").unwrap();
         assert_eq!(m1.context_window, 1_000_000);
+        assert_eq!(m1.input_limit, Some(900_000));
         assert_eq!(m1.max_output, 65_536);
         assert_eq!(m1.input, &["text", "image"]);
+        assert_eq!(m1.output, &["text"]);
+        assert_eq!(m1.temperature, Some(true));
+        assert!(m1.supports_tools);
         assert_eq!(m1.efforts, ["none", "low", "high", "max"]);
         assert!(m1.supports_reasoning);
         assert!(!m1.wallet_only);
@@ -469,18 +520,47 @@ mod tests {
 
         let m2 = p.models.iter().find(|m| m.id == "m2").unwrap();
         assert_eq!(m2.context_window, 1_048_576);
+        assert_eq!(m2.input_limit, None);
         assert_eq!(m2.max_output, 524_288);
         assert_eq!(
             m2.efforts,
             ["minimal", "low", "medium", "high", "xhigh", "max"]
         );
         assert_eq!(m2.input, &["text"]);
+        assert!(!m2.supports_tools);
+        assert_eq!(m2.temperature, Some(false));
 
         // Reasoning without an effort control has no variant list, not another model's.
         let m3 = p.models.iter().find(|m| m.id == "m3").unwrap();
+        assert_eq!(m3.input_limit, Some(160_000));
         assert_eq!(m3.efforts, Vec::<String>::new());
         assert!(m3.supports_reasoning);
+        assert!(m3.supports_tools);
+        assert_eq!(m3.temperature, None);
         assert_eq!(m3.input, &["text", "image"]);
+    }
+
+    #[test]
+    fn catalog_overrides_static_spec_for_known_model() {
+        let public: Vec<Value> = serde_json::from_str::<Value>(
+            r#"[{"id":"deepseek-v4-pro","type":"chat","limit":{"context":1000000,"input":900000,"output":384000},
+               "modalities":{"input":["text","image/png"],"output":["text"]},
+               "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"effort":["low","high","max"]},"temperature":true}}]"#,
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .to_vec();
+        let refs: Vec<&Value> = public.iter().collect();
+        let mut p = provider(&["deepseek-v4-pro"]);
+        discover_provider(&mut p, &["deepseek-v4-pro"], &refs);
+        let m = p.models.iter().find(|m| m.id == "deepseek-v4-pro").unwrap();
+        assert_eq!(m.context_window, 1_000_000);
+        assert_eq!(m.input_limit, Some(900_000));
+        assert_eq!(m.max_output, 384_000);
+        assert_eq!(m.input, &["text", "image"]);
+        assert_eq!(m.efforts, ["low", "high", "max"]);
+        assert_eq!(m.source, "discovered");
     }
 
     #[test]

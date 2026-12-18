@@ -28,6 +28,7 @@ struct MockMedia {
 struct MockDaemonState {
     sessions_dir: PathBuf,
     sessions: Vec<(u64, String, String)>,
+    efforts: Vec<(String, String)>,
     media: Vec<MockMedia>,
     next_sid: u64,
     next_media: u64,
@@ -228,9 +229,9 @@ fn handle_daemon_client(
                 "id": id,
                 "result": {
                     "models": [
-                        {"id": "deepseek-chat", "context_window": 128000, "max_output": 8192, "supports_reasoning": false},
-                        {"id": "deepseek-reasoner", "context_window": 128000, "max_output": 32768, "supports_reasoning": true},
-                        {"id": "deepseek-flash", "context_window": 1048576, "max_output": 393216, "supports_reasoning": false}
+                        {"id": "deepseek-chat", "context_window": 128000, "input_limit": 64000, "max_output": 8192, "supports_reasoning": false, "supports_tools": false, "input": ["text"], "output": ["text"], "temperature": false},
+                        {"id": "deepseek-reasoner", "context_window": 128000, "max_output": 32768, "supports_reasoning": true, "supports_tools": true, "input": ["text"], "output": ["text"], "temperature": true, "efforts": ["minimal", "low", "high", "max"]},
+                        {"id": "deepseek-flash", "context_window": 1048576, "input_limit": 983040, "max_output": 393216, "supports_reasoning": true, "supports_tools": true, "input": ["text", "image", "audio"], "output": ["text"], "temperature": true, "efforts": ["low", "high", "max"]}
                     ]
                 }
             }),
@@ -282,13 +283,18 @@ fn handle_daemon_client(
                 if !subscribed.contains(&name) {
                     subscribed.push(name.clone());
                 }
+                let effort = st
+                    .efforts
+                    .iter()
+                    .find(|(n, _)| n == &name)
+                    .map_or_else(|| "medium".to_string(), |(_, e)| e.clone());
                 json!({
                     "id": id,
                     "result": {
                         "session_id": sid,
                         "name": name,
                         "model": model,
-                        "effort": "medium",
+                        "effort": effort,
                         "wal_bytes": 64,
                         "queue_len": 0,
                         "max_queue": 4
@@ -317,9 +323,19 @@ fn handle_daemon_client(
             "effort.set" => {
                 let name = params["session"].as_str().unwrap_or("").to_string();
                 let effort = params["effort"].as_str().unwrap_or("").to_string();
-                let st = state.lock().unwrap();
-                if let Some(s) = st.sessions.iter().find(|s| s.1 == name) {
-                    json!({"id": id, "result": {"session_id": s.0, "model": s.2.clone(), "effort": effort}})
+                let mut st = state.lock().unwrap();
+                let found = st
+                    .sessions
+                    .iter()
+                    .find(|s| s.1 == name)
+                    .map(|s| (s.0, s.2.clone()));
+                if let Some((sid, model)) = found {
+                    if let Some(slot) = st.efforts.iter_mut().find(|(n, _)| n == &name) {
+                        slot.1 = effort.clone();
+                    } else {
+                        st.efforts.push((name, effort.clone()));
+                    }
+                    json!({"id": id, "result": {"session_id": sid, "model": model, "effort": effort}})
                 } else {
                     json!({"id": id, "error": {"code": "E_NOT_FOUND", "message": "not found"}})
                 }
@@ -481,6 +497,50 @@ fn handle_daemon_client(
                     "pending": [{"permission_id": 77, "session_id": 1, "tool": "bash", "subject": "echo ok", "expires_at_ms": 9999999999u64}]
                 }
             }),
+            "session.queue.list" => json!({
+                "id": id,
+                "result": {"session_id": 1, "items": []}
+            }),
+            "session.fork" => {
+                let src = params["name"].as_str().unwrap_or("").to_string();
+                let new_name = params["new_name"].as_str().unwrap_or("fork").to_string();
+                let mut st = state.lock().unwrap();
+                let sid = st.next_sid;
+                st.next_sid += 1;
+                let model = st
+                    .sessions
+                    .iter()
+                    .find(|s| s.1 == src)
+                    .map(|s| s.2.clone())
+                    .unwrap_or_else(|| "deepseek-chat".to_string());
+                st.sessions.push((sid, new_name.clone(), model));
+                let _ = fs::create_dir_all(st.sessions_dir.join(&new_name));
+                json!({
+                    "id": id,
+                    "result": {
+                        "session_id": sid,
+                        "name": new_name,
+                        "forked_from": src,
+                        "forked_messages": 2
+                    }
+                })
+            }
+            "session.undo_to" => json!({
+                "id": id,
+                "result": {"session_id": 1, "wal_bytes": 64, "undone": true, "removed": 2}
+            }),
+            "session.compact" | "session.undo" | "session.clear" => {
+                let key = match method {
+                    "session.compact" => "compacted",
+                    "session.undo" => "undone",
+                    _ => "cleared",
+                };
+                let mut res = serde_json::Map::new();
+                res.insert("session_id".into(), json!(1));
+                res.insert("wal_bytes".into(), json!(64));
+                res.insert(key.into(), json!(true));
+                json!({"id": id, "result": Value::Object(res)})
+            }
             "permissions.reply" => {
                 let pid = params["permission_id"].as_u64().unwrap();
                 let dec = params["decision"].as_str().unwrap().to_string();
@@ -800,7 +860,37 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     assert_eq!(models["data"][0]["modelID"], "deepseek-chat");
     assert_eq!(models["data"][0]["enabled"], true);
     assert_eq!(models["data"][0]["capabilities"]["input"][0], "text");
-    assert_eq!(models["data"][0]["capabilities"]["tools"], true);
+    assert_eq!(models["data"][0]["capabilities"]["output"], json!(["text"]));
+    assert_eq!(models["data"][0]["capabilities"]["tools"], false);
+    assert_eq!(models["data"][0]["capabilities"]["temperature"], false);
+    assert_eq!(models["data"][0]["limit"]["input"], 64000);
+    let reasoner = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "deepseek-reasoner")
+        .unwrap();
+    assert_eq!(reasoner["limit"]["context"], 128000);
+    assert_eq!(reasoner["limit"]["output"], 32768);
+    assert_eq!(reasoner["variants"].as_array().unwrap().len(), 4);
+    assert_eq!(reasoner["variants"][0]["id"], "minimal");
+    assert_eq!(
+        reasoner["variants"][0]["settings"]["reasoningEffort"],
+        "minimal"
+    );
+    let flash = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "deepseek-flash")
+        .unwrap();
+    assert_eq!(
+        flash["capabilities"]["input"],
+        json!(["text", "image", "audio"])
+    );
+    assert_eq!(flash["limit"]["context"], 1048576);
+    assert_eq!(flash["limit"]["input"], 983040);
+    assert_eq!(flash["limit"]["output"], 393216);
 
     let (s, _, b) = http_call(
         port,
@@ -857,17 +947,25 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     for path in [
         "/api/skill",
         "/api/reference",
-        "/api/command",
         "/api/plugin",
         "/api/mcp",
         "/api/form",
         "/api/pty",
+        "/api/shell",
     ] {
-        let (s, _, b) = http_call(port, "GET", path, &[("Authorization", &basic_hdr)], "");
-        assert_eq!(s, 200, "{path}");
-        let body: Value = serde_json::from_str(&b).unwrap();
-        assert!(body["data"].as_array().unwrap().is_empty(), "{path}");
+        let (s, _, _) = http_call(port, "GET", path, &[("Authorization", &basic_hdr)], "");
+        assert_eq!(s, 501, "{path}");
     }
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/api/command",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    let cmds: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(cmds["data"][0]["name"], "compact");
 
     // 4. Open SSE streams (v2 /api/event and v1 /event)
     let sse_v2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -955,6 +1053,15 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     let (s, _, _) = http_call(
         port,
         "POST",
+        &format!("/api/session/{ses_id}/agent"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"agent":"plan"}"#,
+    );
+    assert_eq!(s, 404);
+
+    let (s, _, _) = http_call(
+        port,
+        "POST",
         &format!("/api/session/{ses_id}/model"),
         &[("Authorization", &basic_hdr)],
         r#"{"model":{"id":"deepseek-reasoner","providerID":"mcode","variant":"high"}}"#,
@@ -971,6 +1078,7 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     assert_eq!(s, 200);
     let reopened: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(reopened["data"]["model"]["id"], "deepseek-reasoner");
+    assert_eq!(reopened["data"]["model"]["variant"], "high");
     assert_eq!(reopened["data"]["agent"], "build");
 
     let (s, _, b) = http_call(
@@ -984,16 +1092,14 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     let inbox: Value = serde_json::from_str(&b).unwrap();
     assert!(inbox["data"].as_array().unwrap().is_empty());
 
-    let (s, _, b) = http_call(
+    let (s, _, _) = http_call(
         port,
         "GET",
         &format!("/api/session/{ses_id}/diff?from=msg_1"),
         &[("Authorization", &basic_hdr)],
         "",
     );
-    assert_eq!(s, 200);
-    let diff: Value = serde_json::from_str(&b).unwrap();
-    assert!(diff["data"].as_array().unwrap().is_empty());
+    assert_eq!(s, 501);
 
     let (s, _, b) = http_call(
         port,
@@ -1014,6 +1120,126 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     let sse_v1_ev = read_sse_until(&mut rd_v1, "session.idle");
     assert!(sse_v1_ev.contains("\"message.part.delta\""));
     assert!(sse_v1_ev.contains("\"message.updated\""));
+
+    // 5b. TUI parity routes: compact, revert, inbox, fork, command, rename.
+    let ses_name = ses_id.strip_prefix("ses_").unwrap();
+    let user_mid = format!("msg_{ses_name}_000000c8");
+
+    let (s, _, b) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/compact"),
+        &[("Authorization", &basic_hdr)],
+        "{}",
+    );
+    assert_eq!(s, 200);
+    let compact: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(compact["data"]["type"], "compaction");
+
+    let (s, _, b) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/revert/stage"),
+        &[("Authorization", &basic_hdr)],
+        &format!(r#"{{"messageID":"{user_mid}"}}"#),
+    );
+    assert_eq!(s, 200);
+    let staged: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(staged["data"]["messageID"], user_mid);
+
+    let (s, _, _) = http_call(
+        port,
+        "DELETE",
+        &format!("/api/session/{ses_id}/revert"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 204);
+
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/revert/stage"),
+        &[("Authorization", &basic_hdr)],
+        &format!(r#"{{"messageID":"{user_mid}"}}"#),
+    );
+    assert_eq!(s, 200);
+
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/revert/commit"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 204);
+
+    let (s, _, _) = http_call(
+        port,
+        "PATCH",
+        &format!("/api/session/{ses_id}/inbox/msg_user_00000064"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"delivery":"steer"}"#,
+    );
+    assert_eq!(s, 501);
+
+    let (s, _, _) = http_call(
+        port,
+        "PATCH",
+        &format!("/api/session/{ses_id}/inbox/msg_user_00000064"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"delivery":"queue"}"#,
+    );
+    assert_eq!(s, 204);
+
+    let (s, _, _) = http_call(
+        port,
+        "DELETE",
+        &format!("/api/session/{ses_id}/inbox/msg_user_00000064"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 204);
+
+    let (s, _, b) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/fork"),
+        &[("Authorization", &basic_hdr)],
+        "{}",
+    );
+    assert_eq!(s, 200);
+    let forked: Value = serde_json::from_str(&b).unwrap();
+    assert!(forked["data"]["id"].as_str().unwrap().starts_with("ses_"));
+
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/command"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"name":"nope"}"#,
+    );
+    assert_eq!(s, 404);
+
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        &format!("/api/session/{ses_id}/command"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"name":"rename","text":"Renamed Session"}"#,
+    );
+    assert_eq!(s, 204);
+
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        &format!("/api/session/{ses_id}"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200);
+    let renamed: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(renamed["data"]["title"], "Renamed Session");
 
     // 6. Restart mcode-http and confirm WAL read-only history survives!
     drop(rd_v2);

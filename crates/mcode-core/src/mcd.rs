@@ -76,7 +76,11 @@ pub enum Method {
     SessionRename,
     SessionCompact,
     SessionUndo,
+    SessionUndoTo,
     SessionClear,
+    SessionMessages,
+    SessionFork,
+    SessionQueueList,
     TurnSend,
     TurnCancel,
     ModelList,
@@ -108,7 +112,11 @@ impl Method {
             Method::SessionRename => "session.rename",
             Method::SessionCompact => "session.compact",
             Method::SessionUndo => "session.undo",
+            Method::SessionUndoTo => "session.undo_to",
             Method::SessionClear => "session.clear",
+            Method::SessionMessages => "session.messages",
+            Method::SessionFork => "session.fork",
+            Method::SessionQueueList => "session.queue.list",
             Method::TurnSend => "turn.send",
             Method::TurnCancel => "turn.cancel",
             Method::ModelList => "model.list",
@@ -140,7 +148,11 @@ impl Method {
             "session.rename" => Some(Method::SessionRename),
             "session.compact" => Some(Method::SessionCompact),
             "session.undo" => Some(Method::SessionUndo),
+            "session.undo_to" => Some(Method::SessionUndoTo),
             "session.clear" => Some(Method::SessionClear),
+            "session.messages" => Some(Method::SessionMessages),
+            "session.fork" => Some(Method::SessionFork),
+            "session.queue.list" => Some(Method::SessionQueueList),
             "turn.send" => Some(Method::TurnSend),
             "turn.cancel" => Some(Method::TurnCancel),
             "model.list" => Some(Method::ModelList),
@@ -769,6 +781,125 @@ pub fn parse_session_rename<'a>(
     })
 }
 
+/// Parameters for `session.messages`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SessionMessagesParams<'a> {
+    pub selector: SessionSelector<'a>,
+    pub since_seq: Option<u32>,
+    pub limit: Option<u32>,
+}
+
+/// Parses `session.messages` parameters.
+pub fn parse_session_messages<'a>(
+    params_raw: &'a [u8],
+) -> Result<SessionMessagesParams<'a>, ErrorCode> {
+    let mut cur = JsonCursor::new(params_raw);
+    let mut selector = SessionSelector::default();
+    let mut since_seq = None;
+    let mut limit = None;
+    cur.for_each_object_field(|key, c| {
+        if parse_selector_field(&mut selector, key, c)? {
+            return Ok(());
+        }
+        match key {
+            "since_seq" => {
+                if !c.try_null() {
+                    since_seq = Some(c.next_u32()?);
+                }
+                Ok(())
+            }
+            "limit" => {
+                if !c.try_null() {
+                    limit = Some(c.next_u32()?);
+                }
+                Ok(())
+            }
+            _ => c.skip_value(),
+        }
+    })?;
+    cur.expect_eof()?;
+    Ok(SessionMessagesParams {
+        selector,
+        since_seq,
+        limit,
+    })
+}
+
+/// Parameters for `session.fork`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SessionForkParams<'a> {
+    pub selector: SessionSelector<'a>,
+    pub new_name: JsonStr<'a>,
+    /// Fork copies messages with `seq < before_seq`; omit to copy the full history.
+    pub before_seq: Option<u32>,
+}
+
+/// Parses `session.fork` parameters.
+pub fn parse_session_fork<'a>(params_raw: &'a [u8]) -> Result<SessionForkParams<'a>, ErrorCode> {
+    let mut cur = JsonCursor::new(params_raw);
+    let mut selector = SessionSelector::default();
+    let mut new_name = None;
+    let mut before_seq = None;
+    cur.for_each_object_field(|key, c| {
+        if parse_selector_field(&mut selector, key, c)? {
+            return Ok(());
+        }
+        match key {
+            "new_name" => {
+                new_name = Some(c.next_str()?);
+                Ok(())
+            }
+            "before_seq" => {
+                if !c.try_null() {
+                    before_seq = Some(c.next_u32()?);
+                }
+                Ok(())
+            }
+            _ => c.skip_value(),
+        }
+    })?;
+    cur.expect_eof()?;
+    Ok(SessionForkParams {
+        selector,
+        new_name: new_name.ok_or(ErrorCode::BadRequest)?,
+        before_seq,
+    })
+}
+
+/// Parameters for `session.undo_to`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SessionUndoToParams<'a> {
+    pub selector: SessionSelector<'a>,
+    /// Drops messages with `seq >= target_seq`.
+    pub target_seq: u32,
+}
+
+/// Parses `session.undo_to` parameters.
+pub fn parse_session_undo_to<'a>(
+    params_raw: &'a [u8],
+) -> Result<SessionUndoToParams<'a>, ErrorCode> {
+    let mut cur = JsonCursor::new(params_raw);
+    let mut selector = SessionSelector::default();
+    let mut target_seq = None;
+    cur.for_each_object_field(|key, c| {
+        if parse_selector_field(&mut selector, key, c)? {
+            return Ok(());
+        }
+        match key {
+            "seq" => {
+                target_seq = Some(c.next_u32()?);
+                Ok(())
+            }
+            _ => c.skip_value(),
+        }
+    })?;
+    cur.expect_eof()?;
+    Ok(SessionUndoToParams {
+        selector,
+        target_seq: target_seq.ok_or(ErrorCode::BadRequest)?,
+    })
+}
+
 /// Maximum media attachments accepted on one `turn.send`.
 pub const MAX_TURN_MEDIA: usize = 8;
 
@@ -1169,6 +1300,156 @@ pub fn write_session_wal_action_result(
     Ok(w.len())
 }
 
+/// Borrowed view of one assistant tool call inside `session.messages`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ToolCallView<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub arguments: &'a str,
+}
+
+/// Borrowed view of one transcript message inside `session.messages`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MessageView<'a> {
+    pub seq: u32,
+    pub role: &'a str,
+    pub content: &'a str,
+    pub tool_calls: &'a [ToolCallView<'a>],
+    pub tool_call_id: Option<&'a str>,
+}
+
+/// Writes `session.messages` result line.
+pub fn write_session_messages_result(
+    out: &mut [u8],
+    id: u64,
+    session_id: u64,
+    msgs: &[MessageView<'_>],
+) -> Result<usize, ErrorCode> {
+    let mut w = FixedBuf::new(out);
+    (|| -> Result<(), JsonError> {
+        w.write_bytes(b"{\"id\":")?;
+        w.write_u64(id)?;
+        w.write_bytes(b",\"result\":{\"session_id\":")?;
+        w.write_u64(session_id)?;
+        w.write_bytes(b",\"messages\":[")?;
+        for (i, m) in msgs.iter().enumerate() {
+            if i > 0 {
+                w.push(b',')?;
+            }
+            w.write_bytes(b"{\"seq\":")?;
+            w.write_u64(u64::from(m.seq))?;
+            w.write_bytes(b",\"role\":")?;
+            w.write_json_str(m.role)?;
+            w.write_bytes(b",\"content\":")?;
+            w.write_json_str(m.content)?;
+            if !m.tool_calls.is_empty() {
+                w.write_bytes(b",\"tool_calls\":[")?;
+                for (j, tc) in m.tool_calls.iter().enumerate() {
+                    if j > 0 {
+                        w.push(b',')?;
+                    }
+                    w.write_bytes(b"{\"id\":")?;
+                    w.write_json_str(tc.id)?;
+                    w.write_bytes(b",\"name\":")?;
+                    w.write_json_str(tc.name)?;
+                    w.write_bytes(b",\"arguments\":")?;
+                    w.write_json_str(tc.arguments)?;
+                    w.push(b'}')?;
+                }
+                w.push(b']')?;
+            }
+            if let Some(tid) = m.tool_call_id {
+                w.write_bytes(b",\"tool_call_id\":")?;
+                w.write_json_str(tid)?;
+            }
+            w.push(b'}')?;
+        }
+        w.write_bytes(b"]}}\n")
+    })()?;
+    Ok(w.len())
+}
+
+/// Writes `session.fork` result line.
+pub fn write_session_fork_result(
+    out: &mut [u8],
+    id: u64,
+    session_id: u64,
+    name: &str,
+    forked_from: &str,
+    forked_messages: u32,
+) -> Result<usize, ErrorCode> {
+    let mut w = FixedBuf::new(out);
+    (|| -> Result<(), JsonError> {
+        w.write_bytes(b"{\"id\":")?;
+        w.write_u64(id)?;
+        w.write_bytes(b",\"result\":{\"session_id\":")?;
+        w.write_u64(session_id)?;
+        w.write_bytes(b",\"name\":")?;
+        w.write_json_str(name)?;
+        w.write_bytes(b",\"forked_from\":")?;
+        w.write_json_str(forked_from)?;
+        w.write_bytes(b",\"forked_messages\":")?;
+        w.write_u64(u64::from(forked_messages))?;
+        w.write_bytes(b"}}\n")
+    })()?;
+    Ok(w.len())
+}
+
+/// Writes `session.undo_to` result line.
+pub fn write_session_undo_to_result(
+    out: &mut [u8],
+    id: u64,
+    session_id: u64,
+    wal_bytes: u64,
+    undone: bool,
+    removed: u32,
+) -> Result<usize, ErrorCode> {
+    let mut w = FixedBuf::new(out);
+    (|| -> Result<(), JsonError> {
+        w.write_bytes(b"{\"id\":")?;
+        w.write_u64(id)?;
+        w.write_bytes(b",\"result\":{\"session_id\":")?;
+        w.write_u64(session_id)?;
+        w.write_bytes(b",\"wal_bytes\":")?;
+        w.write_u64(wal_bytes)?;
+        w.write_bytes(b",\"undone\":")?;
+        w.write_bool(undone)?;
+        w.write_bytes(b",\"removed\":")?;
+        w.write_u64(u64::from(removed))?;
+        w.write_bytes(b"}}\n")
+    })()?;
+    Ok(w.len())
+}
+
+/// Writes `session.queue.list` result line.
+pub fn write_session_queue_list_result(
+    out: &mut [u8],
+    id: u64,
+    session_id: u64,
+    items: &[(u64, &str)],
+) -> Result<usize, ErrorCode> {
+    let mut w = FixedBuf::new(out);
+    (|| -> Result<(), JsonError> {
+        w.write_bytes(b"{\"id\":")?;
+        w.write_u64(id)?;
+        w.write_bytes(b",\"result\":{\"session_id\":")?;
+        w.write_u64(session_id)?;
+        w.write_bytes(b",\"items\":[")?;
+        for (i, (turn_id, prompt)) in items.iter().enumerate() {
+            if i > 0 {
+                w.push(b',')?;
+            }
+            w.write_bytes(b"{\"turn_id\":")?;
+            w.write_u64(*turn_id)?;
+            w.write_bytes(b",\"prompt\":")?;
+            w.write_json_str(prompt)?;
+            w.push(b'}')?;
+        }
+        w.write_bytes(b"]}}\n")
+    })()?;
+    Ok(w.len())
+}
+
 /// Writes `turn.send` admission acknowledgment line.
 pub fn write_turn_accepted_result(
     out: &mut [u8],
@@ -1286,8 +1567,14 @@ pub fn write_turn_done(
 pub struct ModelEntry<'a> {
     pub id: &'a str,
     pub context_window: u32,
+    /// Provider cap on input tokens when below `context_window`.
+    pub input_limit: Option<u32>,
     pub max_output: u32,
     pub supports_reasoning: bool,
+    pub supports_tools: bool,
+    pub input: &'a [&'a str],
+    pub output: &'a [&'a str],
+    pub temperature: Option<bool>,
     /// Reasoning efforts accepted by the model; empty omits the field.
     pub efforts: &'a [&'a str],
 }
@@ -1311,10 +1598,35 @@ pub fn write_model_list_result(
             w.write_json_str(m.id)?;
             w.write_bytes(b",\"context_window\":")?;
             w.write_u64(u64::from(m.context_window))?;
+            if let Some(limit) = m.input_limit {
+                w.write_bytes(b",\"input_limit\":")?;
+                w.write_u64(u64::from(limit))?;
+            }
             w.write_bytes(b",\"max_output\":")?;
             w.write_u64(u64::from(m.max_output))?;
             w.write_bytes(b",\"supports_reasoning\":")?;
             w.write_bool(m.supports_reasoning)?;
+            w.write_bytes(b",\"supports_tools\":")?;
+            w.write_bool(m.supports_tools)?;
+            w.write_bytes(b",\"input\":[")?;
+            for (j, v) in m.input.iter().enumerate() {
+                if j > 0 {
+                    w.push(b',')?;
+                }
+                w.write_json_str(v)?;
+            }
+            w.write_bytes(b"],\"output\":[")?;
+            for (j, v) in m.output.iter().enumerate() {
+                if j > 0 {
+                    w.push(b',')?;
+                }
+                w.write_json_str(v)?;
+            }
+            w.push(b']')?;
+            if let Some(temp) = m.temperature {
+                w.write_bytes(b",\"temperature\":")?;
+                w.write_bool(temp)?;
+            }
             if !m.efforts.is_empty() {
                 w.write_bytes(b",\"efforts\":[")?;
                 for (j, e) in m.efforts.iter().enumerate() {

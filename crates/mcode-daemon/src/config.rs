@@ -208,9 +208,14 @@ pub struct ProviderEntry {
 pub struct ModelEntry {
     pub id: String,
     pub context_window: u32,
+    /// Provider cap on input tokens when below `context_window`.
+    pub input_limit: Option<u32>,
     pub max_output: u32,
     pub supports_reasoning: bool,
+    pub supports_tools: bool,
     pub input: &'static [&'static str],
+    pub output: &'static [&'static str],
+    pub temperature: Option<bool>,
     /// Reasoning efforts the model accepts (`low|medium|high|...`).
     pub efforts: Vec<String>,
     /// Whether the provider requires wallet balance for this model.
@@ -342,16 +347,20 @@ fn resolve_providers(raw: &[RawProvider]) -> Result<Vec<ProviderEntry>> {
                     .context
                     .or_else(|| spec.map(|s| s.context_window))
                     .unwrap_or(128_000),
+                input_limit: spec.and_then(|s| s.input_limit),
                 max_output: rm
                     .output
                     .or_else(|| spec.map(|s| s.max_output))
                     .unwrap_or(8_192),
                 supports_reasoning: spec.is_some_and(|s| s.supports_reasoning),
+                supports_tools: spec.is_none_or(|s| s.supports_tools),
                 input: if rm.vision.unwrap_or(false) {
                     &["text", "image"]
                 } else {
                     caps.input
                 },
+                output: caps.output,
+                temperature: spec.and_then(|s| s.temperature),
                 efforts: spec
                     .map(|s| s.variants.iter().map(|v| (*v).to_string()).collect())
                     .unwrap_or_default(),

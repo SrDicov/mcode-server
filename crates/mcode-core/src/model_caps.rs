@@ -49,6 +49,9 @@ const TEXT_IMAGE_PDF: &[&str] = &["text", "image", "pdf"];
 const TEXT_IMAGE_VIDEO_PDF: &[&str] = &["text", "image", "video", "pdf"];
 const TEXT_IMAGE_AUDIO_VIDEO: &[&str] = &["text", "image", "audio", "video"];
 const TEXT_IMAGE_VIDEO: &[&str] = &["text", "image", "video"];
+const TEXT_IMAGE_AUDIO: &[&str] = &["text", "image", "audio"];
+const TEXT_IMAGE_AUDIO_PDF: &[&str] = &["text", "image", "audio", "pdf"];
+const TEXT_IMAGE_AUDIO_VIDEO_PDF: &[&str] = &["text", "image", "audio", "video", "pdf"];
 
 const NO_VARIANTS: &[&str] = &[];
 const EFFORT_LOW_HIGH_MAX: &[&str] = &["low", "high", "max"];
@@ -336,8 +339,14 @@ pub fn modalities_from_mimes(mimes: &[&str]) -> &'static [&'static str] {
             _ => {}
         }
     }
-    if audio && video {
+    if audio && video && pdf {
+        TEXT_IMAGE_AUDIO_VIDEO_PDF
+    } else if audio && video {
         TEXT_IMAGE_AUDIO_VIDEO
+    } else if audio && pdf {
+        TEXT_IMAGE_AUDIO_PDF
+    } else if audio && image {
+        TEXT_IMAGE_AUDIO
     } else if video && pdf {
         TEXT_IMAGE_VIDEO_PDF
     } else if video {
@@ -409,6 +418,20 @@ mod tests {
         assert_eq!(
             modalities_from_mimes(&["text/plain", "image/png", "audio/wav", "video/mp4"]),
             TEXT_IMAGE_AUDIO_VIDEO
+        );
+        assert_eq!(
+            modalities_from_mimes(&["text/plain", "image/png", "audio/wav", "application/pdf"]),
+            TEXT_IMAGE_AUDIO_PDF
+        );
+        assert_eq!(
+            modalities_from_mimes(&[
+                "text/plain",
+                "image/png",
+                "audio/wav",
+                "video/mp4",
+                "application/pdf"
+            ]),
+            TEXT_IMAGE_AUDIO_VIDEO_PDF
         );
         assert_eq!(
             modalities_from_mimes(&["text/plain", "application/pdf"]),

@@ -28,13 +28,13 @@ use daemon::{DaemonEvent, DaemonPool, DaemonResponse, create_sealed_memfd};
 use sse::{EncodedEvent, SseFormat, SseTranslator, now_ms};
 use types::{
     CreateSessionReq, DEFAULT_AGENT_ID, DEFAULT_PROVIDER_ID, LocationProjectRef, LocationPublicRef,
-    McdHealthResult, McdMediaIngestResult, McdModelListResult, McdPermissionsGetResult,
-    McdSessionListResult, McdSessionRemovedResult, McdSessionSummary, McdTurnAcceptedResult,
-    ModelRefInput, ModelRefOut, MsgTimeCreated, PROJECT_ID, PatchSessionReq, TokenUsageOut,
-    V1HealthResp, V1PathResp, V1PermissionReplyReq, V1ProjectInfo, V1PromptReq, V1ProviderInfo,
-    V1ProvidersResp, V1SessionInfo, V1SessionTime, V2ConfigEntry, V2ConfigInfo, V2ConfigModel,
-    V2Cursor, V2DataResp, V2ListResp, V2LocationInfo, V2ModelCapabilities, V2ModelCost,
-    V2ModelCostCache, V2ModelInfo, V2ModelLimit, V2ModelTime, V2ModelVariant,
+    McdHealthResult, McdMediaIngestResult, McdModelEntry, McdModelListResult,
+    McdPermissionsGetResult, McdSessionListResult, McdSessionRemovedResult, McdSessionSummary,
+    McdTurnAcceptedResult, ModelRefInput, ModelRefOut, MsgTimeCreated, PROJECT_ID, PatchSessionReq,
+    TokenUsageOut, V1HealthResp, V1PathResp, V1PermissionReplyReq, V1ProjectInfo, V1PromptReq,
+    V1ProviderInfo, V1ProvidersResp, V1SessionInfo, V1SessionTime, V2ConfigEntry, V2ConfigInfo,
+    V2ConfigModel, V2Cursor, V2DataResp, V2ListResp, V2LocationInfo, V2ModelCapabilities,
+    V2ModelCost, V2ModelCostCache, V2ModelInfo, V2ModelLimit, V2ModelTime, V2ModelVariant,
     V2ModelVariantSettings, V2PermissionReplyReq, V2PermissionReqView, V2ProjectInfo,
     V2ProjectTime, V2PromptReq, V2ProviderInfo, V2ServerCaps, V2ServerInfoResp, V2ServerPaths,
     V2SessionInfo, V2SessionTime, V2UserFile, build_v1_messages, build_v2_messages,
@@ -852,6 +852,65 @@ enum ApiVer {
     V2,
 }
 
+#[derive(Deserialize)]
+struct CompactReq {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RevertStageReq {
+    #[serde(rename = "messageID")]
+    message_id: String,
+}
+
+#[derive(Deserialize)]
+struct CommandReq {
+    name: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+fn parse_msg_seq(name: &str, msg_id: &str) -> Option<u32> {
+    let hex = msg_id
+        .strip_prefix("msg_")?
+        .strip_prefix(name)?
+        .strip_prefix('_')?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn parse_inbox_turn_id(id: &str) -> Option<u64> {
+    let hex = id
+        .strip_prefix("msg_user_")
+        .or_else(|| id.strip_prefix("inbox_"))?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn unique_session_name(dir: &Path, base: &str, seed: u64) -> String {
+    let slug = slugify_title(&format!("{base}-fork"), seed);
+    if !dir.join(&slug).exists() {
+        return slug;
+    }
+    for i in 1..=1000u64 {
+        let candidate = format!(
+            "{}-{}",
+            &slug[..slug.len().min(48)],
+            seed.wrapping_add(i) % 1_000_000
+        );
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("fork-{seed:x}")
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SessionWalOpKind {
+    Compact,
+    Undo,
+    Clear,
+}
+
 enum PendingOpKind {
     Health,
     ServerInfo,
@@ -901,6 +960,29 @@ enum PendingOpKind {
         ver: ApiVer,
         name: String,
         target_msg_id: Option<String>,
+    },
+    SessionFork {
+        ver: ApiVer,
+        name: String,
+        new_name: String,
+    },
+    SessionUndoTo {
+        ver: ApiVer,
+        name: String,
+        message_id: String,
+    },
+    SessionWalOp {
+        ver: ApiVer,
+        name: String,
+        op: SessionWalOpKind,
+    },
+    SessionQueueList {
+        ver: ApiVer,
+        name: String,
+    },
+    SessionInboxCancel {
+        ver: ApiVer,
+        name: String,
     },
     MediaIngest {
         job: Box<PromptJob>,
@@ -1030,12 +1112,14 @@ struct HttpServer {
     titles: HashMap<String, String>,
     session_models: HashMap<String, String>,
     session_efforts: HashMap<String, String>,
+    model_efforts: HashMap<String, Vec<String>>,
     sid_to_name: HashMap<u64, String>,
     cached_default_model: String,
     start_instant: Instant,
     rate_limiter: RateLimiter,
     pairing_codes: HashMap<String, Instant>,
     wait_requests: Vec<WaitRequest>,
+    revert_stage: HashMap<String, String>,
 }
 
 struct WaitRequest {
@@ -1062,12 +1146,14 @@ impl HttpServer {
             titles: HashMap::new(),
             session_models: HashMap::new(),
             session_efforts: HashMap::new(),
+            model_efforts: HashMap::new(),
             sid_to_name: HashMap::new(),
             cached_default_model: "deepseek-chat".into(),
             start_instant: Instant::now(),
             rate_limiter,
             pairing_codes: HashMap::new(),
             wait_requests: Vec::new(),
+            revert_stage: HashMap::new(),
         }
     }
 
@@ -1722,34 +1808,50 @@ impl HttpServer {
                     Err(e) => self.send_client_error(client_id, ka, 404, &e),
                 }
             }
+            ("GET", "/api/command") => {
+                let data = [
+                    types::V2CommandInfo {
+                        name: "compact",
+                        description: Some("Compact the session transcript"),
+                    },
+                    types::V2CommandInfo {
+                        name: "undo",
+                        description: Some("Remove the last turn"),
+                    },
+                    types::V2CommandInfo {
+                        name: "clear",
+                        description: Some("Clear the session transcript"),
+                    },
+                    types::V2CommandInfo {
+                        name: "rename",
+                        description: Some("Rename the session"),
+                    },
+                ];
+                #[derive(Serialize)]
+                struct CommandListResp<'a> {
+                    location: LocationPublicRef<'a>,
+                    data: [types::V2CommandInfo<'a>; 4],
+                }
+                let resp = CommandListResp {
+                    location: LocationPublicRef {
+                        directory: &self.cfg.workdir,
+                    },
+                    data,
+                };
+                let raw = encode_json_http(200, &resp, ka);
+                self.send_raw_http(client_id, &raw, ka);
+            }
             ("GET", "/api/skill")
             | ("GET", "/api/reference")
-            | ("GET", "/api/command")
             | ("GET", "/api/plugin")
             | ("GET", "/api/mcp")
             | ("GET", "/api/form")
             | ("GET", "/api/pty")
             | ("GET", "/api/shell") => {
-                #[derive(Serialize)]
-                struct EmptyListResp<'a> {
-                    location: LocationPublicRef<'a>,
-                    data: [(); 0],
-                }
-                let resp = EmptyListResp {
-                    location: LocationPublicRef {
-                        directory: &self.cfg.workdir,
-                    },
-                    data: [],
-                };
-                let raw = encode_json_http(200, &resp, ka);
-                self.send_raw_http(client_id, &raw, ka);
+                self.send_client_error(client_id, ka, 501, "Not implemented");
             }
             ("GET", "/api/experimental/job") | ("GET", "/api/experimental/automation") => {
-                #[derive(Serialize)]
-                struct EmptyDataResp {
-                    data: [(); 0],
-                }
-                self.send_json(client_id, 200, &EmptyDataResp { data: [] }, ka);
+                self.send_client_error(client_id, ka, 501, "Not implemented");
             }
             ("GET", "/api/experimental/voice/models") => {
                 #[derive(Serialize)]
@@ -2057,7 +2159,9 @@ impl HttpServer {
                     return;
                 };
                 if let Some(title) = parsed.title.filter(|t| !t.trim().is_empty()) {
-                    self.titles.insert(name.clone(), title);
+                    self.titles.insert(name.clone(), title.clone());
+                    let ev = self.sse.session_renamed(&name, &title);
+                    self.broadcast_sse(&ev);
                 }
                 match ver {
                     ApiVer::V2 => self.send_no_content(client_id, ka),
@@ -2108,6 +2212,208 @@ impl HttpServer {
                         target_msg_id: Some((*msg_id_str).to_string()),
                     },
                 );
+            }
+            ("POST", [_, "fork"]) if ver == ApiVer::V2 => {
+                #[derive(serde::Deserialize)]
+                struct ForkReq {
+                    before: Option<String>,
+                }
+                let req: ForkReq = if body.is_empty() {
+                    ForkReq { before: None }
+                } else if let Ok(v) = serde_json::from_slice(body) {
+                    v
+                } else {
+                    self.send_client_error(client_id, ka, 400, "Invalid fork JSON");
+                    return;
+                };
+                let before_seq = match req.before.as_deref() {
+                    Some(mid) => match parse_msg_seq(&name, mid) {
+                        Some(seq) => Some(seq),
+                        None => {
+                            self.send_client_error(client_id, ka, 404, "Message not found");
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                let new_name = unique_session_name(&self.cfg.sessions_dir, &name, now_ms());
+                #[derive(Serialize)]
+                struct ForkParams<'a> {
+                    name: &'a str,
+                    new_name: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    before_seq: Option<u32>,
+                }
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.fork",
+                    &ForkParams {
+                        name: &name,
+                        new_name: &new_name,
+                        before_seq,
+                    },
+                    PendingOpKind::SessionFork {
+                        ver,
+                        name: name.clone(),
+                        new_name: new_name.clone(),
+                    },
+                );
+            }
+            ("POST", [_, "compact"]) if ver == ApiVer::V2 => {
+                let input_id = serde_json::from_slice::<CompactReq>(body)
+                    .ok()
+                    .and_then(|r| r.id);
+                let started = self.sse.compaction_started(&name, input_id.as_deref());
+                self.broadcast_sse(&started);
+                let name_param = name.clone();
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.compact",
+                    &NameParam { name: &name_param },
+                    PendingOpKind::SessionWalOp {
+                        ver,
+                        name,
+                        op: SessionWalOpKind::Compact,
+                    },
+                );
+            }
+            ("POST", [_, "revert", "stage"]) if ver == ApiVer::V2 => {
+                let Ok(req) = serde_json::from_slice::<RevertStageReq>(body) else {
+                    self.send_client_error(client_id, ka, 400, "Invalid revert JSON");
+                    return;
+                };
+                let Some(seq) = parse_msg_seq(&name, &req.message_id) else {
+                    self.send_client_error(client_id, ka, 404, "Message not found");
+                    return;
+                };
+                let model = self.session_model(&name);
+                let loaded = self
+                    .wal
+                    .load(&self.cfg.sessions_dir, &name, &model, "medium");
+                if !loaded.messages.iter().any(|m| m.seq == seq) {
+                    self.send_client_error(client_id, ka, 404, "Message not found");
+                    return;
+                }
+                self.revert_stage
+                    .insert(name.clone(), req.message_id.clone());
+                let ev = self.sse.session_revert_staged(&name, &req.message_id);
+                self.broadcast_sse(&ev);
+                self.send_json(
+                    client_id,
+                    200,
+                    &V2DataResp {
+                        data: types::V2Revert {
+                            message_id: req.message_id,
+                            part_id: None,
+                            files: Some(Vec::new()),
+                        },
+                    },
+                    ka,
+                );
+            }
+            ("DELETE", [_, "revert"]) if ver == ApiVer::V2 => {
+                self.revert_stage.remove(&name);
+                let ev = self.sse.session_revert_cleared(&name);
+                self.broadcast_sse(&ev);
+                self.send_no_content(client_id, ka);
+            }
+            ("POST", [_, "revert", "commit"]) if ver == ApiVer::V2 => {
+                let Some(message_id) = self.revert_stage.get(&name).cloned() else {
+                    self.send_client_error(client_id, ka, 400, "No revert staged");
+                    return;
+                };
+                let Some(seq) = parse_msg_seq(&name, &message_id) else {
+                    self.send_client_error(client_id, ka, 400, "Staged message invalid");
+                    return;
+                };
+                #[derive(Serialize)]
+                struct UndoParams<'a> {
+                    name: &'a str,
+                    seq: u32,
+                }
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.undo_to",
+                    &UndoParams { name: &name, seq },
+                    PendingOpKind::SessionUndoTo {
+                        ver,
+                        name: name.clone(),
+                        message_id,
+                    },
+                );
+            }
+            ("POST", [_, "command"]) if ver == ApiVer::V2 => {
+                let Ok(req) = serde_json::from_slice::<CommandReq>(body) else {
+                    self.send_client_error(client_id, ka, 400, "Invalid command JSON");
+                    return;
+                };
+                match req.name.as_str() {
+                    "compact" => {
+                        let started = self.sse.compaction_started(&name, None);
+                        self.broadcast_sse(&started);
+                        let name_param = name.clone();
+                        self.start_control_rpc(
+                            client_id,
+                            ka,
+                            "session.compact",
+                            &NameParam { name: &name_param },
+                            PendingOpKind::SessionWalOp {
+                                ver,
+                                name,
+                                op: SessionWalOpKind::Compact,
+                            },
+                        );
+                    }
+                    "undo" => {
+                        let name_param = name.clone();
+                        self.start_control_rpc(
+                            client_id,
+                            ka,
+                            "session.undo",
+                            &NameParam { name: &name_param },
+                            PendingOpKind::SessionWalOp {
+                                ver,
+                                name,
+                                op: SessionWalOpKind::Undo,
+                            },
+                        );
+                    }
+                    "clear" => {
+                        let name_param = name.clone();
+                        self.start_control_rpc(
+                            client_id,
+                            ka,
+                            "session.clear",
+                            &NameParam { name: &name_param },
+                            PendingOpKind::SessionWalOp {
+                                ver,
+                                name,
+                                op: SessionWalOpKind::Clear,
+                            },
+                        );
+                    }
+                    "rename" => {
+                        let title = req.text.unwrap_or_default();
+                        let title = title.trim();
+                        if title.is_empty() {
+                            self.send_client_error(client_id, ka, 400, "Title is empty");
+                            return;
+                        }
+                        self.titles.insert(name.clone(), title.to_string());
+                        let ev = self.sse.session_renamed(&name, title);
+                        self.broadcast_sse(&ev);
+                        self.send_no_content(client_id, ka);
+                    }
+                    _ => self.send_client_error(client_id, ka, 404, "Command not found"),
+                }
+            }
+            ("POST", [_, "move"]) | ("POST", [_, "synthetic"]) | ("POST", [_, "shell"])
+                if ver == ApiVer::V2 =>
+            {
+                self.send_client_error(client_id, ka, 501, "Not implemented");
             }
             ("POST", [_, "message"]) if ver == ApiVer::V1 => {
                 let Ok(req) = serde_json::from_slice::<V1PromptReq>(body) else {
@@ -2219,6 +2525,10 @@ impl HttpServer {
                     self.send_client_error(client_id, ka, 400, "Agent is empty");
                     return;
                 }
+                if req.agent.as_deref() != Some(crate::types::DEFAULT_AGENT_ID) {
+                    self.send_client_error(client_id, ka, 404, "Agent not found");
+                    return;
+                }
                 self.send_no_content(client_id, ka);
             }
             ("POST", [_, "model"]) if ver == ApiVer::V2 => {
@@ -2276,12 +2586,62 @@ impl HttpServer {
                 );
             }
             ("GET", [_, "inbox"]) if ver == ApiVer::V2 => {
-                let empty: [(); 0] = [];
-                self.send_json(client_id, 200, &V2DataResp { data: empty }, ka);
+                let name_param = name.clone();
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.queue.list",
+                    &NameParam { name: &name_param },
+                    PendingOpKind::SessionQueueList { ver, name },
+                );
+            }
+            ("PATCH", [_, "inbox", inbox_id]) if ver == ApiVer::V2 => {
+                #[derive(serde::Deserialize)]
+                struct DeliveryReq {
+                    delivery: Option<String>,
+                }
+                let Ok(req) = serde_json::from_slice::<DeliveryReq>(body) else {
+                    self.send_client_error(client_id, ka, 400, "Invalid inbox JSON");
+                    return;
+                };
+                if parse_inbox_turn_id(inbox_id).is_none() {
+                    self.send_client_error(client_id, ka, 404, "Inbox item not found");
+                    return;
+                }
+                match req.delivery.as_deref() {
+                    Some("queue") => self.send_no_content(client_id, ka),
+                    Some("steer") => {
+                        self.send_client_error(client_id, ka, 501, "Steering is not supported")
+                    }
+                    _ => self.send_client_error(client_id, ka, 400, "Invalid delivery"),
+                }
+            }
+            ("DELETE", [_, "inbox", inbox_id]) if ver == ApiVer::V2 => {
+                let Some(turn_id) = parse_inbox_turn_id(inbox_id) else {
+                    self.send_client_error(client_id, ka, 404, "Inbox item not found");
+                    return;
+                };
+                #[derive(Serialize)]
+                struct CancelParams<'a> {
+                    name: &'a str,
+                    turn_id: u64,
+                }
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "turn.cancel",
+                    &CancelParams {
+                        name: &name,
+                        turn_id,
+                    },
+                    PendingOpKind::SessionInboxCancel {
+                        ver,
+                        name: name.clone(),
+                    },
+                );
             }
             ("GET", [_, "diff"]) if ver == ApiVer::V2 => {
-                let empty: [(); 0] = [];
-                self.send_json(client_id, 200, &V2DataResp { data: empty }, ka);
+                self.send_client_error(client_id, ka, 501, "Not implemented");
             }
             ("POST", [_, "abort"]) | ("POST", [_, "interrupt"]) => {
                 self.start_control_rpc(
@@ -2804,19 +3164,14 @@ impl HttpServer {
                     self.send_client_error(cid, ka, 502, "Bad model.list result");
                     return;
                 };
+                for m in &ml.models {
+                    self.model_efforts.insert(m.id.clone(), m.efforts.clone());
+                }
                 if let Some(first) = ml.models.first() {
                     self.cached_default_model = first.id.clone();
                 }
                 if model_default {
-                    let info = ml.models.first().map(|m| {
-                        v2_model_info(
-                            &m.id,
-                            m.context_window,
-                            m.max_output,
-                            m.supports_reasoning,
-                            &m.efforts,
-                        )
-                    });
+                    let info = ml.models.first().map(v2_model_info);
                     #[derive(Serialize)]
                     struct DefResp<'a> {
                         location: LocationPublicRef<'a>,
@@ -2837,19 +3192,8 @@ impl HttpServer {
                     return;
                 }
                 if models_only {
-                    let models: Vec<V2ModelInfo<'_>> = ml
-                        .models
-                        .iter()
-                        .map(|m| {
-                            v2_model_info(
-                                &m.id,
-                                m.context_window,
-                                m.max_output,
-                                m.supports_reasoning,
-                                &m.efforts,
-                            )
-                        })
-                        .collect();
+                    let models: Vec<V2ModelInfo<'_>> =
+                        ml.models.iter().map(v2_model_info).collect();
                     #[derive(Serialize)]
                     struct ModsResp<'a> {
                         location: LocationPublicRef<'a>,
@@ -2870,16 +3214,7 @@ impl HttpServer {
                 }
                 let mut model_map: HashMap<&str, V2ModelInfo<'_>> = HashMap::new();
                 for m in &ml.models {
-                    model_map.insert(
-                        m.id.as_str(),
-                        v2_model_info(
-                            &m.id,
-                            m.context_window,
-                            m.max_output,
-                            m.supports_reasoning,
-                            &m.efforts,
-                        ),
-                    );
+                    model_map.insert(m.id.as_str(), v2_model_info(m));
                 }
                 let prov = V2ProviderInfo {
                     id: DEFAULT_PROVIDER_ID,
@@ -2985,12 +3320,14 @@ impl HttpServer {
                             .sessions
                             .iter()
                             .map(|s| {
+                                let variant = self.session_efforts.get(&s.name).map(String::as_str);
                                 build_v2_session_info(
                                     &mut self.wal,
                                     &self.cfg.sessions_dir,
                                     &self.cfg.workdir,
                                     &self.titles,
                                     &self.sse,
+                                    variant,
                                     s,
                                 )
                             })
@@ -3195,7 +3532,7 @@ impl HttpServer {
                 self.cached_default_model = summary.model.clone();
                 self.session_models
                     .insert(name.clone(), summary.model.clone());
-                match variant_for_effort(&summary.model, &summary.effort) {
+                match variant_for_effort(&self.model_efforts, &summary.model, &summary.effort) {
                     Some(v) => {
                         self.session_efforts.insert(name.clone(), v);
                     }
@@ -3324,6 +3661,120 @@ impl HttpServer {
                             );
                         }
                     }
+                }
+            }
+            PendingOpKind::SessionFork {
+                ver,
+                name,
+                new_name,
+            } => {
+                let Ok(forked) = serde_json::from_str::<types::McdSessionForkResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad session.fork result");
+                    return;
+                };
+                self.sid_to_name
+                    .insert(forked.session_id, forked.name.clone());
+                let model = self.session_model(&name);
+                self.session_models
+                    .insert(forked.name.clone(), model.clone());
+                if let Some(variant) = self.session_efforts.get(&name).cloned() {
+                    self.session_efforts.insert(forked.name.clone(), variant);
+                }
+                let _ = self.pool.ensure_session_stream(&forked.name);
+                let summary = McdSessionSummary {
+                    session_id: forked.session_id,
+                    name: forked.name.clone(),
+                    model: model.clone(),
+                    effort: "medium".to_string(),
+                    active: false,
+                };
+                let ev = self.sse.session_created(&forked.name, &model, now_ms());
+                self.broadcast_sse(&ev);
+                let _ = new_name;
+                self.reply_session_info(cid, ka, ver, &summary);
+            }
+            PendingOpKind::SessionUndoTo {
+                ver,
+                name,
+                message_id,
+            } => {
+                let Ok(action) = serde_json::from_str::<types::McdSessionActionResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad session.undo_to result");
+                    return;
+                };
+                let _ = action;
+                self.wal.invalidate(&name);
+                self.revert_stage.remove(&name);
+                let ev = self.sse.session_revert_committed(&name, &message_id);
+                self.broadcast_sse(&ev);
+                match ver {
+                    ApiVer::V1 => self.send_json(cid, 200, &true, ka),
+                    ApiVer::V2 => self.send_no_content(cid, ka),
+                }
+            }
+            PendingOpKind::SessionWalOp { ver, name, op } => {
+                let Ok(action) = serde_json::from_str::<types::McdSessionActionResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad session WAL result");
+                    return;
+                };
+                self.wal.invalidate(&name);
+                match op {
+                    SessionWalOpKind::Compact => {
+                        let ended = self.sse.compaction_ended(&name, "");
+                        self.broadcast_sse(&ended);
+                        let inbox = types::V2InboxCompaction {
+                            id: format!("msg_compaction_{:x}", now_ms()),
+                            session_id: session_name_to_id(&name),
+                            time: MsgTimeCreated {
+                                created: now_ms(),
+                                completed: None,
+                            },
+                            kind: "compaction",
+                            payload: types::V2EmptyPayload {},
+                            delivery: "queue",
+                        };
+                        let _ = action.wal_bytes;
+                        self.send_json(cid, 200, &V2DataResp { data: inbox }, ka);
+                    }
+                    SessionWalOpKind::Undo | SessionWalOpKind::Clear => match ver {
+                        ApiVer::V1 => self.send_json(cid, 200, &true, ka),
+                        ApiVer::V2 => self.send_no_content(cid, ka),
+                    },
+                }
+            }
+            PendingOpKind::SessionQueueList { ver, name } => {
+                let Ok(queue) = serde_json::from_str::<types::McdQueueListResult>(&raw) else {
+                    self.send_client_error(cid, ka, 502, "Bad session.queue.list result");
+                    return;
+                };
+                let items: Vec<types::V2InboxUser> = queue
+                    .items
+                    .iter()
+                    .map(|item| types::V2InboxUser {
+                        id: live_user_msg_id(item.turn_id),
+                        session_id: session_name_to_id(&name),
+                        time: MsgTimeCreated {
+                            created: now_ms(),
+                            completed: None,
+                        },
+                        kind: "user",
+                        payload: types::V2InboxPayload {
+                            text: item.prompt.clone(),
+                            files: Vec::new(),
+                        },
+                        delivery: "queue",
+                    })
+                    .collect();
+                match ver {
+                    ApiVer::V1 => self.send_json(cid, 200, &items, ka),
+                    ApiVer::V2 => self.send_json(cid, 200, &V2DataResp { data: items }, ka),
+                }
+            }
+            PendingOpKind::SessionInboxCancel { ver, name } => {
+                let _ = name;
+                match ver {
+                    ApiVer::V1 => self.send_json(cid, 200, &true, ka),
+                    ApiVer::V2 => self.send_no_content(cid, ka),
                 }
             }
             PendingOpKind::MediaIngest { mut job } => {
@@ -3676,12 +4127,14 @@ impl HttpServer {
                 encode_json_http(200, &info, ka)
             }
             ApiVer::V2 => {
+                let variant = self.session_efforts.get(&summary.name).map(String::as_str);
                 let info = build_v2_session_info(
                     &mut self.wal,
                     &self.cfg.sessions_dir,
                     &self.cfg.workdir,
                     &self.titles,
                     &self.sse,
+                    variant,
                     summary,
                 );
                 encode_json_http(200, &V2DataResp { data: info }, ka)
@@ -4069,14 +4522,33 @@ fn build_v1_session_info<'a>(
 }
 
 /// Finds the real variant id a model advertises for an internal effort level.
-fn variant_for_effort(model: &str, effort: &str) -> Option<String> {
-    let candidates: &[&str] = match mcode_core::model_caps::model_spec(model) {
-        Some(spec) if !spec.variants.is_empty() => spec.variants,
-        _ => return None,
-    };
-    candidates
+/// The catalog cached from `model.list` wins; the static spec covers models not
+/// seen since startup.
+fn variant_for_effort(
+    model_efforts: &HashMap<String, Vec<String>>,
+    model: &str,
+    effort: &str,
+) -> Option<String> {
+    if let Some(efforts) = model_efforts.get(model) {
+        return efforts
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(effort))
+            .or_else(|| {
+                efforts
+                    .iter()
+                    .find(|v| map_variant_to_effort(v) == Some(effort))
+            })
+            .cloned();
+    }
+    let spec = mcode_core::model_caps::model_spec(model)?;
+    spec.variants
         .iter()
-        .find(|v| map_variant_to_effort(v) == Some(effort))
+        .find(|v| v.eq_ignore_ascii_case(effort))
+        .or_else(|| {
+            spec.variants
+                .iter()
+                .find(|v| map_variant_to_effort(v) == Some(effort))
+        })
         .map(|v| (*v).to_string())
 }
 
@@ -4089,22 +4561,38 @@ fn map_variant_to_effort(variant: &str) -> Option<&'static str> {
     }
 }
 
-fn v2_model_info<'a>(
-    id: &'a str,
-    context: u32,
-    output: u32,
-    supports_reasoning: bool,
-    discovered_efforts: &'a [String],
-) -> V2ModelInfo<'a> {
+/// Maps catalog modality names back to the shared static slices.
+fn static_modalities(tokens: Option<&[String]>) -> Option<&'static [&'static str]> {
+    let mut mimes: Vec<&str> = Vec::new();
+    for t in tokens? {
+        if t.eq_ignore_ascii_case("text") {
+            mimes.push("text/plain");
+        } else if t.eq_ignore_ascii_case("image") {
+            mimes.push("image/png");
+        } else if t.eq_ignore_ascii_case("audio") {
+            mimes.push("audio/wav");
+        } else if t.eq_ignore_ascii_case("video") {
+            mimes.push("video/mp4");
+        } else if t.eq_ignore_ascii_case("pdf") {
+            mimes.push("application/pdf");
+        }
+    }
+    if mimes.is_empty() {
+        None
+    } else {
+        Some(mcode_core::model_caps::modalities_from_mimes(&mimes))
+    }
+}
+
+fn v2_model_info<'a>(m: &'a McdModelEntry) -> V2ModelInfo<'a> {
+    let id = m.id.as_str();
     let spec = mcode_core::model_caps::model_spec(id);
     let caps = mcode_core::model_caps::model_caps(id);
-    // The static spec is authoritative for a known model; the daemon catalog is
-    // the fallback for ids the adapter does not know.
-    let context = spec.map_or(context, |s| s.context_window);
-    let output = spec.map_or(output, |s| s.max_output);
-    let supports_reasoning = spec.map_or(supports_reasoning, |s| s.supports_reasoning);
-    let effort_ids: Vec<&str> = if !discovered_efforts.is_empty() {
-        discovered_efforts.iter().map(String::as_str).collect()
+    // The daemon catalog is authoritative; the static spec fills fields an
+    // older daemon did not send.
+    let supports_reasoning = m.supports_reasoning;
+    let effort_ids: Vec<&str> = if !m.efforts.is_empty() {
+        m.efforts.iter().map(String::as_str).collect()
     } else if supports_reasoning {
         spec.map(|s| s.variants.to_vec()).unwrap_or_default()
     } else {
@@ -4137,10 +4625,12 @@ fn v2_model_info<'a>(
         provider_id: DEFAULT_PROVIDER_ID,
         name: spec.map_or(id, |s| s.name),
         capabilities: V2ModelCapabilities {
-            tools: spec.is_none_or(|s| s.supports_tools),
-            input: caps.input,
-            output: caps.output,
-            temperature: spec.and_then(|s| s.temperature),
+            tools: m
+                .supports_tools
+                .unwrap_or_else(|| spec.is_none_or(|s| s.supports_tools)),
+            input: static_modalities(m.input.as_deref()).unwrap_or(caps.input),
+            output: static_modalities(m.output.as_deref()).unwrap_or(caps.output),
+            temperature: m.temperature.or_else(|| spec.and_then(|s| s.temperature)),
         },
         variants,
         time: V2ModelTime { released: 0 },
@@ -4148,9 +4638,9 @@ fn v2_model_info<'a>(
         status: "active",
         enabled: true,
         limit: V2ModelLimit {
-            context,
-            input: spec.and_then(|s| s.input_limit),
-            output,
+            context: m.context_window,
+            input: m.input_limit.or_else(|| spec.and_then(|s| s.input_limit)),
+            output: m.max_output,
         },
     }
 }
@@ -4161,6 +4651,7 @@ fn build_v2_session_info<'a>(
     workdir: &'a str,
     titles: &HashMap<String, String>,
     sse: &SseTranslator,
+    variant: Option<&str>,
     s: &'a McdSessionSummary,
 ) -> V2SessionInfo<'a> {
     let loaded = wal.load(sessions_dir, &s.name, &s.model, &s.effort);
@@ -4188,7 +4679,7 @@ fn build_v2_session_info<'a>(
         model: ModelRefOut {
             id: model_id,
             provider_id,
-            variant: Some(s.effort.clone()),
+            variant: variant.map(str::to_string),
         },
         cost: 0.0,
         tokens: TokenUsageOut::default(),

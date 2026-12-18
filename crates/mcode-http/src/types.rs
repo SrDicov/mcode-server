@@ -135,9 +135,60 @@ pub struct McdSessionListResult {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 pub struct McdTurnAcceptedResult {
     pub session_id: u64,
     pub turn_id: u64,
+    #[serde(default)]
+    pub queued: bool,
+    #[serde(default)]
+    pub queue_pos: u32,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+pub struct McdTurnCancelResult {
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+pub struct McdSessionForkResult {
+    pub session_id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub forked_messages: u32,
+}
+
+#[derive(Deserialize)]
+pub struct McdQueueItem {
+    pub turn_id: u64,
+    pub prompt: String,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+pub struct McdQueueListResult {
+    pub session_id: u64,
+    pub items: Vec<McdQueueItem>,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+pub struct McdSessionActionResult {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub wal_bytes: u64,
+    #[serde(default)]
+    pub compacted: bool,
+    #[serde(default)]
+    pub undone: bool,
+    #[serde(default)]
+    pub cleared: bool,
+    #[serde(default)]
+    pub removed: u32,
 }
 
 #[derive(Deserialize)]
@@ -156,9 +207,19 @@ pub struct McdSessionRemovedResult {
 pub struct McdModelEntry {
     pub id: String,
     pub context_window: u32,
+    #[serde(default)]
+    pub input_limit: Option<u32>,
     pub max_output: u32,
     #[serde(default)]
     pub supports_reasoning: bool,
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    #[serde(default)]
+    pub input: Option<Vec<String>>,
+    #[serde(default)]
+    pub output: Option<Vec<String>>,
+    #[serde(default)]
+    pub temperature: Option<bool>,
     #[serde(default)]
     pub efforts: Vec<String>,
 }
@@ -251,9 +312,16 @@ pub struct CreateSessionReq {
 }
 
 #[derive(Default, Deserialize)]
+#[allow(dead_code)]
 pub struct PatchSessionReq {
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub permissions: Option<serde_json::Value>,
+    #[serde(default)]
+    pub archived: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -690,6 +758,38 @@ pub struct V2InboxUser {
     pub kind: &'static str,
     pub payload: V2InboxPayload,
     pub delivery: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct V2EmptyPayload {}
+
+#[derive(Serialize)]
+pub struct V2InboxCompaction {
+    pub id: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub time: MsgTimeCreated,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub payload: V2EmptyPayload,
+    pub delivery: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct V2Revert {
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(rename = "partID", skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+pub struct V2CommandInfo<'a> {
+    pub name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<&'a str>,
 }
 
 #[derive(Serialize)]

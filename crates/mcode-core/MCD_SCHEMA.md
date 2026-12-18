@@ -31,6 +31,10 @@ Stable error codes: `E_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_TIMEOUT`, `E_BUSY`,
 - `session.compact` params: `{"session_id"?:u64,"session"?:str}` -> result: `{"session_id":u64,"wal_bytes":u64,"compacted":bool}`
 - `session.undo` params: `{"session_id"?:u64,"session"?:str}` -> result: `{"session_id":u64,"wal_bytes":u64,"undone":bool}`
 - `session.clear` params: `{"session_id"?:u64,"session"?:str}` -> result: `{"session_id":u64,"wal_bytes":u64,"cleared":bool}`
+- `session.messages` params: `{"session_id"?:u64,"session"?:str,"since_seq"?:u32,"limit"?:u32}` (`limit <= 1000`) -> result: `{"session_id":u64,"messages":[{"seq":u32,"role":"user"|"assistant"|"tool","content":str,"tool_calls"?:[{"id":str,"name":str,"arguments":str}],"tool_call_id"?:str}]}`
+- `session.fork` params: `{"session_id"?:u64,"session"?:str,"new_name":str,"before_seq"?:u32}` -> result: `{"session_id":u64,"name":str,"forked_from":str,"forked_messages":u32}` (copies messages with `seq < before_seq`, or all when omitted; source session must exist or `E_NOT_FOUND`, existing target `E_BUSY`)
+- `session.undo_to` params: `{"session_id"?:u64,"session"?:str,"seq":u32}` -> result: `{"session_id":u64,"wal_bytes":u64,"undone":bool,"removed":u32}` (drops messages with `seq >= seq`; active turn `E_BUSY`, unknown seq `E_NOT_FOUND`)
+- `session.queue.list` params: `{"session_id"?:u64,"session"?:str}` -> result: `{"session_id":u64,"items":[{"turn_id":u64,"prompt":str}]}` (FIFO order; queued items are cancelled via `turn.cancel` with `turn_id`)
 
 ### Turns & Streaming
 - `turn.send` params: `{"session_id"?:u64,"session"?:str,"prompt":str,"media_ids"?:[u64]}` (`media_ids` from `media.ingest`, max 8; model must declare each attachment modality or `E_UNSUPPORTED`) (fails `E_BUSY` if queue length >= 4)
@@ -42,7 +46,7 @@ Stable error codes: `E_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_TIMEOUT`, `E_BUSY`,
 - `turn.done` event: `{"session_id":u64,"turn_id":u64,"status":"ok"|"cancelled"|"error","error_code"?:str,"message"?:str,"finish_reason"?:str,"usage":{"prompt_tokens":u32,"completion_tokens":u32,"reasoning_tokens":u32,"cache_hit":u32,"cache_miss":u32}}`
 
 ### Models
-- `model.list` params: `{}` -> result: `{"models":[{"id":str,"context_window":u32,"max_output":u32,"supports_reasoning":bool,"efforts"?:[str]}]}` (`efforts` holds the provider's real reasoning variant ids, e.g. `["low","high","max"]`; omitted when the model advertises no effort control)
+- `model.list` params: `{}` -> result: `{"models":[{"id":str,"context_window":u32,"input_limit"?:u32,"max_output":u32,"supports_reasoning":bool,"supports_tools":bool,"input":[str],"output":[str],"temperature"?:bool,"efforts"?:[str]}]}` (`input`/`output` are canonical modality names `text|image|audio|video|pdf`; `input_limit`/`temperature` are omitted when undeclared; `efforts` holds the provider's real reasoning variant ids, e.g. `["low","high","max"]`, omitted when the model advertises no effort control; new fields are additive and ignored by older clients)
 - `model.get` params: `{"session_id"?:u64,"session"?:str}` -> result: `{"session_id":u64,"model":str,"effort":str}`
 - `model.set` params: `{"session_id"?:u64,"session"?:str,"model":str}` -> result: `{"session_id":u64,"model":str,"effort":str}` (writes `RecordKind::ModelSet` to WAL)
 - `effort.set` params: `{"session_id"?:u64,"session"?:str,"effort":"low"|"medium"|"high"}` -> result: `{"session_id":u64,"model":str,"effort":str}`

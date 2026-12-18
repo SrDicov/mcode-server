@@ -1052,6 +1052,7 @@ enum PendingOpKind {
         ver: ApiVer,
         name: String,
         target_msg_id: Option<String>,
+        context_only: bool,
     },
     SessionFork {
         ver: ApiVer,
@@ -1941,10 +1942,10 @@ impl HttpServer {
             | ("GET", "/api/form")
             | ("GET", "/api/pty")
             | ("GET", "/api/shell") => {
-                self.send_client_error(client_id, ka, 501, "Not implemented");
+                self.send_unsupported(client_id, ka, "this surface");
             }
             ("GET", "/api/experimental/job") | ("GET", "/api/experimental/automation") => {
-                self.send_client_error(client_id, ka, 501, "Not implemented");
+                self.send_unsupported(client_id, ka, "jobs/automation");
             }
             ("GET", "/api/experimental/voice/models") => {
                 #[derive(Serialize)]
@@ -1984,8 +1985,7 @@ impl HttpServer {
                 self.send_raw_http(client_id, &raw, ka);
             }
             ("GET", "/api/config/shell") => {
-                let empty: [(); 0] = [];
-                self.send_json(client_id, 200, &empty, ka);
+                self.send_unsupported(client_id, ka, "shell configuration");
             }
             ("GET", "/api/experimental/push") => {
                 #[derive(Serialize)]
@@ -2196,6 +2196,10 @@ impl HttpServer {
                     self.dispatch_session_subpath(client_id, ka, ApiVer::V1, m, rest, &req.body);
                     return;
                 }
+                if is_unsupported_surface(p) {
+                    self.send_unsupported(client_id, ka, "this surface");
+                    return;
+                }
                 self.send_client_error(client_id, ka, 404, "Not found");
             }
         }
@@ -2299,6 +2303,7 @@ impl HttpServer {
                         ver,
                         name,
                         target_msg_id: None,
+                        context_only: false,
                     },
                 );
             }
@@ -2312,6 +2317,7 @@ impl HttpServer {
                         ver,
                         name,
                         target_msg_id: Some((*msg_id_str).to_string()),
+                        context_only: false,
                     },
                 );
             }
@@ -2524,7 +2530,32 @@ impl HttpServer {
             ("POST", [_, "move"]) | ("POST", [_, "synthetic"]) | ("POST", [_, "shell"])
                 if ver == ApiVer::V2 =>
             {
-                self.send_client_error(client_id, ka, 501, "Not implemented");
+                self.send_unsupported(client_id, ka, "this session surface");
+            }
+            ("GET", [_, "context"]) if ver == ApiVer::V2 => {
+                // mcode compacts the WAL in place, so the stored transcript is
+                // exactly the active context (all messages after the last compaction).
+                self.start_control_rpc(
+                    client_id,
+                    ka,
+                    "session.list",
+                    &EmptyJson {},
+                    PendingOpKind::SessionMessages {
+                        ver,
+                        name,
+                        target_msg_id: None,
+                        context_only: true,
+                    },
+                );
+            }
+            (_, [_, "form", ..]) | (_, [_, "context", ..]) | ("GET", [_, "log"]) => {
+                self.send_unsupported(client_id, ka, "this session surface");
+            }
+            ("PUT", [_, "environment"])
+            | ("POST", [_, "background"])
+            | ("POST", [_, "view"])
+            | ("POST", [_, "generate"]) => {
+                self.send_unsupported(client_id, ka, "this session surface");
             }
             ("POST", [_, "message"]) if ver == ApiVer::V1 => {
                 let Ok(req) = serde_json::from_slice::<V1PromptReq>(body) else {
@@ -2721,9 +2752,7 @@ impl HttpServer {
                 }
                 match req.delivery.as_deref() {
                     Some("queue") => self.send_no_content(client_id, ka),
-                    Some("steer") => {
-                        self.send_client_error(client_id, ka, 501, "Steering is not supported")
-                    }
+                    Some("steer") => self.send_unsupported(client_id, ka, "steering"),
                     _ => self.send_client_error(client_id, ka, 400, "Invalid delivery"),
                 }
             }
@@ -2752,7 +2781,7 @@ impl HttpServer {
                 );
             }
             ("GET", [_, "diff"]) if ver == ApiVer::V2 => {
-                self.send_client_error(client_id, ka, 501, "Not implemented");
+                self.send_unsupported(client_id, ka, "session diffs");
             }
             ("POST", [_, "abort"]) | ("POST", [_, "interrupt"]) => {
                 self.start_control_rpc(
@@ -3683,6 +3712,7 @@ impl HttpServer {
                 ver,
                 name,
                 target_msg_id,
+                context_only,
             } => {
                 let Ok(sl) = serde_json::from_str::<McdSessionListResult>(&raw) else {
                     self.send_client_error(cid, ka, 502, "Bad session.list result");
@@ -3764,6 +3794,8 @@ impl HttpServer {
                             } else {
                                 self.send_client_error(cid, ka, 404, "Message not found");
                             }
+                        } else if context_only {
+                            self.send_json(cid, 200, &V2DataResp { data: msgs }, ka);
                         } else {
                             self.send_json(
                                 cid,
@@ -4309,6 +4341,23 @@ impl HttpServer {
         self.send_raw_http(client_id, resp.as_bytes(), keep_alive);
     }
 
+    /// Typed `E_UNSUPPORTED` (HTTP 501) for known OpenCode surfaces this adapter
+    /// cannot serve; never a false success.
+    fn send_unsupported(&mut self, client_id: u64, keep_alive: bool, feature: &str) {
+        #[derive(Serialize)]
+        struct ErrBody<'a> {
+            error: &'a str,
+            message: String,
+        }
+        let json = serde_json::to_vec(&ErrBody {
+            error: "E_UNSUPPORTED",
+            message: format!("{feature} is not supported by mcode-http"),
+        })
+        .unwrap_or_else(|_| b"{}".to_vec());
+        let resp = build_http_response(501, "application/json", &json, keep_alive);
+        self.send_raw_http(client_id, &resp, keep_alive);
+    }
+
     fn send_client_error(&mut self, client_id: u64, keep_alive: bool, status: u16, msg: &str) {
         #[derive(Serialize)]
         struct ErrBody<'a> {
@@ -4826,6 +4875,31 @@ fn project_display_name(workdir: &str) -> &str {
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("mcode")
+}
+
+/// Known OpenCode P2-A surfaces that `mcode-http` cannot serve over `mcd/1`:
+/// answer `501 E_UNSUPPORTED` instead of a false success or a misleading 404.
+fn is_unsupported_surface(path: &str) -> bool {
+    const EXACT: &[&str] = &["/api/config/shell"];
+    const PREFIXES: &[&str] = &[
+        "/api/worktree",
+        "/api/shell",
+        "/api/pty",
+        "/api/experimental/persistent-pty",
+        "/api/mcp",
+        "/api/experimental/mcp",
+        "/api/experimental/job",
+        "/api/experimental/automation",
+        "/api/credential",
+        "/api/integration/",
+        "/api/form",
+        "/api/experimental/migration",
+        "/api/experimental/usage",
+        "/api/experimental/session/",
+        "/api/experimental/integration",
+        "/api/experimental/client-mcp",
+    ];
+    EXACT.contains(&path) || PREFIXES.iter().any(|prefix| path.starts_with(prefix))
 }
 
 fn map_mcd_error_status(code: &str) -> u16 {

@@ -479,3 +479,18 @@ sus 3 gaps se cerraron antes del commit: test de daemon `session.close`
 (`turn.cancel → turn.done(cancelled) → session.close`), y reintento de página
 en `session/load` si una página de 100 mensajes excede el frame de 64 KiB.
 Pendiente: autorización de commit; P2-A/P3 no autorizados aún.
+
+## Checkpoint 2026-12-18 — P2-A superficies avanzadas OpenCode
+
+- P1-B + fix de título commiteado (`180918d`) con autorización del usuario; P2-A autorizado.
+- `mcode-http`: `GET /api/session/:id/context` real (reutiliza WAL, que ya está compactado en sitio).
+- Resto de superficies P2-A conocidas: `501` con `{"error":"E_UNSUPPORTED"}` tipado
+  vía `send_unsupported` + `is_unsupported_surface` (worktree, shell/pty/persistent-pty,
+  mcp, job/automation, credential/integration subpaths, form, migration, usage,
+  export/import/stats/log/context-usage/context-raw, environment/background/view/generate/move/synthetic,
+  diff, steer). Sin listas vacías ni 204 falsos.
+- Test e2e `p2a_surfaces_are_typed_unsupported_and_context_reads_wal` (crea sesión,
+  `/context` 200, 37 rutas P2-A + `PATCH inbox` steer (38 asserts) → 501 + `E_UNSUPPORTED`).
+- Docs: matriz `docs/agent-harness-compat.md` y `docs/opencode-compat.md` §5b.
+- Motivo de no implementar worktree/shell/PTY/MCP/forms: requieren escritura git en
+  `--workdir`, gestor PTY o métodos `mcd/1` nuevos. Queda como trabajo real futuro.

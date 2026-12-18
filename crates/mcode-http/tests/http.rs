@@ -1384,6 +1384,160 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
+    let bin = env!("CARGO_BIN_EXE_mcode-http");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mcode-http-p2a-{ts}"));
+    let state_dir = root.join("state");
+    let sessions_dir = state_dir.join("sessions");
+    let workdir = root.join("repo");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    let sock_path = root.join("ctl.sock");
+
+    let (_daemon_state, stop, daemon_thread) = start_mock_daemon(&sock_path, sessions_dir);
+    let port = free_port();
+    let basic_hdr = "Basic b3BlbmNvZGU6dGVzdHBhc3M=".to_string();
+    let http_child = Command::new(bin)
+        .args([
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--sock",
+            sock_path.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--workdir",
+            workdir.to_str().unwrap(),
+        ])
+        .env("MCODE_HTTP_PASSWORD", "testpass")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard = ChildGuard(http_child);
+    wait_for_http_ready(port, &basic_hdr);
+
+    let (s, _, b) = http_call(
+        port,
+        "POST",
+        "/api/session",
+        &[("Authorization", &basic_hdr)],
+        r#"{"title":"P2A"}"#,
+    );
+    assert_eq!(s, 200, "create session: {b}");
+    let created: Value = serde_json::from_str(&b).unwrap();
+    let ses_id = created["data"]["id"].as_str().unwrap().to_string();
+
+    // /context reuses the WAL transcript (mcode compacts the WAL in place).
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        &format!("/api/session/{ses_id}/context"),
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200, "context: {b}");
+    let ctx: Value = serde_json::from_str(&b).unwrap();
+    assert!(ctx["data"].as_array().is_some_and(|a| a.is_empty()));
+    assert!(
+        ctx.get("cursor").is_none(),
+        "/context returns only {{data}}, not the list cursor: {b}"
+    );
+
+    // Unknown session context must 404 and never create a session on disk.
+    let (s, _, _) = http_call(
+        port,
+        "GET",
+        "/api/session/ses_Missing/context",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 404);
+    assert!(!state_dir.join("sessions").join("Missing").is_dir());
+
+    let form_path = format!("/api/session/{ses_id}/form");
+    let context_usage = format!("/api/session/{ses_id}/context/usage");
+    let log_path = format!("/api/session/{ses_id}/log");
+    let background = format!("/api/session/{ses_id}/background");
+    let view = format!("/api/session/{ses_id}/view");
+    let environment = format!("/api/session/{ses_id}/environment");
+    let move_path = format!("/api/session/{ses_id}/move");
+    let shell_path = format!("/api/session/{ses_id}/shell");
+    let synthetic_path = format!("/api/session/{ses_id}/synthetic");
+    let export_path = format!("/api/experimental/session/{ses_id}/export");
+    let context_raw = format!("/api/session/{ses_id}/context/raw");
+    let generate = format!("/api/session/{ses_id}/generate");
+    let diff = format!("/api/session/{ses_id}/diff");
+    let session_skill = format!("/api/experimental/session/{ses_id}/skill");
+    let session_stats = format!("/api/experimental/session/{ses_id}/stats");
+    let session_import = format!("/api/experimental/session/{ses_id}/import");
+    let routes: Vec<(&str, &str)> = vec![
+        ("GET", "/api/worktree"),
+        ("POST", "/api/worktree"),
+        ("GET", "/api/shell"),
+        ("POST", "/api/shell"),
+        ("POST", "/api/pty"),
+        ("GET", "/api/mcp"),
+        ("POST", "/api/experimental/mcp/srv/connect"),
+        ("POST", "/api/experimental/mcp/srv/disconnect"),
+        ("GET", "/api/experimental/job"),
+        ("POST", "/api/experimental/job/1/cancel"),
+        ("GET", "/api/experimental/automation"),
+        ("POST", "/api/experimental/automation"),
+        ("GET", "/api/credential"),
+        ("GET", "/api/integration/default/connect/oauth/x"),
+        ("GET", "/api/form"),
+        ("GET", "/api/experimental/migration/v1"),
+        ("GET", "/api/experimental/usage/limits"),
+        ("GET", &export_path),
+        ("GET", "/api/config/shell"),
+        ("GET", &form_path),
+        ("GET", &context_usage),
+        ("GET", &context_raw),
+        ("GET", &log_path),
+        ("GET", &diff),
+        ("POST", &background),
+        ("POST", &view),
+        ("PUT", &environment),
+        ("POST", &generate),
+        ("POST", &move_path),
+        ("POST", &shell_path),
+        ("POST", &synthetic_path),
+        ("POST", "/api/experimental/persistent-pty/shutdown"),
+        ("POST", "/api/experimental/integration/wellknown"),
+        ("GET", "/api/experimental/client-mcp"),
+        ("POST", &session_skill),
+        ("GET", &session_stats),
+        ("POST", &session_import),
+    ];
+    for (method, path) in routes {
+        let (s, _, b) = http_call(port, method, path, &[("Authorization", &basic_hdr)], "");
+        assert_eq!(s, 501, "{method} {path} -> {s} {b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["error"], "E_UNSUPPORTED", "{method} {path} body: {b}");
+    }
+
+    // Steering delivery is a typed 501 too, not a silent 204.
+    let (s, _, b) = http_call(
+        port,
+        "PATCH",
+        &format!("/api/session/{ses_id}/inbox/inbox_1"),
+        &[("Authorization", &basic_hdr)],
+        r#"{"delivery":"steer"}"#,
+    );
+    assert_eq!(s, 501, "steer: {b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["error"], "E_UNSUPPORTED");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = daemon_thread.join();
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn wait_for_media_history(port: u16, ses_id: &str, auth_hdr: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

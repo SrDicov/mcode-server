@@ -126,6 +126,12 @@ Al auditar [`MCD_SCHEMA.md`](../crates/mcode-core/MCD_SCHEMA.md), `crates/mcode-
 - **Persistencia y upstream:** el WAL guarda `MediaRef { id, mime, name?, size }` en el mensaje de usuario; `provider.rs` arma `content` multimodal (`image_url` data URL para imagen, `input_audio` para audio wav/mp3/ogg/flac, extracción de texto para PDF). Las capacidades por modelo viven en `mcode_core::model_caps` (desconocidos = solo texto). Un modelo sin la modalidad rechaza el `turn.send` con `E_UNSUPPORTED` (`501` HTTP) antes de encolar; en historial un mensaje antiguo de un modelo sin soporte se degrada a placeholder textual.
 - **Historial:** `GET /api/session/:id/message` devuelve `files: [{ mime, name, data?, bytes? }]` en mensajes de usuario (v2) y `parts[].type == "file"` (v1), leyendo `<state_dir>/media/<id>.bin` con `O_NOFOLLOW` y tope 16 MiB. Si el blob caducó por TTL (24 h), se devuelve el chip sin `data`.
 
+## 5b. Superficies P2-A (worktree, shell/PTY, MCP, jobs, forms, etc.)
+
+- `GET /api/session/:id/context` → 200 con los mensajes del contexto activo (reutiliza la lectura WAL).
+- Cualquier otra ruta avanzada conocida de OpenCode 2.5.1 (worktree, shell/pty/persistent-pty, mcp, job/automation, credential/integration connect/wellknown, client-mcp, form, migration, usage, export/import/stats/log/context-usage/context-raw, environment, background, view, generate, move, synthetic, diff, steer) responde **501** con `{"error":"E_UNSUPPORTED","message":"..."}`; nunca una lista vacía ni un 204 falsos. Se centraliza en `send_unsupported` + `is_unsupported_surface` (`crates/mcode-http/src/main.rs`).
+- Motivo: esas superficies exigen escritura git en `--workdir`, gestión PTY o métodos `mcd/1` nuevos; se prefirió fallar cerrado y tipado antes que ensanchar el confinamiento o mentir al TUI. Test de matriz: `crates/mcode-http/tests/http.rs`.
+
 ## 6. Inventario de modelos/proveedor/agente/fs (schema 2.5.1)
 
 Fuente de verdad de los campos: `packages/schema/src/{model,provider,agent,filesystem,location}.ts`

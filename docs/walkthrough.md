@@ -577,5 +577,10 @@ Pendiente: autorización de commit; P2-A/P3 no autorizados aún.
   descripción y topics del proyecto, secret scanning + push protection,
   borrar rama al mergear, squash/merge/rebase disponibles. Estado verificado con
   `gh repo view`/`gh api`.
-- CI de `main` ejecutado tras el push; estado en el badge del README y en
-  `https://github.com/SrDicov/mcode-server/actions`.
+- CI de `main` ejecutado tras el push: run
+  `https://github.com/SrDicov/mcode-server/actions/runs/50415518270` **verde**
+  en `ed1f14a` (test, musl x86_64 + aarch64, gate ELF, smoke qemu aarch64);
+  badge del README operativo (`badge.svg?branch=main` 200) y secret scanning
+  + push protection activos en el repo público. La subida manual de la social
+  preview (Settings > Social preview) queda como único paso opcional no
+  expuesto por la API de GitHub.

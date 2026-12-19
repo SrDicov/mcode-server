@@ -321,14 +321,44 @@ impl<'a> JsonCursor<'a> {
             }
             if b == b'"' {
                 let raw = &self.input[start..self.pos];
+                core::str::from_utf8(raw).map_err(|_| JsonError::InvalidUtf8)?;
                 self.pos += 1;
                 return Ok(JsonStr { raw });
             }
             if b == b'\\' {
                 self.pos += 1;
-                if self.pos >= self.input.len() {
-                    return Err(JsonError::InvalidEscape);
+                let esc = *self.input.get(self.pos).ok_or(JsonError::InvalidEscape)?;
+                self.pos += 1;
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => {
+                        let hi = parse_hex4(
+                            self.input
+                                .get(self.pos..self.pos + 4)
+                                .ok_or(JsonError::InvalidEscape)?,
+                        )?;
+                        self.pos += 4;
+                        if (0xD800..=0xDBFF).contains(&hi) {
+                            if self.input.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err(JsonError::InvalidEscape);
+                            }
+                            self.pos += 2;
+                            let lo = parse_hex4(
+                                self.input
+                                    .get(self.pos..self.pos + 4)
+                                    .ok_or(JsonError::InvalidEscape)?,
+                            )?;
+                            self.pos += 4;
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return Err(JsonError::InvalidEscape);
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&hi) {
+                            return Err(JsonError::InvalidEscape);
+                        }
+                    }
+                    _ => return Err(JsonError::InvalidEscape),
                 }
+                continue;
             }
             self.pos += 1;
         }
@@ -594,8 +624,15 @@ impl<'a> JsonCursor<'a> {
                 if !first.is_ascii_digit() {
                     return Err(JsonError::Syntax);
                 }
-                while self.input.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                if first == b'0' {
                     self.pos += 1;
+                    if self.input.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                        return Err(JsonError::Syntax);
+                    }
+                } else {
+                    while self.input.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                        self.pos += 1;
+                    }
                 }
                 if self.input.get(self.pos) == Some(&b'.') {
                     self.pos += 1;
@@ -667,6 +704,36 @@ mod tests {
         deep[33..].fill(b']');
         let mut cur_deep = JsonCursor::new(&deep);
         assert_eq!(cur_deep.skip_value(), Err(JsonError::TooDeep));
+    }
+
+    #[test]
+    fn skip_value_rejects_invalid_escapes_and_leading_zero_numbers() {
+        for bad in [
+            br#""\q""#.as_slice(),
+            br#""\u12""#.as_slice(),
+            br#""\uZZZZ""#.as_slice(),
+            br#""\uD800""#.as_slice(),
+            br#""\uDC00""#.as_slice(),
+            br#""\uD800\u0041""#.as_slice(),
+            b"01",
+            b"-01",
+            b"1e",
+            b".5",
+        ] {
+            let mut cur = JsonCursor::new(bad);
+            assert!(cur.skip_value().is_err(), "{bad:?}");
+        }
+        for good in [
+            br#""\u0041""#.as_slice(),
+            br#""\uD83D\uDE00""#.as_slice(),
+            br#""a\nb""#.as_slice(),
+            b"0",
+            b"-0.5e+10",
+        ] {
+            let mut cur = JsonCursor::new(good);
+            cur.skip_value().unwrap();
+            cur.expect_eof().unwrap();
+        }
     }
 
     #[test]

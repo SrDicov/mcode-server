@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use mcode_core::json_scan::{JsonCursor, JsonError, JsonStr};
 
 use crate::config::{ModelEntry, ProviderEntry};
 use crate::error::Result;
@@ -186,31 +186,294 @@ fn models_url(base: &BaseUrl) -> BaseUrl {
     }
 }
 
-/// Extracts a list of JSON objects from `{data:[...]}`, `{models:[...]}` or a bare array.
-fn objects<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
-    v.get(key)
-        .or_else(|| v.get("data"))
-        .or_else(|| v.get("models"))
-        .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
-        .unwrap_or_else(|| v.as_array().map(|a| a.iter().collect()).unwrap_or_default())
+/// Parsed catalog model entry (lenient: unknown/mistyped fields are ignored).
+#[derive(Default, Clone, Debug)]
+struct CatalogModel {
+    id: Option<String>,
+    code: Option<String>,
+    model: Option<String>,
+    kind: Option<String>,
+    type_kind: Option<String>,
+    context_window: Option<u32>,
+    context_window_overflow: bool,
+    context: Option<u32>,
+    max_output: Option<u32>,
+    max_output_camel: Option<u32>,
+    max_output_overflow: bool,
+    limit_context: Option<u32>,
+    limit_input: Option<u32>,
+    limit_output: Option<u32>,
+    modalities_input: Option<Vec<String>>,
+    modalities_output: Option<Vec<String>>,
+    reasoning_efforts: Option<Vec<String>>,
+    wallet_only: Option<bool>,
+    capabilities: Capabilities,
 }
 
-fn str_field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str))
+#[derive(Default, Clone, Debug)]
+struct Capabilities {
+    legacy_tokens: Option<Vec<String>>,
+    input_tokens: Option<Vec<String>>,
+    tools_bool: Option<bool>,
+    tools_supported: Option<bool>,
+    reasoning_supported: Option<bool>,
+    reasoning_effort: Option<Vec<String>>,
+    temperature: Option<bool>,
 }
 
-fn u32_field(v: &Value, keys: &[&str]) -> Option<u32> {
-    keys.iter()
-        .find_map(|k| v.get(*k).and_then(Value::as_u64))
-        .and_then(|n| u32::try_from(n).ok())
+fn json_str_owned(s: JsonStr<'_>) -> core::result::Result<String, JsonError> {
+    if let Some(v) = s.as_unescaped_str() {
+        return Ok(v.to_string());
+    }
+    let mut buf = vec![0u8; s.raw.len() + 16];
+    match s.unescape_into(&mut buf) {
+        Ok(v) => Ok(v.to_string()),
+        Err(JsonError::BufferFull) => {
+            let mut big = vec![0u8; s.raw.len() * 2 + 64];
+            Ok(s.unescape_into(&mut big)?.to_string())
+        }
+        Err(e) => Err(e),
+    }
 }
 
-fn limit_u32(m: &Value, key: &str) -> Option<u32> {
-    m.get("limit")
-        .and_then(|l| l.get(key))
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
+fn opt_json_str(cur: &mut JsonCursor<'_>) -> core::result::Result<Option<String>, JsonError> {
+    match cur.peek() {
+        Some(b'"') => Ok(Some(json_str_owned(cur.next_str()?)?)),
+        Some(b'n') if cur.try_null() => Ok(None),
+        Some(_) => {
+            cur.skip_value()?;
+            Ok(None)
+        }
+        None => Err(JsonError::UnexpectedEof),
+    }
+}
+
+fn opt_bool(cur: &mut JsonCursor<'_>) -> core::result::Result<Option<bool>, JsonError> {
+    match cur.peek() {
+        Some(b't' | b'f') => Ok(Some(cur.next_bool()?)),
+        Some(b'n') if cur.try_null() => Ok(None),
+        Some(_) => {
+            cur.skip_value()?;
+            Ok(None)
+        }
+        None => Err(JsonError::UnexpectedEof),
+    }
+}
+
+fn opt_u32(cur: &mut JsonCursor<'_>) -> core::result::Result<(Option<u32>, bool), JsonError> {
+    let raw = cur.capture_raw_value()?;
+    let Ok(s) = std::str::from_utf8(raw) else {
+        return Ok((None, false));
+    };
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok((None, false));
+    }
+    match s.parse::<u64>() {
+        Ok(n) => match u32::try_from(n) {
+            Ok(v) => Ok((Some(v), false)),
+            Err(_) => Ok((None, true)),
+        },
+        Err(_) => Ok((None, false)),
+    }
+}
+
+/// `u32_field` precedence: first present numeric key wins even when it overflows
+/// `u32` (yielding `None` without trying later keys); absent/non-numeric keys
+/// fall through to the next key.
+fn pickup_u32(primary: Option<u32>, overflow: bool, fallback: Option<u32>) -> Option<u32> {
+    if overflow { None } else { primary.or(fallback) }
+}
+
+fn opt_str_array(cur: &mut JsonCursor<'_>) -> core::result::Result<Option<Vec<String>>, JsonError> {
+    if cur.peek() != Some(b'[') {
+        cur.skip_value()?;
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    cur.for_each_array_elem(|_, ecur| {
+        if ecur.peek() == Some(b'"') {
+            out.push(json_str_owned(ecur.next_str()?)?);
+        } else {
+            ecur.skip_value()?;
+        }
+        Ok(())
+    })?;
+    Ok(Some(out))
+}
+
+type LimitTriple = (Option<u32>, Option<u32>, Option<u32>);
+
+fn parse_limit(cur: &mut JsonCursor<'_>) -> core::result::Result<LimitTriple, JsonError> {
+    let (mut ctx, mut input, mut output) = (None, None, None);
+    if cur.peek() != Some(b'{') {
+        cur.skip_value()?;
+        return Ok((ctx, input, output));
+    }
+    cur.for_each_object_field(|k, c| {
+        match k {
+            "context" => ctx = opt_u32(c)?.0,
+            "input" => input = opt_u32(c)?.0,
+            "output" => output = opt_u32(c)?.0,
+            _ => c.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok((ctx, input, output))
+}
+
+fn parse_capabilities(cur: &mut JsonCursor<'_>) -> core::result::Result<Capabilities, JsonError> {
+    let mut caps = Capabilities::default();
+    match cur.peek() {
+        Some(b'[') => {
+            caps.legacy_tokens = opt_str_array(cur)?;
+        }
+        Some(b'{') => {
+            cur.for_each_object_field(|k, c| {
+                match k {
+                    "input" => caps.input_tokens = opt_str_array(c)?,
+                    "tools" => match c.peek() {
+                        Some(b't' | b'f') => caps.tools_bool = opt_bool(c)?,
+                        Some(b'{') => {
+                            let mut supported = None;
+                            c.for_each_object_field(|tk, tc| {
+                                if tk == "supported" {
+                                    supported = opt_bool(tc)?;
+                                } else {
+                                    tc.skip_value()?;
+                                }
+                                Ok(())
+                            })?;
+                            caps.tools_supported = supported;
+                        }
+                        _ => c.skip_value()?,
+                    },
+                    "reasoning" => {
+                        if c.peek() == Some(b'{') {
+                            c.for_each_object_field(|rk, rc| {
+                                match rk {
+                                    "supported" => caps.reasoning_supported = opt_bool(rc)?,
+                                    "effort" => caps.reasoning_effort = opt_str_array(rc)?,
+                                    _ => rc.skip_value()?,
+                                }
+                                Ok(())
+                            })?;
+                        } else {
+                            c.skip_value()?;
+                        }
+                    }
+                    "temperature" => caps.temperature = opt_bool(c)?,
+                    _ => c.skip_value()?,
+                }
+                Ok(())
+            })?;
+        }
+        _ => cur.skip_value()?,
+    }
+    Ok(caps)
+}
+
+fn parse_model_object(cur: &mut JsonCursor<'_>) -> core::result::Result<CatalogModel, JsonError> {
+    let mut m = CatalogModel::default();
+    cur.for_each_object_field(|k, c| {
+        match k {
+            "id" => m.id = opt_json_str(c)?,
+            "code" => m.code = opt_json_str(c)?,
+            "model" => m.model = opt_json_str(c)?,
+            "kind" => m.kind = opt_json_str(c)?,
+            "type" => m.type_kind = opt_json_str(c)?,
+            "context_window" => {
+                let (v, overflow) = opt_u32(c)?;
+                m.context_window = v;
+                m.context_window_overflow = overflow;
+            }
+            "context" => m.context = opt_u32(c)?.0,
+            "max_output" => {
+                let (v, overflow) = opt_u32(c)?;
+                m.max_output = v;
+                m.max_output_overflow = overflow;
+            }
+            "maxOutput" => m.max_output_camel = opt_u32(c)?.0,
+            "reasoning_efforts" => m.reasoning_efforts = opt_str_array(c)?,
+            "wallet_only" => m.wallet_only = opt_bool(c)?,
+            "limit" => {
+                let (ctx, input, output) = parse_limit(c)?;
+                m.limit_context = ctx;
+                m.limit_input = input;
+                m.limit_output = output;
+            }
+            "modalities" => {
+                if c.peek() == Some(b'{') {
+                    c.for_each_object_field(|mk, mc| {
+                        match mk {
+                            "input" => m.modalities_input = opt_str_array(mc)?,
+                            "output" => m.modalities_output = opt_str_array(mc)?,
+                            _ => mc.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    c.skip_value()?;
+                }
+            }
+            "capabilities" => m.capabilities = parse_capabilities(c)?,
+            _ => c.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok(m)
+}
+
+fn parse_model_array(
+    cur: &mut JsonCursor<'_>,
+) -> core::result::Result<Vec<CatalogModel>, JsonError> {
+    let mut out = Vec::new();
+    cur.for_each_array_elem(|_, ecur| {
+        if ecur.peek() == Some(b'{') {
+            out.push(parse_model_object(ecur)?);
+        } else {
+            ecur.skip_value()?;
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Parses `{data:[...]}`, `{models:[...]}`, `{[key]:[...]}` or a bare array.
+fn parse_models(body: &[u8], key: &str) -> Option<Vec<CatalogModel>> {
+    let mut c = JsonCursor::new(body);
+    let mut models = None;
+    match c.peek()? {
+        b'[' => models = Some(parse_model_array(&mut c).ok()?),
+        b'{' => {
+            let mut by_key: Option<Option<Vec<CatalogModel>>> = None;
+            let mut data: Option<Option<Vec<CatalogModel>>> = None;
+            let mut named: Option<Option<Vec<CatalogModel>>> = None;
+            c.for_each_object_field(|k, cur| {
+                if k != key && k != "data" && k != "models" {
+                    return cur.skip_value();
+                }
+                let parsed = if cur.peek() == Some(b'[') {
+                    Some(parse_model_array(cur)?)
+                } else {
+                    cur.skip_value()?;
+                    None
+                };
+                if k == key {
+                    by_key = Some(parsed);
+                } else if k == "data" {
+                    data = Some(parsed);
+                } else {
+                    named = Some(parsed);
+                }
+                Ok(())
+            })
+            .ok()?;
+            models = by_key.or(data).or(named).flatten();
+        }
+        _ => c.skip_value().ok()?,
+    }
+    c.expect_eof().ok()?;
+    Some(models.unwrap_or_default())
 }
 
 fn push_modality_token(mimes: &mut Vec<String>, token: &str) {
@@ -226,40 +489,25 @@ fn push_modality_token(mimes: &mut Vec<String>, token: &str) {
 
 /// Reads modalities of one kind (`input` or `output`) from models.dev v2
 /// `modalities.<key>`, with the legacy `capabilities` fallback for `input`.
-fn catalog_modalities(meta: Option<&Value>, key: &str) -> Option<&'static [&'static str]> {
+fn catalog_modalities(meta: Option<&CatalogModel>, key: &str) -> Option<&'static [&'static str]> {
     let m = meta?;
     let mut mimes: Vec<String> = Vec::new();
-    if let Some(arr) = m
-        .get("modalities")
-        .and_then(|v| v.get(key))
-        .and_then(Value::as_array)
-    {
-        for x in arr {
-            if let Some(s) = x.as_str() {
-                mimes.push(s.to_string());
-            }
-        }
+    let raw = if key == "input" {
+        m.modalities_input.as_ref()
+    } else {
+        m.modalities_output.as_ref()
+    };
+    if let Some(arr) = raw {
+        mimes.extend(arr.iter().cloned());
     } else if key == "input"
-        && let Some(caps) = m.get("capabilities")
+        && let Some(tokens) = m
+            .capabilities
+            .legacy_tokens
+            .as_ref()
+            .or(m.capabilities.input_tokens.as_ref())
     {
-        match caps {
-            Value::Array(a) => {
-                for x in a {
-                    if let Some(tok) = x.as_str() {
-                        push_modality_token(&mut mimes, tok);
-                    }
-                }
-            }
-            Value::Object(o) => {
-                if let Some(arr) = o.get("input").and_then(Value::as_array) {
-                    for x in arr {
-                        if let Some(tok) = x.as_str() {
-                            push_modality_token(&mut mimes, tok);
-                        }
-                    }
-                }
-            }
-            _ => {}
+        for tok in tokens {
+            push_modality_token(&mut mimes, tok);
         }
     }
     let refs: Vec<&str> = mimes.iter().map(String::as_str).collect();
@@ -270,50 +518,40 @@ fn catalog_modalities(meta: Option<&Value>, key: &str) -> Option<&'static [&'sta
     }
 }
 
-fn catalog_input(meta: Option<&Value>) -> Option<&'static [&'static str]> {
+fn catalog_input(meta: Option<&CatalogModel>) -> Option<&'static [&'static str]> {
     catalog_modalities(meta, "input")
 }
 
-fn catalog_tools(meta: Option<&Value>) -> Option<bool> {
-    let tools = meta?.get("capabilities")?.get("tools")?;
-    match tools {
-        Value::Bool(b) => Some(*b),
-        Value::Object(o) => o.get("supported").and_then(Value::as_bool),
-        _ => None,
-    }
+fn catalog_tools(meta: Option<&CatalogModel>) -> Option<bool> {
+    let caps = &meta?.capabilities;
+    caps.tools_bool.or(caps.tools_supported)
 }
 
-fn catalog_temperature(meta: Option<&Value>) -> Option<bool> {
-    meta?
-        .get("capabilities")?
-        .get("temperature")
-        .and_then(Value::as_bool)
+fn catalog_temperature(meta: Option<&CatalogModel>) -> Option<bool> {
+    meta?.capabilities.temperature
 }
 
-fn catalog_efforts(meta: Option<&Value>) -> Vec<String> {
+fn catalog_efforts(meta: Option<&CatalogModel>) -> Vec<String> {
     let Some(m) = meta else { return Vec::new() };
-    let arr = m
-        .get("capabilities")
-        .and_then(|c| c.get("reasoning"))
-        .and_then(|r| r.get("effort"))
-        .and_then(Value::as_array)
-        .or_else(|| m.get("reasoning_efforts").and_then(Value::as_array));
-    arr.map(|a| {
-        a.iter()
-            .filter_map(|e| e.as_str())
-            .map(|e| e.trim().to_ascii_lowercase())
-            .filter(|e| !e.is_empty())
-            .collect()
-    })
-    .unwrap_or_default()
+    m.capabilities
+        .reasoning_effort
+        .as_ref()
+        .or(m.reasoning_efforts.as_ref())
+        .map(|a| {
+            a.iter()
+                .map(|e| e.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Discovers models for one provider from its catalogs, merging them over the
 /// declared entries. `id_models` is the provider's `/v1/models` allow-list.
-fn discover_provider(provider: &mut ProviderEntry, id_models: &[&str], public: &[&Value]) {
-    let meta_by_code: Vec<(&str, &Value)> = public
+fn discover_provider(provider: &mut ProviderEntry, id_models: &[&str], public: &[&CatalogModel]) {
+    let meta_by_code: Vec<(&str, &CatalogModel)> = public
         .iter()
-        .filter_map(|m| str_field(m, &["code", "id"]).map(|c| (c, *m)))
+        .filter_map(|m| m.code.as_deref().or(m.id.as_deref()).map(|c| (c, *m)))
         .collect();
 
     for id in id_models {
@@ -322,20 +560,18 @@ fn discover_provider(provider: &mut ProviderEntry, id_models: &[&str], public: &
         let caps = mcode_core::model_caps::model_caps(id);
         let existing = provider.models.iter().find(|e| e.id == *id);
         let context = meta
-            .and_then(|m| {
-                u32_field(m, &["context_window", "context"]).or_else(|| limit_u32(m, "context"))
-            })
+            .and_then(|m| pickup_u32(m.context_window, m.context_window_overflow, m.context))
+            .or_else(|| meta.and_then(|m| m.limit_context))
             .or_else(|| existing.map(|e| e.context_window))
             .or_else(|| spec.map(|s| s.context_window))
             .unwrap_or(128_000);
         let input_limit = meta
-            .and_then(|m| limit_u32(m, "input"))
+            .and_then(|m| m.limit_input)
             .or_else(|| existing.and_then(|e| e.input_limit))
             .or_else(|| spec.and_then(|s| s.input_limit));
         let output = meta
-            .and_then(|m| {
-                u32_field(m, &["max_output", "maxOutput"]).or_else(|| limit_u32(m, "output"))
-            })
+            .and_then(|m| pickup_u32(m.max_output, m.max_output_overflow, m.max_output_camel))
+            .or_else(|| meta.and_then(|m| m.limit_output))
             .or_else(|| existing.map(|e| e.max_output))
             .or_else(|| spec.map(|s| s.max_output))
             .unwrap_or(8_192);
@@ -350,12 +586,7 @@ fn discover_provider(provider: &mut ProviderEntry, id_models: &[&str], public: &
                 .unwrap_or_default()
         };
         let supports_reasoning = meta
-            .and_then(|m| {
-                m.get("capabilities")
-                    .and_then(|c| c.get("reasoning"))
-                    .and_then(|r| r.get("supported"))
-                    .and_then(Value::as_bool)
-            })
+            .and_then(|m| m.capabilities.reasoning_supported)
             .unwrap_or_else(|| {
                 existing.map_or_else(
                     || spec.is_some_and(|s| s.supports_reasoning),
@@ -370,8 +601,7 @@ fn discover_provider(provider: &mut ProviderEntry, id_models: &[&str], public: &
             .or_else(|| existing.and_then(|e| e.temperature))
             .or_else(|| spec.and_then(|s| s.temperature));
         let wallet_only = meta
-            .and_then(|m| m.get("wallet_only"))
-            .and_then(Value::as_bool)
+            .and_then(|m| m.wallet_only)
             .unwrap_or_else(|| existing.is_some_and(|e| e.wallet_only));
         let input = catalog_input(meta)
             .or_else(|| existing.map(|e| e.input))
@@ -411,34 +641,23 @@ pub fn refresh(providers: &mut [ProviderEntry], tls_cfg: &mut LazyTlsConfig) -> 
         let key = key.as_deref();
         let mut id_models: Vec<String> = Vec::new();
         if let Some(body) = http_get(&models_url(&base), key, tls_cfg)
-            && let Ok(v) = serde_json::from_slice::<Value>(&body)
+            && let Some(models) = parse_models(&body, "data")
         {
-            for m in objects(&v, "data") {
-                if let Some(id) = m
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .or_else(|| str_field(m, &["model"]))
-                {
+            for m in models {
+                if let Some(id) = m.id.as_deref().or(m.model.as_deref()) {
                     id_models.push(id.to_string());
                 }
             }
         }
-        let public_body = http_get(&public_catalog_url(&base), key, tls_cfg);
-        let public_json = public_body
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or(Value::Null);
-        let public: Vec<&Value> = if public_json.is_null() {
-            Vec::new()
-        } else {
-            objects(&public_json, "data")
-        };
+        let public = http_get(&public_catalog_url(&base), key, tls_cfg)
+            .and_then(|b| parse_models(&b, "data"))
+            .unwrap_or_default();
         // Only chat-kind entries carry limits/capabilities we can map.
-        let public_chat: Vec<&Value> = public
-            .into_iter()
+        let public_chat: Vec<&CatalogModel> = public
+            .iter()
             .filter(|m| {
-                let kind = |key| m.get(key).and_then(Value::as_str);
-                matches!(kind("kind").or_else(|| kind("type")), None | Some("chat"))
-                    && kind("kind").or_else(|| kind("type")) != Some("embedding")
+                let kind = m.kind.as_deref().or(m.type_kind.as_deref());
+                matches!(kind, None | Some("chat")) && kind != Some("embedding")
             })
             .collect();
         let ids: Vec<String> = if id_models.is_empty() {
@@ -484,8 +703,8 @@ mod tests {
 
     #[test]
     fn discovery_merges_real_catalog_limits_modalities_and_efforts() {
-        let public: Vec<Value> = serde_json::from_str::<Value>(
-            r#"[
+        let public = parse_models(
+            br#"[
               {"id":"m1","type":"chat","limit":{"context":1000000,"input":900000,"output":65536},
                "modalities":{"input":["text","image/jpeg"],"output":["text"]},
                "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"effort":["none","low","high","max"]},"temperature":true}},
@@ -496,12 +715,10 @@ mod tests {
                "modalities":{"input":["text","image/png"],"output":["text"]},
                "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true}}}
             ]"#,
+            "data",
         )
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .to_vec();
-        let refs: Vec<&Value> = public.iter().collect();
+        .unwrap();
+        let refs: Vec<&CatalogModel> = public.iter().collect();
         let mut p = provider(&["m1", "m2", "m3"]);
         discover_provider(&mut p, &["m1", "m2", "m3"], &refs);
 
@@ -542,16 +759,14 @@ mod tests {
 
     #[test]
     fn catalog_overrides_static_spec_for_known_model() {
-        let public: Vec<Value> = serde_json::from_str::<Value>(
-            r#"[{"id":"deepseek-v4-pro","type":"chat","limit":{"context":1000000,"input":900000,"output":384000},
+        let public = parse_models(
+            br#"[{"id":"deepseek-v4-pro","type":"chat","limit":{"context":1000000,"input":900000,"output":384000},
                "modalities":{"input":["text","image/png"],"output":["text"]},
                "capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"effort":["low","high","max"]},"temperature":true}}]"#,
+            "data",
         )
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .to_vec();
-        let refs: Vec<&Value> = public.iter().collect();
+        .unwrap();
+        let refs: Vec<&CatalogModel> = public.iter().collect();
         let mut p = provider(&["deepseek-v4-pro"]);
         discover_provider(&mut p, &["deepseek-v4-pro"], &refs);
         let m = p.models.iter().find(|m| m.id == "deepseek-v4-pro").unwrap();
@@ -561,6 +776,113 @@ mod tests {
         assert_eq!(m.input, &["text", "image"]);
         assert_eq!(m.efforts, ["low", "high", "max"]);
         assert_eq!(m.source, "discovered");
+    }
+
+    #[test]
+    fn parse_models_accepts_wrappers_and_ignores_mistyped_fields() {
+        let data = parse_models(
+            br#"{"data":[{"id":"a","context_window":"bad","limit":{"context":123},"modalities":{"input":["text",7]}}]}"#,
+            "data",
+        )
+        .unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].id.as_deref(), Some("a"));
+        assert_eq!(data[0].context_window, None);
+        assert_eq!(data[0].limit_context, Some(123));
+        assert_eq!(
+            data[0].modalities_input.as_deref(),
+            Some(&["text".to_string()][..])
+        );
+
+        assert_eq!(
+            parse_models(br#"{"models":[{"id":"b"}]}"#, "data").unwrap()[0]
+                .id
+                .as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            parse_models(br#"{"custom":[{"id":"c"}]}"#, "custom").unwrap()[0]
+                .id
+                .as_deref(),
+            Some("c")
+        );
+        assert_eq!(
+            parse_models(br#"[{"id":"d"}]"#, "data").unwrap()[0]
+                .id
+                .as_deref(),
+            Some("d")
+        );
+        assert!(
+            parse_models(br#"{"id":"no-array"}"#, "data")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_models(b"{broken", "data").is_none());
+        assert!(parse_models(br#"{"data":[{"id":"\q"}]}"#, "data").is_none());
+
+        let overflow = parse_models(
+            br#"{"data":[{"id":"e","context_window":5000000000,"context":777,"max_output":5000000000,"maxOutput":100}]}"#,
+            "data",
+        )
+        .unwrap();
+        assert_eq!(overflow[0].context_window, None);
+        assert!(overflow[0].context_window_overflow);
+        assert_eq!(overflow[0].context, Some(777));
+        assert_eq!(
+            pickup_u32(
+                overflow[0].context_window,
+                overflow[0].context_window_overflow,
+                overflow[0].context
+            ),
+            None
+        );
+        assert_eq!(overflow[0].max_output, None);
+        assert!(overflow[0].max_output_overflow);
+        assert_eq!(overflow[0].max_output_camel, Some(100));
+        assert_eq!(
+            pickup_u32(
+                overflow[0].max_output,
+                overflow[0].max_output_overflow,
+                overflow[0].max_output_camel
+            ),
+            None
+        );
+
+        // First key with a numeric value wins even when the second key overflows,
+        // and duplicate keys use the last occurrence (serde_json Map semantics).
+        let first_wins = parse_models(
+            br#"{"data":[{"id":"f","max_output":100,"maxOutput":5000000000}]}"#,
+            "data",
+        )
+        .unwrap();
+        assert_eq!(
+            pickup_u32(
+                first_wins[0].max_output,
+                first_wins[0].max_output_overflow,
+                first_wins[0].max_output_camel
+            ),
+            Some(100)
+        );
+        let dup = parse_models(
+            br#"{"data":[{"id":"g","max_output":5000000000,"max_output":100}]}"#,
+            "data",
+        )
+        .unwrap();
+        assert_eq!(dup[0].max_output, Some(100));
+        assert!(!dup[0].max_output_overflow);
+        let second_err = parse_models(
+            br#"{"data":[{"id":"h","max_output":"bad","maxOutput":50}]}"#,
+            "data",
+        )
+        .unwrap();
+        assert_eq!(
+            pickup_u32(
+                second_err[0].max_output,
+                second_err[0].max_output_overflow,
+                second_err[0].max_output_camel
+            ),
+            Some(50)
+        );
     }
 
     #[test]

@@ -5287,6 +5287,7 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
+            // SAFETY: in the fork child, `_exit` is async-signal-safe and never returns.
             let workdir = state_dir.join("work");
             if self_confine(&sessions_dir, &media_dir, &titles_dir, &workdir).is_err() {
                 unsafe { libc::_exit(2) };

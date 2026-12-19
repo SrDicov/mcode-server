@@ -146,6 +146,14 @@ prints `CGROUP_DELEGATED_PASS`.
   stripped): daemon code cannot rely on unwinding.
 - `MAX_SESSIONS = 32` in `mcode-daemon::session`; over 32 concurrent open sessions
   fails closed with `E_BUSY`. On-disk closed sessions stay unlimited.
+- MCP status (`mcode-daemon::mcp`): `startup_errors` is a `BTreeMap<server, err>`;
+  `mcp_status_rows`/`server_state` call `try_wait()` on each live client so an
+  idle dead child reports `failed`; on leader exit `poll_alive` peeks with
+  `waitid(WNOWAIT)` and sweeps the process group (`kill(-pid, SIGKILL)`) before
+  `try_wait`; `McpClient::Drop` skips `kill(-pid)` once the child was reaped.
+  Production `mcode-daemon` uses no `serde_json::Value` (parse catalogs/
+  `--describe`/args with `mcode_core::json_scan::JsonCursor`, which validates
+  RFC 8259 escapes/numbers strictly).
 
 ## Runtime / config contract
 

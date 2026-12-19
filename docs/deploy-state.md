@@ -22,9 +22,9 @@ máquina; no contiene secretos (solo rutas a ficheros 0600).
 
 | Servicio | PID | Comando observado |
 |---|---|---|
-| `mcode-daemon` | 2079 | `--sock /run/user/1000/mcode/control.sock --state-dir /home/dicov/.mcode --workdir /home/dicov/Proyectos --yolo` |
-| `mcode-http` | 2539 | `--bind 100.125.0.87:4096 --sock /run/user/1000/mcode/control.sock --state-dir /home/dicov/.mcode --workdir /home/dicov/Proyectos` |
-| `mcode-tg` | 2077 | cliente Telegram sobre el mismo socket (`TELEGRAM_BOT_TOKEN` en `tg.env`) |
+| `mcode-daemon` | 24079 | `--sock /run/user/1000/mcode/control.sock --state-dir /home/dicov/.mcode --workdir /home/dicov/Proyectos --yolo` |
+| `mcode-http` | 24081 | `--bind 100.125.0.87:4096 --sock /run/user/1000/mcode/control.sock --state-dir /home/dicov/.mcode --workdir /home/dicov/Proyectos` |
+| `mcode-tg` | 24080 | cliente Telegram sobre el mismo socket (`TELEGRAM_BOT_TOKEN` en `tg.env`) |
 
 - Socket de control: `/run/user/1000/mcode/control.sock` (dueño `dicov`,
   permisos `0600`, directorio `/run/user/1000/mcode` `0700`).
@@ -32,10 +32,13 @@ máquina; no contiene secretos (solo rutas a ficheros 0600).
   `/home/dicov/Proyectos` (`MCODE_WORKDIR`), modo `--yolo` (`MCODE_YOLO=1`).
 - Logs: `/home/dicov/.local/state/mcode/{daemon,http,tg,runsvdir}.log` (0600).
 - Binarios desplegados: `/home/dicov/.local/bin/{mcode-daemon,mcode-http,mcode-cli,mcode-tg,mcode-acp}`
-  reconstruidos musl el 2026-12-18 (incluyen P1-B, P2-A y Bloque B) e
-  instalados atómicamente; servicios reiniciados y verificados:
+  reconstruidos musl el 2026-12-18 (incluyen P1-B, P2-A, Bloque B y la
+  auditoría ponytail: `startup_errors` estructurado, `try_wait()` en
+  `GET /api/mcp` y daemon sin `serde_json::Value` en producción) e instalados
+  atómicamente; servicios reiniciados y verificados:
   `GET /api/mcp` → 200, `POST /api/session/x/shell` → 501 `E_UNSUPPORTED`
-  (menciona `bash`), `GET /api/info` → 200 con auth y 401 sin auth.
+  (menciona `bash`), `GET /api/info` → 200 con auth y 401 sin auth,
+  `GET /api/session` → 200.
 
 ## Acceso HTTP / OpenCode Mobile
 
@@ -46,7 +49,7 @@ máquina; no contiene secretos (solo rutas a ficheros 0600).
   `MCODE_HTTP_PASSWORD_FILE` apunta a ese fichero; `MCODE_HTTP_ACCESS_LOG=1`.
 - Verificado:
   - `GET /api/info` autenticado → `200` con
-    `{"version":"2.5.1","pid":2539,"urls":["http://100.125.0.87:4096"],"paths":{"tmp":"/tmp"},"capabilities":{"persistentPty":false}}`.
+    `{"version":"2.5.1","pid":24081,"urls":["http://100.125.0.87:4096"],"paths":{"tmp":"/tmp"},"capabilities":{"persistentPty":false}}`.
   - `GET /api/info` sin auth → `401`.
   - `GET /api/session` autenticado → `200`.
 - En el teléfono (prueba pendiente del usuario): configurar OpenCode Mobile con

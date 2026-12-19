@@ -66,12 +66,28 @@ impl AuthConfig {
     /// Loads HTTP auth settings from environment / `0600` password file.
     /// Fails closed when binding outside loopback without a configured password.
     pub fn load(bind_addr: SocketAddr) -> Result<Self, String> {
-        let username = std::env::var("MCODE_HTTP_USERNAME")
-            .ok()
+        let username = std::env::var("MCODE_HTTP_USERNAME").ok();
+        let pw = std::env::var("MCODE_HTTP_PASSWORD").ok();
+        let file = std::env::var("MCODE_HTTP_PASSWORD_FILE").ok();
+        Self::load_with(
+            bind_addr,
+            username.as_deref(),
+            pw.as_deref(),
+            file.as_deref(),
+        )
+    }
+
+    fn load_with(
+        bind_addr: SocketAddr,
+        username: Option<&str>,
+        pw: Option<&str>,
+        file: Option<&str>,
+    ) -> Result<Self, String> {
+        let username = username
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_USERNAME.to_string());
-        let password = resolve_password()?;
+        let password = resolve_password(pw, file)?;
         if password.is_none() && !bind_addr.ip().is_loopback() {
             return Err(format!(
                 "MCODE_HTTP_PASSWORD (or MCODE_HTTP_PASSWORD_FILE) is required when binding non-loopback address {bind_addr}"
@@ -171,8 +187,8 @@ pub fn should_send_www_authenticate(sec_fetch_mode: Option<&str>) -> bool {
     }
 }
 
-fn resolve_password() -> Result<Option<String>, String> {
-    if let Ok(pw) = std::env::var("MCODE_HTTP_PASSWORD") {
+fn resolve_password(pw: Option<&str>, file: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(pw) = pw {
         let trimmed = pw.trim();
         if !trimmed.is_empty() {
             if trimmed.len() > MAX_SECRET_LEN {
@@ -181,7 +197,7 @@ fn resolve_password() -> Result<Option<String>, String> {
             return Ok(Some(trimmed.to_string()));
         }
     }
-    if let Ok(path) = std::env::var("MCODE_HTTP_PASSWORD_FILE") {
+    if let Some(path) = file {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
             let meta = fs::symlink_metadata(Path::new(trimmed))
@@ -401,22 +417,8 @@ mod tests {
     #[test]
     fn non_loopback_bind_without_password_fails_closed() {
         let addr: SocketAddr = "0.0.0.0:4096".parse().unwrap();
-        let saved_pw = std::env::var("MCODE_HTTP_PASSWORD").ok();
-        let saved_file = std::env::var("MCODE_HTTP_PASSWORD_FILE").ok();
-        // SAFETY: unit test sequentially manipulates env vars only in this test.
-        unsafe {
-            std::env::remove_var("MCODE_HTTP_PASSWORD");
-            std::env::remove_var("MCODE_HTTP_PASSWORD_FILE");
-        }
-        let res = AuthConfig::load(addr);
-        unsafe {
-            if let Some(v) = saved_pw {
-                std::env::set_var("MCODE_HTTP_PASSWORD", v);
-            }
-            if let Some(v) = saved_file {
-                std::env::set_var("MCODE_HTTP_PASSWORD_FILE", v);
-            }
-        }
-        assert!(res.is_err());
+        assert!(AuthConfig::load_with(addr, None, None, None).is_err());
+        assert!(AuthConfig::load_with(addr, None, Some("  "), Some(" ")).is_err());
+        assert!(AuthConfig::load_with(addr, None, Some("pw"), None).is_ok());
     }
 }

@@ -584,3 +584,121 @@ Pendiente: autorización de commit; P2-A/P3 no autorizados aún.
   + push protection activos en el repo público. La subida manual de la social
   preview (Settings > Social preview) queda como único paso opcional no
   expuesto por la API de GitHub.
+
+## Checkpoint 2026-12-18 — Auditoría ponytail y cierre de gaps (main)
+
+- **Gaps cerrados**: (1) `McpManager::startup_errors` ahora es
+  `BTreeMap<String, String>` (`crates/mcode-daemon/src/mcp.rs`) en vez de
+  `Vec<String>` con formato `"<server>: <err>"`; `server_state` consulta el
+  mapa directamente y `reactor.rs` (`handle_mcp_list`) pasa `&mut` managers a
+  `mcp_status_rows`. (2) `McpClient::poll_alive` llama `child.try_wait()` y
+  `server_state`/`mcp_status_rows` refrescan el estado en cada `mcp.list`, de
+  modo que un hijo MCP muerto en reposo pasa a `failed` sin esperar a una
+  llamada de herramienta; se marca `reaped` para que `Drop` no haga `kill(-pid)`
+  sobre un pid ya recolectado. Tests nuevos: `server_state_detects_idle_dead_child_via_try_wait`
+  y ajuste de `server_state_reports_pending_and_startup_failures`/agregación.
+- **`serde_json::Value` eliminado de rutas de producción de `mcode-daemon`**:
+  `discover.rs` (catálogos de modelos) y `tools.rs` (`--describe` de plugins y
+  validación de args) ahora usan `mcode_core::json_scan::JsonCursor`. Se
+  conservó la semántica de los parsers anteriores (prioridad `key`/`data`/`models`,
+  tolerancia a campos mal tipados, fallback de modalidades) con tests nuevos
+  `parse_models_accepts_wrappers_and_ignores_mistyped_fields` y
+  `parse_plugin_describe_reads_tools_unescapes_and_caps`. `Value` solo queda en
+  `#[cfg(test)]`.
+- **Deuda de lint/SAFETY**: eliminado el tipo muerto `McdTurnCancelResult`
+  (`mcode-http/src/types.rs`); justificados los `allow(dead_code)` de structs
+  wire (campos deserializados solo para validar tipos); `ToolRun.ok` pasa a
+  `cfg_attr(not(test), allow(dead_code))`; añadidos comentarios `// SAFETY:`
+  que faltaban en `mcp.rs` (segundo `fcntl`), `auth.rs` (restauración de env en
+  test) y `main.rs` (`_exit` en hijo de test tras `fork`).
+- **Dimensiones revisadas**: memoria/unsafe (sin `unsafe` no justificado en
+  producción; el único límite conocido es `IoSlot::alloc().expect(...)` en
+  `reactor.rs`, documentado en `SECURITY.md`: fallo de `mmap` de 80 KiB aborta),
+  concurrencia (sin cambios; `try_wait` bajo `&mut` por contexto),
+  límites de confianza (sin cambios), errores (grep de
+  `unwrap/expect/panic/todo/unimplemented` en producción: todos con invariante
+  local o buffer pre-dimensionado), recursos (`Drop` de MCP corregido),
+  cripto/secretos (sin secretos nuevos; `git diff` sin credenciales),
+  supply chain (sin deps nuevas; crates con `tokio` son adaptadores separados
+  `mcode-tg-user`/`mcode-wa`, no `mcode-daemon`), shell/POSIX
+  (`shellcheck scripts/*.sh` + `bash -n` OK), rendimiento/cache (sin regresiones
+  de memoria), observabilidad (sin cambios).
+- **Gates (HEAD de trabajo)**: `cargo fmt --check`, `cargo clippy --workspace
+  --all-targets -- -D warnings`, `cargo test --workspace` (64 daemon + resto),
+  `cargo test --release -p mcode-core -- --ignored` (3 x 1M fuzzers),
+  cross-checks `no_std` (lib, `x86_64-unknown-none`, `aarch64-unknown-linux-musl`),
+  `tear-mbt` → `TEAR_MBT_PASS`, `measure_mem.sh` → `MEMORY_GATES_PASS`
+  (`active_delta_uss_kb=20`, warm real-TLS USS `1436 KiB`), `measure_shot.sh`
+  → `MEMORY_SHOT_PASS` (`shot_elf_bytes=145624`, `shot_peak_vmhwm_kb=704`).
+- **Despliegue local**: binarios musl `mcode-{daemon,cli,tg,http,acp}`
+  reconstruidos e instalados; `sv restart` OK (daemon PID 2352, http 2348,
+  tg 2347); `mcode-cli doctor` OK; `GET /api/info` 200 con auth / 401 sin auth;
+  `GET /api/session` 200; `GET /api/mcp` 200 `{"location":...,"data":[]}`.
+- **Commit/push a `main` y CI**: pendiente de ejecutar en este bloque.
+
+### Ronda reviewer (read-only) — 7 hallazgos corregidos
+
+Sin blockers, pero el reviewer rechazó el primer cierre (2 medios, 5 bajos);
+todo corregido con regresión antes de commitear:
+
+1. **[Media] `mcode-core/src/json_scan.rs`** — `next_str`/`skip_value` no
+   validaban escapes ni números estrictos (`"\q"`, `"\u12"`, surrogates
+   sueltos, `01`, `1e`) que antes rechazaba `serde_json::from_str::<Value>`.
+   `next_str` ahora valida escapes RFC 8259 (incluidos pares sustitutos),
+   UTF-8 y rechaza ceros a la izquierda; test nuevo
+   `skip_value_rejects_invalid_escapes_and_leading_zero_numbers`.
+2. **[Media] `mcode-daemon/src/mcp.rs`** — `poll_alive` reapeaba al líder sin
+   barrer el process group (nietos vivos tipo `npx`→`node`). Ahora hace un
+   peek `waitid(WNOWAIT)` (`leader_exited_nowait`) y si el líder murió,
+   `kill(-pid, SIGKILL)` al pgid antes de `try_wait()` (pid/pgid aún reservado
+   por ser zombie); test `server_state_detects_idle_dead_child_via_try_wait`
+   lanza un background loop en el script y verifica que el nieto desaparece.
+3. **[Baja] `mcp.rs`** — `poll_alive` ahora reapea aunque `dead` ya estuviera
+   marcado por EOF/error de escritura, y `Drop` salta `kill(-pid)` si `reaped`.
+4. **[Baja] `discover.rs`** — `json_str_owned` propaga `JsonError` en vez de
+   convertir escapes inválidos en `String::new()`; catálogo con `"\q"` ahora
+   devuelve `None` en vez de crear un modelo con id vacío (test en
+   `parse_models_accepts_wrappers_and_ignores_mistyped_fields`).
+5. **[Baja] `discover.rs`** — overflow de `context_window`/`max_output` sobre
+   `u32` conserva la precedencia antigua: marca `*_overflow` y no cae a
+   `context`/`maxOutput`; test incluido.
+6. **[Baja] `tools.rs`** — `parse_plugin_describe` exige `name` string por
+   entrada y valida todas las entradas (no trunca antes de validar); test
+   cubre falta de `name` y `01` en `parameters`.
+7. **[Baja] `mcode-http/src/auth.rs`** — comentarios `SAFETY` del test de
+   password corregidos para no afirmar serialización inexistente (es el único
+   test que muta/lee esas variables y restaura antes de terminar).
+
+**Gates finales (re-ejecutados tras los fixes)**: `cargo fmt --check`;
+`cargo clippy --workspace --all-targets -- -D warnings`;
+`cargo test --workspace` (65 daemon, 34 core, resto OK);
+`cargo test --release -p mcode-core -- --ignored` (3 fuzzers 1M);
+cross-checks `no_std` lib/`x86_64-unknown-none`/`aarch64-unknown-linux-musl`;
+`tear-mbt` → `TEAR_MBT_PASS`; `shellcheck` + `bash -n` → `SHELL_OK`;
+`measure_mem.sh` → `MEMORY_GATES_PASS` (warm real-TLS USS `1436 KiB`,
+`active_delta_uss_kb=20`); `measure_shot.sh` → `MEMORY_SHOT_PASS`
+(`shot_peak_rss_kb=704`). Binarios musl reconstruidos e instalados; servicios
+reiniciados (daemon 20460, http 20462, tg 20459); `mcode-cli doctor` OK;
+`GET /api/info` 200 auth / 401 sin auth, `/api/session` 200, `/api/mcp` 200.
+
+### Segunda ronda reviewer — 2 bajos restantes corregidos
+
+- **`discover.rs`**: helper `pickup_u32(primary, overflow, fallback)` centraliza la
+  precedencia original de `u32_field`: la primera clave numérica gana aunque
+  desborde `u32` (no se prueba la siguiente), `max_output` ya no comparte flag
+  con `maxOutput` y duplicados usan la última aparición (semántica de mapa
+  `serde_json::Value`). Tests nuevos: `max_output=100` + `maxOutput=5e9` → `100`;
+  duplicado overflow→válido → válido; `max_output` no numérico cae a `maxOutput`.
+- **`mcode-http/src/auth.rs`**: `AuthConfig::load` lee las variables y delega en
+  `load_with(bind, username, pw, file)`; `resolve_password` recibe `Option<&str>`
+  y el test `non_loopback_bind_without_password_fails_closed` ya no muta el
+  entorno del proceso (sin `unsafe` ni carreras con `env::temp_dir()` en paralelo).
+
+**Gates tras ronda 2**: fmt/clippy/workspace tests/ignored 1M fuzzers/cross-checks
+`no_std`/tear-mbt/SHELL_OK OK; `measure_mem.sh` → `MEMORY_GATES_PASS`
+(warm real-TLS USS `1432 KiB`, `active_delta_uss_kb=20`); `measure_shot.sh` →
+`MEMORY_SHOT_PASS`. Binarios musl reinstalados y servicios reiniciados
+(daemon 24079, http 24081, tg 24080); `doctor` OK; `/api/info` 200 auth / 401 sin
+auth, `/api/session` 200, `/api/mcp` 200.
+
+- **Reviewer read-only final**: APROBADO (sin bugs nuevos en el diff; equivalencia de `pickup_u32`/`load_with` verificada).

@@ -1789,9 +1789,13 @@ impl DaemonReactor {
     fn handle_mcp_list(&mut self, req_id: u64, out: &mut [u8]) -> Result<usize> {
         self.ensure_runtime_cfg()?;
         let names: Vec<String> = self.runtime_cfg.mcp_servers.keys().cloned().collect();
-        let guards: Vec<_> = self.tool_ctxs.iter().map(|ctx| ctx.mcp.borrow()).collect();
-        let managers: Vec<&McpManager> = guards.iter().map(|m| &**m).collect();
-        let rows = mcp_status_rows(&names, &managers);
+        let mut guards: Vec<_> = self
+            .tool_ctxs
+            .iter()
+            .map(|ctx| ctx.mcp.borrow_mut())
+            .collect();
+        let mut managers: Vec<&mut McpManager> = guards.iter_mut().map(|m| &mut **m).collect();
+        let rows = mcp_status_rows(&names, &mut managers);
         let views: Vec<McpServerStatus<'_>> = rows
             .iter()
             .map(|(name, status, err)| McpServerStatus {

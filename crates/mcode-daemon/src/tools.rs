@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use mcode_core::INLINE_LIMIT;
+use mcode_core::json_scan::{JsonCursor, JsonError, JsonStr};
 use serde::Deserialize;
 
 use crate::error::Result;
@@ -235,7 +236,7 @@ pub fn subject(tool: &str, args: &[u8]) -> String {
 }
 
 pub struct ToolRun {
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ok: bool,
     pub text: String,
 }
@@ -588,7 +589,7 @@ fn run_plugin_tool(env: &ToolEnv, name: &str, args: &[u8], pt: &PluginTool) -> R
     let tool_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
     let args_json = serde_json::to_string::<str>(&args_text).unwrap_or_else(|_| "\"\"".into());
     let payload = format!("{{\"tool\":{tool_json},\"arguments\":{}}}", {
-        if serde_json::from_str::<serde_json::Value>(&args_text).is_ok() {
+        if is_valid_json(&args_text) {
             args_text.to_string()
         } else {
             args_json
@@ -692,6 +693,67 @@ pub fn dispatch(env: &ToolEnv, name: &str, args: &[u8]) -> ToolRun {
     }
 }
 
+fn is_valid_json(text: &str) -> bool {
+    let mut c = JsonCursor::new(text.as_bytes());
+    c.skip_value().is_ok() && c.expect_eof().is_ok()
+}
+
+fn json_str_owned(s: JsonStr<'_>) -> core::result::Result<String, JsonError> {
+    if let Some(v) = s.as_unescaped_str() {
+        return Ok(v.to_string());
+    }
+    let mut buf = vec![0u8; s.raw.len() + 16];
+    match s.unescape_into(&mut buf) {
+        Ok(v) => Ok(v.to_string()),
+        Err(JsonError::BufferFull) => {
+            let mut big = vec![0u8; s.raw.len() * 2 + 64];
+            Ok(s.unescape_into(&mut big)?.to_string())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Parses `--describe` output into `(name, description, raw parameters)`.
+fn parse_plugin_describe(text: &[u8]) -> Option<Vec<(String, String, Option<String>)>> {
+    let mut c = JsonCursor::new(text);
+    let mut tools = Vec::new();
+    c.for_each_object_field(|key, cur| {
+        if key != "tools" {
+            return cur.skip_value();
+        }
+        cur.for_each_array_elem(|_, tcur| {
+            let mut name: Option<String> = None;
+            let mut description = String::new();
+            let mut parameters = None;
+            tcur.for_each_object_field(|tk, fcur| {
+                match tk {
+                    "name" => name = Some(json_str_owned(fcur.next_str()?)?),
+                    "description" => description = json_str_owned(fcur.next_str()?)?,
+                    "parameters" => {
+                        let raw = fcur.capture_raw_value()?;
+                        if raw != b"null" {
+                            parameters = Some(
+                                std::str::from_utf8(raw)
+                                    .map_err(|_| JsonError::InvalidUtf8)?
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    _ => fcur.skip_value()?,
+                }
+                Ok(())
+            })?;
+            let name = name.ok_or(JsonError::Syntax)?;
+            tools.push((name, description, parameters));
+            Ok(())
+        })
+    })
+    .ok()?;
+    c.expect_eof().ok()?;
+    tools.truncate(16);
+    Some(tools)
+}
+
 /// Runs global-only `pre_tool` hooks; exit code 2 blocks the tool call.
 pub fn pre_tool_blocked(
     env: &ToolEnv,
@@ -705,7 +767,7 @@ pub fn pre_tool_blocked(
         }
         let tool_json = serde_json::to_string(tool).unwrap_or_else(|_| "\"\"".into());
         let args_text = String::from_utf8_lossy(args);
-        let args_json = if serde_json::from_str::<serde_json::Value>(&args_text).is_ok() {
+        let args_json = if is_valid_json(&args_text) {
             args_text.to_string()
         } else {
             serde_json::to_string::<str>(&args_text).unwrap_or_else(|_| "\"\"".into())
@@ -775,38 +837,23 @@ pub fn discover_plugins(_session_dir: &Path, specs: &[PluginSpec]) -> (Vec<Plugi
             skipped += 1;
             continue;
         };
-        #[derive(Deserialize)]
-        struct Describe {
-            #[serde(default)]
-            tools: Vec<DescTool>,
-        }
-        #[derive(Deserialize)]
-        struct DescTool {
-            name: String,
-            #[serde(default)]
-            description: String,
-            #[serde(default)]
-            parameters: Option<serde_json::Value>,
-        }
-        let Ok(desc) = serde_json::from_slice::<Describe>(&text) else {
+        let Some(desc_tools) = parse_plugin_describe(&text) else {
             skipped += 1;
             continue;
         };
         let before = out.len();
-        for t in desc.tools.into_iter().take(16) {
-            if !valid_tool_name(&t.name)
-                || BUILTIN_TOOLS.contains(&t.name.as_str())
-                || out.iter().any(|p| p.name == t.name)
+        for (t_name, t_description, t_parameters) in desc_tools {
+            if !valid_tool_name(&t_name)
+                || BUILTIN_TOOLS.contains(&t_name.as_str())
+                || out.iter().any(|p| p.name == t_name)
             {
                 continue;
             }
-            let parameters = t
-                .parameters
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| r#"{"type":"object","properties":{}}"#.into());
+            let parameters =
+                t_parameters.unwrap_or_else(|| r#"{"type":"object","properties":{}}"#.into());
             out.push(PluginTool {
-                name: t.name,
-                description: t.description,
+                name: t_name,
+                description: t_description,
                 parameters,
                 command: spec.command.clone(),
                 args: spec.args.clone(),
@@ -829,7 +876,7 @@ pub fn tools_json_for(ext: &Ext) -> Vec<u8> {
     let mut append = |name: &str, description: &str, parameters: &str| {
         let n = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
         let d = serde_json::to_string(description).unwrap_or_else(|_| "\"\"".into());
-        let p = if serde_json::from_str::<serde_json::Value>(parameters).is_ok() {
+        let p = if is_valid_json(parameters) {
             parameters.to_string()
         } else {
             r#"{"type":"object","properties":{}}"#.to_string()
@@ -877,6 +924,41 @@ mod tests {
             .collect();
         assert_eq!(names, BUILTIN_TOOLS);
         assert_eq!(tools_json_for(&Ext::default()), TOOLS_JSON);
+    }
+
+    #[test]
+    fn parse_plugin_describe_reads_tools_unescapes_and_caps() {
+        let out = parse_plugin_describe(
+            br#"{"tools":[{"name":"a","description":"d","parameters":{"type":"object"}},{"name":"b"}]}"#,
+        )
+        .expect("valid describe");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, "a");
+        assert_eq!(out[0].2.as_deref(), Some("{\"type\":\"object\"}"));
+        assert_eq!(out[1].0, "b");
+        assert!(out[1].2.is_none());
+
+        let escaped =
+            parse_plugin_describe(br#"{"tools":[{"name":"x","description":"line\n\u00e9"}]}"#)
+                .expect("escaped describe");
+        assert_eq!(escaped[0].1, "line\né");
+
+        let mut many = String::from("{\"tools\":[");
+        for i in 0..20 {
+            if i > 0 {
+                many.push(',');
+            }
+            many.push_str(&format!("{{\"name\":\"t{i}\"}}"));
+        }
+        many.push_str("]}");
+        assert_eq!(parse_plugin_describe(many.as_bytes()).unwrap().len(), 16);
+
+        assert!(parse_plugin_describe(b"not json").is_none());
+        assert!(parse_plugin_describe(br#"{"tools":[}"#).is_none());
+        assert!(parse_plugin_describe(br#"{"tools":[{"description":"no name"}]}"#).is_none());
+        assert!(
+            parse_plugin_describe(br#"{"tools":[{"name":"a","parameters":{"x":01}}]}"#).is_none()
+        );
     }
 
     #[test]

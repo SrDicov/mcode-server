@@ -113,6 +113,11 @@ This document states the trust boundaries and fail-closed guarantees of `mcode-d
   `--state-dir` values over the same workdir do not share locks, and a same-UID process that bypasses
   `fs_safe` and writes the file directly does not take the lock. Zero-byte lock files live under
   `<state_dir>/locks/` (`0700`) and accumulate per distinct edited path (not garbage-collected).
+- **Scratch `IoSlot` allocation:** the reactor's scratch `IoSlot` (`80 KiB` anonymous `mmap`,
+  `crates/mcode-daemon/src/memory.rs`) is allocated on demand when none is pooled; if `mmap` fails
+  (address-space/VM exhaustion) the daemon aborts rather than replying with a typed error. Under
+  memory exhaustion other allocations fail too; accepted as a process-level failure, not a trust
+  boundary.
 - **Remote HTTP TLS:** `mcode-http` speaks plain HTTP only; remote exposure requires Tailscale, an SSH
   tunnel, or a local TLS-terminating reverse proxy in front of `127.0.0.1:4096`. See `docs/opencode-compat.md`.
 - **Unauthorized Telegram callbacks:** `callback_query` from a user outside `TELEGRAM_ALLOWED_USERS` is

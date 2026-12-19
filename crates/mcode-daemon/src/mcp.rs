@@ -77,6 +77,7 @@ pub struct McpClient {
     read_buf: Vec<u8>,
     next_id: u64,
     pub dead: bool,
+    reaped: bool,
 }
 
 impl McpClient {
@@ -119,7 +120,78 @@ impl McpClient {
             read_buf: Vec::new(),
             next_id: 1,
             dead: false,
+            reaped: false,
         })
+    }
+
+    /// Peeks whether the leader exited without reaping it (`WNOWAIT`), so its
+    /// pid/pgid stays reserved while we sweep the process group.
+    fn leader_exited_nowait(&self) -> io::Result<bool> {
+        let pid = self.child.id() as libc::pid_t;
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        loop {
+            // SAFETY: `info` is writable storage for `siginfo_t`; `WNOWAIT` leaves the
+            // child waitable for `try_wait`; `pid` belongs to `self.child`.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        // SAFETY: `waitid` returned 0; zero-initialized storage is a valid
+        // `siginfo_t`, and `si_pid()` reads the pid field (0 if nothing exited).
+        let exited_pid = unsafe { info.assume_init().si_pid() };
+        Ok(exited_pid == pid)
+    }
+
+    fn poll_alive(&mut self) -> std::result::Result<(), String> {
+        if !self.reaped {
+            match self.leader_exited_nowait() {
+                Ok(true) => {
+                    let pid = self.child.id() as libc::pid_t;
+                    if pid > 0 {
+                        // SAFETY: the leader is a zombie (not reaped), so its pid/pgid
+                        // cannot be recycled; SIGKILL sweeps remaining process-group members.
+                        unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    }
+                    match self.child.try_wait() {
+                        Ok(Some(status)) => {
+                            self.dead = true;
+                            self.reaped = true;
+                            return Err(format!("MCP server exited ({status})"));
+                        }
+                        Ok(None) => {
+                            self.dead = true;
+                            return Err("MCP server exited".into());
+                        }
+                        Err(e) => {
+                            self.dead = true;
+                            return Err(format!("MCP server status check failed: {e}"));
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.dead = true;
+                    return Err(format!("MCP server status check failed: {e}"));
+                }
+            }
+        }
+        if self.dead {
+            return Err("MCP server connection closed".into());
+        }
+        Ok(())
     }
 
     fn send_line(&mut self, json_line: &[u8]) -> Result<()> {
@@ -265,12 +337,7 @@ impl McpClient {
 
     /// Calls `tools/call` forwarding `args_json` directly without intermediate `Value` tree.
     pub fn call(&mut self, raw_tool_name: &str, args_json: &str) -> Result<String> {
-        if self.dead {
-            return Err(Error::Protocol(format!(
-                "mcp server {:?} is unavailable",
-                self.server_name
-            )));
-        }
+        self.poll_alive().map_err(Error::Protocol)?;
         let call_id = self.next_id;
         self.next_id += 1;
         let normalized_args = validate_args_object_or_empty(args_json)?;
@@ -296,9 +363,13 @@ impl McpClient {
 impl Drop for McpClient {
     fn drop(&mut self) {
         self.stdin.take();
+        if self.reaped {
+            return;
+        }
         let pid = self.child.id() as libc::pid_t;
         if pid > 0 {
-            // SAFETY: child initialized its own pgid via `confine_child_in_pre_exec`.
+            // SAFETY: child created its own pgid via `confine_child_in_pre_exec` and
+            // has not been reaped, so the pid/pgid cannot have been recycled.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
         let _ = wait_with_timeout(&mut self.child, Duration::from_millis(50), || true);
@@ -310,7 +381,7 @@ impl Drop for McpClient {
 #[must_use]
 pub fn mcp_status_rows(
     names: &[String],
-    managers: &[&McpManager],
+    managers: &mut [&mut McpManager],
 ) -> Vec<(String, &'static str, Option<String>)> {
     let mut rows = Vec::with_capacity(names.len());
     for (idx, name) in names.iter().enumerate() {
@@ -326,7 +397,7 @@ pub fn mcp_status_rows(
         }
         let mut connected = false;
         let mut failed: Option<String> = None;
-        for mgr in managers {
+        for mgr in managers.iter_mut() {
             match mgr.server_state(name) {
                 ServerState::Connected => {
                     connected = true;
@@ -365,7 +436,7 @@ pub enum ServerState {
 pub struct McpManager {
     clients: Vec<McpClient>,
     pub tools: Vec<McpToolMeta>,
-    pub startup_errors: Vec<String>,
+    pub startup_errors: BTreeMap<String, String>,
 }
 
 impl McpManager {
@@ -397,11 +468,13 @@ impl McpManager {
                         mgr.clients.push(client);
                     }
                     Err(e) => {
-                        mgr.startup_errors.push(format!("{server_name}: {e}"));
+                        mgr.startup_errors
+                            .insert(server_name.clone(), e.to_string());
                     }
                 },
                 Err(e) => {
-                    mgr.startup_errors.push(format!("{server_name}: {e}"));
+                    mgr.startup_errors
+                        .insert(server_name.clone(), e.to_string());
                 }
             }
         }
@@ -410,23 +483,31 @@ impl McpManager {
 
     /// Runtime status of one configured server name in this tool context.
     #[must_use]
-    pub fn server_state(&self, server_name: &str) -> ServerState {
-        if self.clients.iter().any(|c| c.server_name == server_name) {
-            return if self
-                .clients
-                .iter()
-                .any(|c| c.server_name == server_name && !c.dead)
-            {
-                ServerState::Connected
-            } else {
-                ServerState::Failed("MCP server connection closed".into())
-            };
+    pub fn server_state(&mut self, server_name: &str) -> ServerState {
+        let mut failure: Option<String> = None;
+        let mut seen = false;
+        for client in self.clients.iter_mut() {
+            if client.server_name != server_name {
+                continue;
+            }
+            seen = true;
+            match client.poll_alive() {
+                Ok(()) => return ServerState::Connected,
+                Err(e) => {
+                    if failure.is_none() {
+                        failure = Some(e);
+                    }
+                }
+            }
         }
-        let prefix = format!("{server_name}: ");
+        if seen {
+            return ServerState::Failed(
+                failure.unwrap_or_else(|| "MCP server connection closed".into()),
+            );
+        }
         self.startup_errors
-            .iter()
-            .find_map(|e| e.strip_prefix(&prefix))
-            .map_or(ServerState::Pending, |e| ServerState::Failed(e.to_string()))
+            .get(server_name)
+            .map_or(ServerState::Pending, |e| ServerState::Failed(e.clone()))
     }
 
     #[must_use]
@@ -545,6 +626,7 @@ fn set_nonblocking(fd: libc::c_int) -> Result<()> {
     if flags < 0 {
         return Err(io::Error::last_os_error().into());
     }
+    // SAFETY: same owned fd, flags obtained from `F_GETFL` above.
     if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error().into());
     }
@@ -785,11 +867,14 @@ done
 
         // Aggregation: a live context wins over a failed one; extra configs cap at MAX_SERVERS.
         let mut broken = McpManager::default();
-        broken.startup_errors.push("demo: boom".into());
-        broken.startup_errors.push("solo: down".into());
+        broken.startup_errors.insert("demo".into(), "boom".into());
+        broken.startup_errors.insert("solo".into(), "down".into());
         let mut names: Vec<String> = vec!["demo".into(), "solo".into(), "idle".into()];
         names.extend((0..MAX_SERVERS + 1).map(|i| format!("extra{i}")));
-        let rows = mcp_status_rows(&names, &[&mgr, &broken]);
+        let rows = {
+            let mut managers = [&mut mgr, &mut broken];
+            mcp_status_rows(&names, &mut managers)
+        };
         assert_eq!(rows[0].1, "connected");
         assert!(rows[0].2.is_none());
         assert_eq!(rows[1].1, "failed");
@@ -821,11 +906,117 @@ done
     fn server_state_reports_pending_and_startup_failures() {
         let mut mgr = McpManager::default();
         assert_eq!(mgr.server_state("docs"), ServerState::Pending);
-        mgr.startup_errors.push("docs: spawn failed".into());
+        mgr.startup_errors
+            .insert("docs".into(), "spawn failed".into());
         assert_eq!(
             mgr.server_state("docs"),
             ServerState::Failed("spawn failed".into())
         );
         assert_eq!(mgr.server_state("other"), ServerState::Pending);
+    }
+
+    #[test]
+    fn server_state_detects_idle_dead_child_via_try_wait() {
+        let base = std::env::temp_dir().join(format!("mcode_mcp_idle_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let script = base.join("idle_mcp.sh");
+        let grandchild_pid = base.join("grandchild.pid");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+(while :; do :; done) &
+echo $! > "$PID_FILE"
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"idle","version":"1"}}}\n'
+      ;;
+    *'"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        let mut perm = fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&script, perm).unwrap();
+
+        let mut servers = BTreeMap::new();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PID_FILE".into(),
+            grandchild_pid.to_string_lossy().into_owned(),
+        );
+        servers.insert(
+            "idle".into(),
+            McpServerSpec {
+                command: script.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                env,
+            },
+        );
+        let sb = SandboxPlan::prepare(&base, false).unwrap();
+        let mut mgr = McpManager::start_all(&servers, &base, &sb);
+        assert!(
+            mgr.startup_errors.is_empty(),
+            "errors={:?}",
+            mgr.startup_errors
+        );
+        assert_eq!(mgr.server_state("idle"), ServerState::Connected);
+
+        let pid = mgr.clients[0].child.id() as libc::pid_t;
+        let mut grandpid: libc::pid_t = 0;
+        for _ in 0..100 {
+            if let Ok(s) = fs::read_to_string(&grandchild_pid)
+                && let Ok(p) = s.trim().parse::<libc::pid_t>()
+            {
+                grandpid = p;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(grandpid > 0 && grandpid != pid, "grandchild={grandpid}");
+        // SAFETY: `pid` is the live confined child owned by the manager in this test.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+
+        let mut state = ServerState::Connected;
+        for _ in 0..100 {
+            state = mgr.server_state("idle");
+            if !matches!(state, ServerState::Connected) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        match &state {
+            ServerState::Failed(e) if e.contains("MCP server exited") => {}
+            other => panic!("expected exited failure, got {other:?}"),
+        }
+        assert!(matches!(mgr.server_state("idle"), ServerState::Failed(_)));
+
+        // The leader was reaped by try_wait; the process-group sweep must have
+        // killed its grandchild as well.
+        let mut grand_alive = true;
+        for _ in 0..100 {
+            // SAFETY: signal 0 probes liveness of the pid the script spawned.
+            if unsafe { libc::kill(grandpid, 0) } < 0 {
+                grand_alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if grand_alive {
+            // SAFETY: test cleanup for a stray grandchild pid.
+            unsafe { libc::kill(grandpid, libc::SIGKILL) };
+        }
+        assert!(
+            !grand_alive,
+            "grandchild {grandpid} survived dead MCP leader"
+        );
+
+        drop(mgr);
+        let _ = fs::remove_dir_all(&base);
     }
 }

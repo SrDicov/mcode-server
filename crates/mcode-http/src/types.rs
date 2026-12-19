@@ -135,6 +135,7 @@ pub struct McdSessionListResult {
 }
 
 #[derive(Deserialize)]
+// Wire shape: `queued`/`queue_pos` are deserialized only to validate payload types.
 #[allow(dead_code)]
 pub struct McdTurnAcceptedResult {
     pub session_id: u64,
@@ -146,13 +147,7 @@ pub struct McdTurnAcceptedResult {
 }
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
-pub struct McdTurnCancelResult {
-    #[serde(default)]
-    pub cancelled: bool,
-}
-
-#[derive(Deserialize)]
+// Wire shape: `forked_messages` is deserialized only to validate payload types.
 #[allow(dead_code)]
 pub struct McdSessionForkResult {
     pub session_id: u64,
@@ -168,6 +163,7 @@ pub struct McdQueueItem {
 }
 
 #[derive(Deserialize)]
+// Wire shape: `session_id` is deserialized only to validate payload types.
 #[allow(dead_code)]
 pub struct McdQueueListResult {
     pub session_id: u64,
@@ -189,6 +185,7 @@ pub struct McdMcpListResult {
 }
 
 #[derive(Deserialize)]
+// Wire shape: fields are deserialized only to validate the result object.
 #[allow(dead_code)]
 pub struct McdSessionActionResult {
     #[serde(default)]
@@ -326,6 +323,7 @@ pub struct CreateSessionReq {
 }
 
 #[derive(Default, Deserialize)]
+// Wire shape: fields besides `title` are deserialized only to validate types.
 #[allow(dead_code)]
 pub struct PatchSessionReq {
     #[serde(default)]

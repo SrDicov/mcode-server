@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use attach::{MAX_FILES_PER_PROMPT, UploadFile, encode_base64, parse_file_input};
-use auth::{AuthConfig, base64_url_encode, should_send_www_authenticate};
+use auth::{AuthConfig, base64_url_encode, sha256, should_send_www_authenticate};
 use daemon::{DaemonEvent, DaemonPool, DaemonResponse, create_sealed_memfd};
 use sse::{EncodedEvent, SseFormat, SseTranslator, now_ms};
 use types::{
@@ -44,7 +44,7 @@ use types::{
 use wal_read::{WalCache, WalMessage, WalRole};
 
 const DEFAULT_BIND: &str = "127.0.0.1:4096";
-const OPENCODE_COMPAT_VERSION: &str = "2.5.1";
+const OPENCODE_COMPAT_VERSION: &str = "2.6.4";
 const MAX_HTTP_HEAD: usize = 16 * 1024;
 const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
 const MAX_TCP_CLIENTS: usize = 64;
@@ -54,6 +54,8 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 60;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TITLE_BYTES: usize = 4096;
+const ETAG_MAX_BYTES: usize = 2 * 1024 * 1024;
+const ETAG_VARY: &str = "Accept-Encoding, Authorization, X-OpenCode-Directory";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -1210,10 +1212,17 @@ struct HttpServer {
     sid_to_name: HashMap<u64, String>,
     cached_default_model: String,
     start_instant: Instant,
+    start_wall_ms: u64,
     rate_limiter: RateLimiter,
     pairing_codes: HashMap<String, Instant>,
     wait_requests: Vec<WaitRequest>,
     revert_stage: HashMap<String, String>,
+    etag_ctx: HashMap<u64, EtagCtx>,
+}
+
+struct EtagCtx {
+    path: String,
+    if_none_match: Option<String>,
 }
 
 struct WaitRequest {
@@ -1245,10 +1254,12 @@ impl HttpServer {
             sid_to_name: HashMap::new(),
             cached_default_model: "deepseek-chat".into(),
             start_instant: Instant::now(),
+            start_wall_ms: now_ms(),
             rate_limiter,
             pairing_codes: HashMap::new(),
             wait_requests: Vec::new(),
             revert_stage: HashMap::new(),
+            etag_ctx: HashMap::new(),
         }
     }
 
@@ -1614,6 +1625,17 @@ impl HttpServer {
             return;
         }
 
+        self.etag_ctx.remove(&client_id);
+        if m == "GET" && is_etag_path(p) {
+            self.etag_ctx.insert(
+                client_id,
+                EtagCtx {
+                    path: p.to_string(),
+                    if_none_match: req.headers.get("if-none-match").cloned(),
+                },
+            );
+        }
+
         // Route matching: v1 & v2
         match (m, p) {
             ("POST", "/api/pair") => self.handle_pair_issue(client_id, ka),
@@ -1710,7 +1732,7 @@ impl HttpServer {
                 self.send_raw_http(client_id, &raw, ka);
             }
             ("GET", "/api/project") => {
-                let now = now_ms();
+                let now = self.start_wall_ms;
                 let list = [V2ProjectInfo {
                     id: PROJECT_ID,
                     canonical: &self.cfg.workdir,
@@ -1722,8 +1744,8 @@ impl HttpServer {
                     },
                     sandboxes: &[],
                 }];
-                let raw = encode_json_http(200, &list, ka);
-                self.send_raw_http(client_id, &raw, ka);
+                let raw = json_bytes(&list);
+                self.send_json_bytes(client_id, 200, &raw, ka);
             }
             ("GET", "/path") => {
                 let sdir = self.cfg.sessions_dir.to_string_lossy().into_owned();
@@ -1745,8 +1767,8 @@ impl HttpServer {
                         canonical: &self.cfg.workdir,
                     },
                 };
-                let raw = encode_json_http(200, &loc, ka);
-                self.send_raw_http(client_id, &raw, ka);
+                let raw = json_bytes(&loc);
+                self.send_json_bytes(client_id, 200, &raw, ka);
             }
             ("POST", "/api/location/reload") => self.send_no_content(client_id, ka),
             ("GET", "/api/config") => {
@@ -2569,6 +2591,33 @@ impl HttpServer {
                     },
                 );
             }
+            ("GET", [_, "form"]) if ver == ApiVer::V2 => {
+                if !self.cfg.sessions_dir.join(&name).is_dir() {
+                    self.send_client_error(client_id, ka, 404, "Session not found");
+                    return;
+                }
+                #[derive(Serialize)]
+                struct V2FormListResp {
+                    data: [(); 0],
+                }
+                self.send_json(client_id, 200, &V2FormListResp { data: [] }, ka);
+            }
+            ("POST", [_, "view"]) if ver == ApiVer::V2 => {
+                if !self.cfg.sessions_dir.join(&name).is_dir() {
+                    self.send_client_error(client_id, ka, 404, "Session not found");
+                    return;
+                }
+                #[derive(serde::Deserialize)]
+                struct ViewReq {
+                    idle: f64,
+                }
+                let Ok(req) = serde_json::from_slice::<ViewReq>(body) else {
+                    self.send_client_error(client_id, ka, 400, "Invalid view JSON");
+                    return;
+                };
+                let _ = req.idle;
+                self.send_no_content(client_id, ka);
+            }
             (_, [_, "form", ..]) | (_, [_, "context", ..]) | ("GET", [_, "log"]) => {
                 self.send_unsupported(client_id, ka, "this session surface");
             }
@@ -2826,6 +2875,9 @@ impl HttpServer {
                     &EmptyJson {},
                     PendingOpKind::PermissionsGet { ver, name },
                 );
+            }
+            ("GET", [_, "permission", _]) => {
+                self.send_unsupported(client_id, ka, "single permission lookup");
             }
             ("POST", [_, "permissions", pid_str]) => {
                 self.handle_permission_reply_req(client_id, ka, ApiVer::V1, name, pid_str, body);
@@ -3388,17 +3440,13 @@ impl HttpServer {
                         #[serde(skip_serializing_if = "Option::is_none")]
                         data: Option<V2ModelInfo<'a>>,
                     }
-                    let bytes = encode_json_http(
-                        200,
-                        &DefResp {
-                            location: LocationPublicRef {
-                                directory: &self.cfg.workdir,
-                            },
-                            data: info,
+                    let bytes = json_bytes(&DefResp {
+                        location: LocationPublicRef {
+                            directory: &self.cfg.workdir,
                         },
-                        ka,
-                    );
-                    self.send_raw_http(cid, &bytes, ka);
+                        data: info,
+                    });
+                    self.send_json_bytes(cid, 200, &bytes, ka);
                     return;
                 }
                 if models_only {
@@ -3409,17 +3457,13 @@ impl HttpServer {
                         location: LocationPublicRef<'a>,
                         data: Vec<V2ModelInfo<'a>>,
                     }
-                    let bytes = encode_json_http(
-                        200,
-                        &ModsResp {
-                            location: LocationPublicRef {
-                                directory: &self.cfg.workdir,
-                            },
-                            data: models,
+                    let bytes = json_bytes(&ModsResp {
+                        location: LocationPublicRef {
+                            directory: &self.cfg.workdir,
                         },
-                        ka,
-                    );
-                    self.send_raw_http(cid, &bytes, ka);
+                        data: models,
+                    });
+                    self.send_json_bytes(cid, 200, &bytes, ka);
                     return;
                 }
                 let mut model_map: HashMap<&str, V2ModelInfo<'_>> = HashMap::new();
@@ -3444,16 +3488,12 @@ impl HttpServer {
                             activation: prov.activation,
                             models: model_map,
                         };
-                        let bytes = encode_json_http(
-                            200,
-                            &V1ProvidersResp {
-                                all: vec![v1_prov],
-                                default: def,
-                                connected: [DEFAULT_PROVIDER_ID],
-                            },
-                            ka,
-                        );
-                        self.send_raw_http(cid, &bytes, ka);
+                        let bytes = json_bytes(&V1ProvidersResp {
+                            all: vec![v1_prov],
+                            default: def,
+                            connected: [DEFAULT_PROVIDER_ID],
+                        });
+                        self.send_json_bytes(cid, 200, &bytes, ka);
                     }
                     ApiVer::V2 => {
                         if let Some(pid) = filter_id {
@@ -3466,34 +3506,26 @@ impl HttpServer {
                                 location: LocationPublicRef<'a>,
                                 data: V2ProviderInfo<'a>,
                             }
-                            let bytes = encode_json_http(
-                                200,
-                                &OneProv {
-                                    location: LocationPublicRef {
-                                        directory: &self.cfg.workdir,
-                                    },
-                                    data: prov,
+                            let bytes = json_bytes(&OneProv {
+                                location: LocationPublicRef {
+                                    directory: &self.cfg.workdir,
                                 },
-                                ka,
-                            );
-                            self.send_raw_http(cid, &bytes, ka);
+                                data: prov,
+                            });
+                            self.send_json_bytes(cid, 200, &bytes, ka);
                         } else {
                             #[derive(Serialize)]
                             struct ListProv<'a> {
                                 location: LocationPublicRef<'a>,
                                 data: Vec<V2ProviderInfo<'a>>,
                             }
-                            let bytes = encode_json_http(
-                                200,
-                                &ListProv {
-                                    location: LocationPublicRef {
-                                        directory: &self.cfg.workdir,
-                                    },
-                                    data: vec![prov],
+                            let bytes = json_bytes(&ListProv {
+                                location: LocationPublicRef {
+                                    directory: &self.cfg.workdir,
                                 },
-                                ka,
-                            );
-                            self.send_raw_http(cid, &bytes, ka);
+                                data: vec![prov],
+                            });
+                            self.send_json_bytes(cid, 200, &bytes, ka);
                         }
                     }
                 }
@@ -4304,25 +4336,17 @@ impl HttpServer {
             directory: &self.cfg.workdir,
         };
         let raw = if one {
-            encode_json_http(
-                200,
-                &AgentOneResp {
-                    location,
-                    data: agent,
-                },
-                ka,
-            )
+            json_bytes(&AgentOneResp {
+                location,
+                data: agent,
+            })
         } else {
-            encode_json_http(
-                200,
-                &AgentListResp {
-                    location,
-                    data: [agent],
-                },
-                ka,
-            )
+            json_bytes(&AgentListResp {
+                location,
+                data: [agent],
+            })
         };
-        self.send_raw_http(client_id, &raw, ka);
+        self.send_json_bytes(client_id, 200, &raw, ka);
     }
 
     fn reply_session_info(
@@ -4399,13 +4423,46 @@ impl HttpServer {
         }
     }
 
-    fn send_json<T: Serialize>(&mut self, client_id: u64, status: u16, body: &T, keep_alive: bool) {
-        let json = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-        let resp = build_http_response(status, "application/json", &json, keep_alive);
+    fn send_json_bytes(&mut self, client_id: u64, status: u16, json: &[u8], keep_alive: bool) {
+        let ctx = self.etag_ctx.remove(&client_id);
+        if status == 200
+            && json.len() <= ETAG_MAX_BYTES
+            && let Some(ctx) = ctx.filter(|c| is_etag_path(&c.path))
+        {
+            let etag = format!("W/\"{}\"", base64_url_encode(&sha256(json)));
+            if ctx
+                .if_none_match
+                .as_deref()
+                .is_some_and(|h| if_none_match_matches(h, &etag))
+            {
+                let conn = if keep_alive { "keep-alive" } else { "close" };
+                let resp = format!(
+                    "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: no-cache\r\nVary: {ETAG_VARY}\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn}\r\n\r\n"
+                );
+                self.send_raw_http(client_id, resp.as_bytes(), keep_alive);
+                return;
+            }
+            let resp = build_http_response_with_etag(
+                status,
+                "application/json",
+                json,
+                Some(&etag),
+                keep_alive,
+            );
+            self.send_raw_http(client_id, &resp, keep_alive);
+            return;
+        }
+        let resp = build_http_response(status, "application/json", json, keep_alive);
         self.send_raw_http(client_id, &resp, keep_alive);
     }
 
+    fn send_json<T: Serialize>(&mut self, client_id: u64, status: u16, body: &T, keep_alive: bool) {
+        let json = json_bytes(body);
+        self.send_json_bytes(client_id, status, &json, keep_alive);
+    }
+
     fn send_no_content(&mut self, client_id: u64, keep_alive: bool) {
+        self.etag_ctx.remove(&client_id);
         let conn = if keep_alive { "keep-alive" } else { "close" };
         let resp = format!("HTTP/1.1 204 No Content\r\nConnection: {conn}\r\n\r\n");
         self.send_raw_http(client_id, resp.as_bytes(), keep_alive);
@@ -4414,6 +4471,7 @@ impl HttpServer {
     /// Typed `E_UNSUPPORTED` (HTTP 501) for known OpenCode surfaces this adapter
     /// cannot serve; never a false success.
     fn send_unsupported(&mut self, client_id: u64, keep_alive: bool, feature: &str) {
+        self.etag_ctx.remove(&client_id);
         #[derive(Serialize)]
         struct ErrBody<'a> {
             error: &'a str,
@@ -4429,6 +4487,7 @@ impl HttpServer {
     }
 
     fn send_client_error(&mut self, client_id: u64, keep_alive: bool, status: u16, msg: &str) {
+        self.etag_ctx.remove(&client_id);
         #[derive(Serialize)]
         struct ErrBody<'a> {
             error: &'a str,
@@ -4968,6 +5027,28 @@ fn is_unsupported_surface(path: &str) -> bool {
         "/api/experimental/session/",
         "/api/experimental/integration",
         "/api/experimental/client-mcp",
+        "/api/rpc/",
+        "/api/plugin",
+        "/api/debug",
+        "/api/vcs",
+        "/api/websearch",
+        "/api/skill",
+        "/api/reference",
+        "/api/permission/saved",
+        "/api/experimental/artifacts",
+        "/api/experimental/blob",
+        "/api/experimental/browser",
+        "/api/experimental/config",
+        "/api/experimental/fs",
+        "/api/experimental/generate",
+        "/api/experimental/location",
+        "/api/experimental/machine",
+        "/api/experimental/media",
+        "/api/experimental/push/",
+        "/api/experimental/secret",
+        "/api/experimental/skill",
+        "/api/experimental/space",
+        "/api/experimental/voice",
     ];
     EXACT.contains(&path) || PREFIXES.iter().any(|prefix| path.starts_with(prefix))
 }
@@ -5006,16 +5087,102 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 fn build_http_response(status: u16, content_type: &str, body: &[u8], keep_alive: bool) -> Vec<u8> {
+    build_http_response_with_etag(status, content_type, body, None, keep_alive)
+}
+
+fn build_http_response_with_etag(
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    etag: Option<&str>,
+    keep_alive: bool,
+) -> Vec<u8> {
     let reason = reason_phrase(status);
     let conn = if keep_alive { "keep-alive" } else { "close" };
+    let cache = match etag {
+        Some(tag) => format!("ETag: {tag}\r\nCache-Control: no-cache\r\nVary: {ETAG_VARY}\r\n"),
+        None => "Cache-Control: no-store\r\n".to_string(),
+    };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn}\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cache}X-Content-Type-Options: nosniff\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
     let mut out = Vec::with_capacity(head.len() + body.len());
     out.extend_from_slice(head.as_bytes());
     out.extend_from_slice(body);
     out
+}
+
+fn json_bytes<T: Serialize>(body: &T) -> Vec<u8> {
+    serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+/// OpenCode 2.6.4 catalog GETs that carry weak `ETag`/`304` (mirrors `middleware/etag.ts`).
+fn is_etag_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/config"
+            | "/api/config/shell"
+            | "/api/model"
+            | "/api/provider"
+            | "/api/agent"
+            | "/api/skill"
+            | "/api/project"
+            | "/api/location"
+    )
+}
+
+fn strip_weak_etag(tag: &str) -> &str {
+    let trimmed = tag.trim();
+    if trimmed.len() >= 2 && (trimmed.starts_with("W/") || trimmed.starts_with("w/")) {
+        &trimmed[2..]
+    } else {
+        trimmed
+    }
+}
+
+/// RFC 9110 weak comparison for `If-None-Match` (list, `W/` prefixes, `*`).
+fn if_none_match_matches(header: &str, etag: &str) -> bool {
+    let trimmed = header.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let target = strip_weak_etag(etag);
+    let mut matched = false;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if (bytes[i] == b'W' || bytes[i] == b'w') && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            return false;
+        }
+        let Some(close_rel) = trimmed[i + 1..].find('"') else {
+            return false;
+        };
+        let close = i + 1 + close_rel;
+        if &trimmed[i..=close] == target {
+            matched = true;
+        }
+        i = close + 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() {
+            if bytes[i] != b',' {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    matched
 }
 
 fn http_too_many_requests(retry_after_s: u64, keep_alive: bool) -> Vec<u8> {
@@ -5237,6 +5404,21 @@ mod tests {
             }
             _ => panic!("expected complete request"),
         }
+    }
+
+    #[test]
+    fn if_none_match_handles_weak_lists_and_wildcard() {
+        let etag = "W/\"abc123\"";
+        assert!(if_none_match_matches("*", etag));
+        assert!(if_none_match_matches("W/\"abc123\"", etag));
+        assert!(if_none_match_matches("\"abc123\"", etag));
+        assert!(if_none_match_matches("\"zzz\", w/\"abc123\"", etag));
+        assert!(!if_none_match_matches("\"zzz\"", etag));
+        assert!(!if_none_match_matches("", etag));
+        assert!(!if_none_match_matches("abc123", etag));
+        assert!(!if_none_match_matches("\"abc123\" garbage", etag));
+        assert!(is_etag_path("/api/location"));
+        assert!(!is_etag_path("/api/info"));
     }
 
     #[test]

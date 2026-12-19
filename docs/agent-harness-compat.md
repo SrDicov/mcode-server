@@ -1,6 +1,7 @@
 # Auditoría de compatibilidad de M-Code-Server con harnesses y TUI/GUI
 
 Fecha: 2026-12-18.
+Nota (2026-12-19): el contrato de `mcode-http` se actualizó a OpenCode **2.6.4** (`OPENCODE_COMPAT_VERSION = "2.6.4"`, ver `docs/opencode-compat.md` §0); las referencias a 2.5.1 en este documento corresponden a la auditoría original del 2026-12-18.
 Alcance: `mcode-server` (solo lectura sobre el código) frente a OpenCode 2.5.1, Pi, Fx 0.0.20, Claude Code, Antigravity y DeepSeek Harness (DSH).
 Estado: **auditoría de solo lectura; no se ha modificado código Rust ni configuración**. El árbol de trabajo ya tenía 9 archivos modificados antes de esta auditoría y no se han tocado: `crates/mcode-core/MCD_SCHEMA.md`, `crates/mcode-core/src/mcd.rs`, `crates/mcode-core/src/model_caps.rs`, `crates/mcode-daemon/src/config.rs`, `crates/mcode-daemon/src/discover.rs`, `crates/mcode-daemon/src/reactor.rs`, `crates/mcode-http/src/main.rs`, `crates/mcode-http/src/types.rs`, `crates/mcode-http/tests/http.rs`.
 

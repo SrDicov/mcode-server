@@ -755,3 +755,54 @@ por fuzzing dirigido (20k inputs). Fix + property test permanente. 183 tests
 passing (debug y release), ASan/TSan/Miri limpios, cobertura 46.61 % → 46.91 %.
 RUSTSEC-2026-0620 documentado en `SECURITY.md` (no explotable en este host, no
 afecta binarios desplegados).
+
+## Checkpoint 2026-12-19 — contrato OpenCode 2.6.4
+
+- `crates/mcode-http/src/main.rs`: `OPENCODE_COMPAT_VERSION = "2.6.4"`
+  (`/api/info`, `/global/health`, `/api/health`, `/openapi.json`); delta
+  `git diff v2.5.1..v2.6.4` revisado contra el tag `v2.6.4` de `anomalyco/opencode`
+  y el binario local `opencode v2.6.4`.
+- Nuevos: `session.view` (`POST /api/session/:id/view` con `{"idle": <número>}`
+  → 204 no-op si la sesión existe; 400 inválido; 404 inexistente) y
+  `session.form.list` (`GET /api/session/:id/form` → 200 `{"data":[]}` si la
+  sesión existe; mutaciones de forms siguen 501). Superficies 2.6.4 no
+  soportadas pasan de 404 a 501 `E_UNSUPPORTED`: `/api/rpc/*`
+  (`opencode.goal/get`, `experimental.browser/attach`), `/api/vcs*`,
+  `/api/plugin/*` (gui/check/update), `/api/debug*`, `/api/websearch*`,
+  `/api/permission/saved*`, `/api/skill*`, `/api/reference*`, sesión
+  `GET /permission/:requestID`, y grupos experimentales `artifacts`, `blob`,
+  `browser`, `config`, `fs`, `generate`, `location`, `machine`, `media`,
+  `push/*`, `secret`, `skill`, `space`, `voice` (salvo
+  `GET /api/experimental/voice/models`, que sigue 200); `session.asset` cae en
+  el prefijo `/api/experimental/session/` (501).
+- **ETag débil + 304**: `send_json_bytes` emite `ETag: W/"<sha256-base64url>"`,
+  `Cache-Control: no-cache` y `Vary: Accept-Encoding, Authorization,
+  X-OpenCode-Directory` para GET 200 JSON ≤ 2 MiB en `/api/config`,
+  `/api/config/shell`, `/api/model`, `/api/provider`, `/api/agent`, `/api/skill`,
+  `/api/project` y `/api/location`; `If-None-Match` (comparación débil RFC 9110,
+  listas y `*`) → 304 sin cuerpo. `GET /api/project` usa `start_wall_ms` estable
+  para que el validador sea útil. El resto mantiene `Cache-Control: no-store`.
+- Tests: `mcode-http` 15 unit + 6 integración; nuevo
+  `opencode_v264_catalog_etag_and_304`; `opencode_v1_v2...` exige
+  `info["version"] == "2.6.4"`; `p2a_surfaces_are_typed_unsupported...` cubre
+  `session.form.list`/`session.view` y las rutas nuevas 501.
+  `scripts/check_opencode_compat.sh` compara la constante con
+  `opencode --version` (drift → exit 1; sin `opencode` → exit 0).
+- **Gates**: `cargo fmt --check`; clippy workspace `-D warnings`;
+  `cargo test --workspace` **185 passed / 0 failed / 3 ignored**; fuzzers 1M
+  `3 passed`; cross-checks `no_std`; `tear-mbt` `TEAR_MBT_PASS`; `shellcheck` +
+  `bash -n` (incluye el nuevo script) `SHELL_OK`; musl release de los 5
+  binarios (`mcode-daemon` ELF `1,521,976 B` ≤ gate `1,887,436 B`).
+- **Despliegue/prueba**: servicios reiniciados (`mcode-daemon` 9326,
+  `mcode-http` 9538, `mcode-tg` 9321); `/api/info` → `version=2.6.4`;
+  `/api/location` → `ETag: W/"…"` + revalidación `304`; `/api/info` sin `ETag`
+  (`Cache-Control: no-store`); `GET /api/session/ses_Energy0/form` → 200
+  `{"data":[]}`; `POST .../view` → 204 (inválido → 400); `/api/rpc/...` y
+  `/api/vcs` → 501 `E_UNSUPPORTED`; `mcode-cli doctor` OK. TUI `opencode
+  v2.6.4` probada en tmux (stderr vacío, sin warning de versión, sesión
+  `Energy0` listada) y abierta en ventana `foot` (`OpenCode TUI (mcode)`, PID
+  10009 / `opencode --server` 10013) con `auth=ok` en `http.log`.
+  `MCODE_HTTP_RATE_LIMIT=300` añadido a `~/.config/mcode/http.env` (default
+  60/min agotado por el abanico de ~30 GET al abrir la TUI).
+- Docs: `docs/opencode-compat.md` §0, `docs/agent-harness-compat.md` (nota de
+  actualización), `docs/deploy-state.md`.

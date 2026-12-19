@@ -643,6 +643,13 @@ fn http_call(
     (status, head.to_string(), resp_body.to_string())
 }
 
+fn response_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
 fn wait_for_http_ready(port: u16, auth_hdr: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -777,7 +784,7 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     );
     assert_eq!(s, 200);
     let info: Value = serde_json::from_str(&b).unwrap();
-    assert_eq!(info["version"], "2.5.1");
+    assert_eq!(info["version"], "2.6.4");
 
     // Official app pairing: POST /api/pair -> one-time link -> token accepted as Basic password.
     let (s, _, b) = http_call(
@@ -1421,6 +1428,7 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
             workdir.to_str().unwrap(),
         ])
         .env("MCODE_HTTP_PASSWORD", "testpass")
+        .env("MCODE_HTTP_RATE_LIMIT", "1000")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1467,6 +1475,9 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
     assert!(!state_dir.join("sessions").join("Missing").is_dir());
 
     let form_path = format!("/api/session/{ses_id}/form");
+    let form_item_path = format!("/api/session/{ses_id}/form/form_1");
+    let asset_path = format!("/api/experimental/session/{ses_id}/asset");
+    let permission_item_path = format!("/api/session/{ses_id}/permission/per_1");
     let context_usage = format!("/api/session/{ses_id}/context/usage");
     let log_path = format!("/api/session/{ses_id}/log");
     let background = format!("/api/session/{ses_id}/background");
@@ -1520,13 +1531,27 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
         ("GET", "/api/experimental/usage/limits"),
         ("GET", &export_path),
         ("GET", "/api/config/shell"),
-        ("GET", &form_path),
+        ("POST", &form_path),
+        ("GET", &form_item_path),
+        ("GET", &asset_path),
+        ("PATCH", "/api/experimental/automation/aut_1"),
+        ("POST", "/api/experimental/generate/speech"),
+        ("POST", "/api/experimental/generate/transcription"),
+        ("POST", "/api/experimental/location/scratch"),
+        ("POST", "/api/rpc/opencode.goal/get"),
+        ("GET", "/api/plugin/gui"),
+        ("POST", "/api/plugin/check"),
+        ("GET", "/api/vcs"),
+        ("GET", "/api/permission/saved"),
+        ("GET", &permission_item_path),
+        ("POST", "/api/experimental/voice/session"),
+        ("POST", "/api/experimental/fs/write"),
+        ("PATCH", "/api/experimental/push/settings"),
         ("GET", &context_usage),
         ("GET", &context_raw),
         ("GET", &log_path),
         ("GET", &diff),
         ("POST", &background),
-        ("POST", &view),
         ("PUT", &environment),
         ("POST", &generate),
         ("POST", &move_path),
@@ -1575,6 +1600,45 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
             .is_some_and(|m| m.contains("bash tool")),
         "shell rationale must point to the bash tool: {b}"
     );
+
+    // OpenCode 2.6.4: form.list is a real empty list (mcode never creates forms);
+    // session.view is a 204 no-op (mcode has no unread state). Mutations stay 501.
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        &form_path,
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200, "form list: {b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["data"], json!([]));
+    let (s, _, _) = http_call(
+        port,
+        "GET",
+        "/api/session/ses_Missing/form",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 404);
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        &view,
+        &[("Authorization", &basic_hdr)],
+        r#"{"idle":1797698993000}"#,
+    );
+    assert_eq!(s, 204);
+    let (s, _, _) = http_call(port, "POST", &view, &[("Authorization", &basic_hdr)], "{}");
+    assert_eq!(s, 400);
+    let (s, _, _) = http_call(
+        port,
+        "POST",
+        "/api/session/ses_Missing/view",
+        &[("Authorization", &basic_hdr)],
+        r#"{"idle":1}"#,
+    );
+    assert_eq!(s, 404);
 
     stop.store(true, Ordering::Relaxed);
     let _ = daemon_thread.join();
@@ -1934,6 +1998,135 @@ fn rate_limit_returns_429_retry_after_and_exempts_sse() {
     );
     assert_eq!(s, 429);
     assert!(h.contains("Retry-After:"));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = daemon_thread.join();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn opencode_v264_catalog_etag_and_304() {
+    let bin = env!("CARGO_BIN_EXE_mcode-http");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mcode-http-etag-{ts}"));
+    let state_dir = root.join("state");
+    let sessions_dir = state_dir.join("sessions");
+    let workdir = root.join("repo");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    let sock_path = root.join("ctl.sock");
+
+    let (_daemon_state, stop, daemon_thread) = start_mock_daemon(&sock_path, sessions_dir);
+    let port = free_port();
+    let basic_hdr = "Basic b3BlbmNvZGU6dGVzdHBhc3M=".to_string();
+    let http_child = Command::new(bin)
+        .args([
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--sock",
+            sock_path.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--workdir",
+            workdir.to_str().unwrap(),
+        ])
+        .env("MCODE_HTTP_PASSWORD", "testpass")
+        .env("MCODE_HTTP_RATE_LIMIT", "1000")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard = ChildGuard(http_child);
+    wait_for_http_ready(port, &basic_hdr);
+
+    let auth = [("Authorization", basic_hdr.as_str())];
+    for path in [
+        "/api/location",
+        "/api/project",
+        "/api/config",
+        "/api/agent",
+        "/api/model",
+        "/api/provider",
+    ] {
+        let (s, h, b) = http_call(port, "GET", path, &auth, "");
+        assert_eq!(s, 200, "{path}: {b}");
+        let hl = h.to_lowercase();
+        assert!(hl.contains("cache-control: no-cache"), "{path} head: {h}");
+        assert!(!hl.contains("cache-control: no-store"), "{path} head: {h}");
+        assert!(
+            hl.contains("vary: accept-encoding, authorization, x-opencode-directory"),
+            "{path} head: {h}"
+        );
+        let etag = response_header(&h, "etag")
+            .unwrap_or_else(|| panic!("{path} missing etag: {h}"))
+            .to_string();
+        assert!(etag.starts_with("W/\""), "{path} etag: {etag}");
+        assert!(etag.ends_with('"'), "{path} etag: {etag}");
+
+        let (s, h2, b2) = http_call(
+            port,
+            "GET",
+            path,
+            &[("Authorization", &basic_hdr), ("If-None-Match", &etag)],
+            "",
+        );
+        assert_eq!(s, 304, "{path} revalidate: {b2}");
+        assert_eq!(b2, "", "{path} 304 body must be empty");
+        assert_eq!(response_header(&h2, "etag"), Some(etag.as_str()));
+        assert!(h2.to_lowercase().contains("cache-control: no-cache"));
+
+        let (s, _, _) = http_call(
+            port,
+            "GET",
+            path,
+            &[
+                ("Authorization", &basic_hdr),
+                ("If-None-Match", "W/\"stale\""),
+            ],
+            "",
+        );
+        assert_eq!(s, 200, "{path} stale etag must return 200");
+
+        // GET again without If-None-Match returns the same strong validator.
+        let (s, h3, _) = http_call(port, "GET", path, &auth, "");
+        assert_eq!(s, 200);
+        assert_eq!(response_header(&h3, "etag"), Some(etag.as_str()));
+    }
+
+    // Weak list and wildcard matching.
+    let (_, h, _) = http_call(port, "GET", "/api/location", &auth, "");
+    let etag = response_header(&h, "etag").unwrap().to_string();
+    for inm in [
+        "*".to_string(),
+        format!("\"other\", {etag}"),
+        etag.trim_start_matches("W/").to_string(),
+    ] {
+        let (s, _, b) = http_call(
+            port,
+            "GET",
+            "/api/location",
+            &[("Authorization", &basic_hdr), ("If-None-Match", &inm)],
+            "",
+        );
+        assert_eq!(s, 304, "If-None-Match {inm}: {b}");
+    }
+    let (s, _, _) = http_call(
+        port,
+        "GET",
+        "/api/location",
+        &[("Authorization", &basic_hdr), ("If-None-Match", "garbage")],
+        "",
+    );
+    assert_eq!(s, 200);
+
+    // Non-catalog GETs keep no-store and no ETag.
+    let (s, h, _) = http_call(port, "GET", "/api/info", &auth, "");
+    assert_eq!(s, 200);
+    assert!(response_header(&h, "etag").is_none());
+    assert!(h.to_lowercase().contains("cache-control: no-store"));
 
     stop.store(true, Ordering::Relaxed);
     let _ = daemon_thread.join();

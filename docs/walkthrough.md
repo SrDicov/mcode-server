@@ -702,3 +702,5 @@ reiniciados (daemon 20460, http 20462, tg 20459); `mcode-cli doctor` OK;
 auth, `/api/session` 200, `/api/mcp` 200.
 
 - **Reviewer read-only final**: APROBADO (sin bugs nuevos en el diff; equivalencia de `pickup_u32`/`load_with` verificada).
+
+- **Commit/push**: `155ea68` en `main`; CI run `50421640326` verde (gates, musl x86_64, ELF gate).

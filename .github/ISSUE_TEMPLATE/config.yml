@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/SrDicov/mcode-server/security/advisories/new
+    about: Report vulnerabilities privately; do not open a public issue.
+  - name: Compatibility notes
+    url: https://github.com/SrDicov/mcode-server/blob/main/docs/opencode-compat.md
+    about: Check the OpenCode HTTP endpoint mapping and fail-closed 501 matrix first.

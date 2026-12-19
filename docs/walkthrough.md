@@ -559,3 +559,23 @@ Pendiente: autorización de commit; P2-A/P3 no autorizados aún.
 - Siguiente paso manual del usuario: probar OpenCode Mobile en el teléfono con
   `http://100.125.0.87:4096`, usuario `opencode` y password de
   `~/.config/mcode/http.pass`.
+
+## Checkpoint 2026-12-18 — Publicación en `main` y presentación GitHub
+
+- `main` avanzada por fast-forward `e03db4d..444c8f8` (23 commits de la rama
+  `feat/adapters-telegram-whatsapp`, conservada como archivo merged) y publicada
+  en `origin/main`.
+- Presentación del repo: `README.md` reescrito (banner SVG
+  `docs/assets/banner.svg`, badges de CI/licencia/Rust/no_std/musl/sandbox,
+  diagrama Mermaid de arquitectura, tabla de crates y adaptadores, quickstart,
+  superficies reales vs 501 tipados, modelo de seguridad, gates de memoria,
+  índice de documentación); añadidos `LICENSE` (MIT, coherente con
+  `Cargo.toml`), `CONTRIBUTING.md`, plantillas de issues y
+  `.github/PULL_REQUEST_TEMPLATE.md`. SVG validado como XML, enlaces locales
+  del README verificados (22, 0 roto) y YAML de plantillas/CI parseado.
+- Metadatos GitHub configurados con `gh repo edit`: rama por defecto `main`,
+  descripción y topics del proyecto, secret scanning + push protection,
+  borrar rama al mergear, squash/merge/rebase disponibles. Estado verificado con
+  `gh repo view`/`gh api`.
+- CI de `main` ejecutado tras el push; estado en el badge del README y en
+  `https://github.com/SrDicov/mcode-server/actions`.

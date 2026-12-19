@@ -1,0 +1,33 @@
+name: Feature request
+description: Propose a new surface, adapter capability or hard invariant.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What real workflow is blocked today, and how do you work around it?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Scope, wire/API shape if relevant, and why existing surfaces do not cover it.
+    validations:
+      required: true
+  - type: textarea
+    id: risks
+    attributes:
+      label: Risks and constraints
+      description: Trust boundaries, sandbox impact, compatibility, binary/memory cost, dependencies.
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Project rules
+      options:
+        - label: This does not rely on fake success; unsupported paths must be typed errors.
+          required: true
+        - label: I understand changes to the mcd/1 wire contract must update MCD_SCHEMA.md.
+          required: true

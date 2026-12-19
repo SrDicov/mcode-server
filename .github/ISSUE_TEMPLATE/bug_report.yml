@@ -1,0 +1,51 @@
+name: Bug report
+description: Report incorrect behavior, a crash, or a fail-closed regression.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include secrets, API keys, tokens, passwords or real `config.json` contents.
+        Security vulnerabilities belong in the private process described in SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Branch, commit hash or release tag.
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - mcode-daemon / mcd/1
+        - mcode-cli
+        - mcode-http (OpenCode v1/v2)
+        - mcode-acp
+        - Telegram adapter (mcode-tg / mcode-tg-user)
+        - WhatsApp adapter (mcode-wa / mcode-wa-cloud)
+        - Build / CI / docs
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Expected vs actual behavior, with minimal reproduction or request.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Redacted logs, response status/body, commands run, environment (OS/arch, sandbox).
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I removed all secrets and personal data from the report.
+          required: true
+        - label: I checked existing issues and the compatibility docs.
+          required: true

@@ -356,22 +356,19 @@ fn split_oversized(block: &Block, max_units: usize, chunks: &mut Vec<String>) {
         let mut rest = sp.text.as_str();
         while !rest.is_empty() {
             let prefix_units = utf16_len(prefix);
-            if max_units <= prefix_units + overhead {
+            if (cur_units >= max_units || max_units <= prefix_units + overhead)
+                && (has_content || cur_units > prefix_units)
+            {
                 chunks.push(std::mem::take(&mut cur));
                 cur.push_str(prefix);
                 cur_units = prefix_units;
                 has_content = false;
                 continue;
             }
-            let avail = max_units - cur_units;
-            if avail <= overhead {
-                chunks.push(std::mem::take(&mut cur));
-                cur.push_str(prefix);
-                cur_units = prefix_units;
-                has_content = false;
-                continue;
-            }
-            let budget = avail - overhead;
+            // Degenerate limit (no room and nothing buffered): fall through with
+            // zero budget so the single-char fallback below still makes progress.
+            let avail = max_units.saturating_sub(cur_units);
+            let budget = avail.saturating_sub(overhead);
             let (head, tail) = split_prefix(rest, esc, budget);
             if head.is_empty() {
                 if has_content || cur_units > prefix_units {
@@ -1258,5 +1255,93 @@ mod tests {
         };
         let owned = Block::from_ir(&ir, backing);
         assert_eq!(render_block(&owned), "*rust* let x \\= 1;");
+    }
+
+    #[test]
+    fn markdown_chunks_degenerate_limit_does_not_underflow() {
+        let chunks = render_markdown_chunks(&[Block::plain("**#**x")], 1);
+        assert!(!chunks.is_empty());
+        let two_spans = Block {
+            kind: Kind::Text,
+            spans: vec![
+                Span {
+                    style: SpanStyle::Plain,
+                    text: "#".into(),
+                },
+                Span {
+                    style: SpanStyle::Plain,
+                    text: "x".into(),
+                },
+            ],
+        };
+        assert!(!render_chunks(&[two_spans], 1).is_empty());
+    }
+
+    #[test]
+    fn render_chunks_never_panics_or_hangs_for_random_inputs() {
+        let alphabet: &[&str] = &[
+            "a",
+            "Z",
+            " ",
+            "\n",
+            "\t",
+            "*",
+            "**",
+            "_",
+            "`",
+            "```",
+            "~",
+            "[",
+            "]",
+            "(",
+            ")",
+            "\\",
+            "#",
+            "|",
+            "-",
+            ">",
+            "é",
+            "ñ",
+            "😀",
+            "中",
+            "https://x.y",
+            "\"",
+        ];
+        let mut state: u64 = 0x9e3779b97f4a7c15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..500 {
+            let mut s = String::new();
+            for _ in 0..(next() % 24) {
+                s.push_str(alphabet[next() % alphabet.len()]);
+            }
+            let kinds = [
+                Kind::Text,
+                Kind::ToolStatus { ok: true },
+                Kind::ToolStatus { ok: false },
+                Kind::Reasoning,
+                Kind::Code {
+                    lang: Some("rust".into()),
+                },
+            ];
+            for kind in kinds {
+                let block = Block {
+                    kind,
+                    spans: vec![Span {
+                        style: SpanStyle::Plain,
+                        text: s.clone(),
+                    }],
+                };
+                for max in [0usize, 1, 2, 3, 7, 64, 4096] {
+                    for chunk in render_chunks(std::slice::from_ref(&block), max) {
+                        std::hint::black_box(utf16_len(&chunk));
+                    }
+                }
+            }
+        }
     }
 }

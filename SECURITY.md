@@ -123,3 +123,15 @@ This document states the trust boundaries and fail-closed guarantees of `mcode-d
 - **Unauthorized Telegram callbacks:** `callback_query` from a user outside `TELEGRAM_ALLOWED_USERS` is
   dropped without `answerCallbackQuery`. Telegram clients may show a spinner, but the bot makes no
   unauthenticated outbound API call that could be amplified.
+- **RUSTSEC-2026-0620 (`curve25519-dalek 4.1.3` via `wa-rs-libsignal`):** the advisory affects the
+  AVX-512 backend (for 4.1.3: nightly Rust plus a CPU exposing `avx512ifma`/`avx512vl`); no upstream fix
+  is available yet (`cargo update -p curve25519-dalek --dry-run` → 0 packages). Several dependency
+  paths pull it only through `mcode-wa`/`wa-rs-*` (WhatsApp Web adapter): the deployed binaries
+  (`mcode-daemon`, `mcode-http`, `mcode-tg`, `mcode-acp`, `mcode-cli`, `mcode-shot`) have 0 occurrences
+  in their dependency trees, the local host exposes neither AVX-512 flag, and default/CI builds use
+  stable Rust. `mcode-wa` is not part of the currently deployed services (`docs/deploy-state.md`).
+  Accepted risk until an upstream release.
+- **Unmaintained transitive crates (`chrono 0.4.46`, `bincode 2.0.1`):** `cargo audit` reports
+  warnings RUSTSEC-2026-0543 and RUSTSEC-2025-0141 (no safe upgrade available). Both are pulled
+  transitively by `wa-rs`/`mcode-wa` (WhatsApp Web adapter); the deployed binaries listed above do not
+  depend on them. Accepted upstream debt until `wa-rs` replaces them.

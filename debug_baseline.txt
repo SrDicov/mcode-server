@@ -1,0 +1,117 @@
+# debug_baseline.txt — M-Code-Server (2026-12-19)
+Commit base: 759c62c
+git log --oneline | wc -l: 36
+Working tree base: AUDIT.md (untracked, prompt persistido solicitado antes del goal)
+Alcance: workspace completo (el goal no instanció <ruta/módulo>)
+
+## FASE 0 — PRE-FIX (sin cambios de código)
+
+Suite: cargo test --workspace
+  -> 181 passed, 0 failed, 3 ignored (fuzzers 1M)
+Gates:
+  cargo fmt --check: OK
+  cargo clippy --workspace --all-targets -- -D warnings: OK
+  cargo check --lib -p mcode-core [host / x86_64-unknown-none / aarch64-unknown-linux-musl]: OK
+  tear-mbt: TEAR_MBT_PASS: Phase 1 + Phase 2 + Phase 3 + HTTP invariants verified
+  shellcheck + bash -n scripts/*.sh: SHELL_OK
+Fuzzers:
+  cargo test --release -p mcode-core -- --ignored: 3 passed (json_scan, sse, wal; 1M iteraciones c/u)
+  Campaña dirigida (tests temporales, retirados tras la corrida):
+    markdown_v2 (mcode-tg): 20,000 inputs -> FALLO REPRODUCIBLE (underflow max_units=1; hang max_units=0/ToolStatus)
+    discover (mcode-daemon): 200,000 inputs -> 0 fallos
+    tools (mcode-daemon): 200,000 inputs -> 0 fallos
+    mcode-http parser/query: 100,000 inputs -> 0 fallos
+P50/P99: N/A — el repo no tiene harness de latencia P50/P99; los benchmarks existentes son gates de memoria
+  (BENCH.md, scripts/measure_mem.sh, scripts/measure_shot.sh).
+RSS:
+  measure_mem.sh: warm_idle_real_tls rss_kb=1368 pss_kb=1360 uss_kb=1360 dirty_kb=180; active_delta_uss_kb=20;
+    MEMORY_GATES_PASS
+  measure_shot.sh: shot_peak_rss_kb=708 (vmhwm_kb=704); shot_no_display_exit=3; MEMORY_SHOT_PASS
+Cobertura (cargo llvm-cov --workspace --summary-only; columnas: Regions, Functions, Lines):
+  TOTAL: 30,707 lines; 46.61% lines (16,394 missed); regions 46.19% (34,148); functions 46.05% (2,582)
+  mcode-tg/src/markdown_v2.rs: regions 84.41% (1,110), functions 90.77% (65), lines 85.60% (993, 143 missed)
+Sanitizers:
+  ASan (nightly, -Zsanitizer=address -Zbuild-std):
+    mcode-core 34 passed, 0 failed, 3 ignored; 0 reportes AddressSanitizer/LeakSanitizer
+    mcode-daemon 65 passed, 0 failed; 0 reportes
+  TSan (nightly, -Zsanitizer=thread -Zbuild-std):
+    mcode-core 34 passed, 0 failed, 3 ignored; 0 reportes ThreadSanitizer
+    mcode-daemon 65 passed, 0 failed; 0 reportes
+  UBSan: no soportado por rustc nightly; valores válidos de -Zsanitizer:
+    address, cfi, dataflow, hwaddress, kcfi, kernel-address, kernel-hwaddress, leak,
+    memory, memtag, safestack, shadow-call-stack, thread, realtime.
+  Miri (cargo +nightly miri test -p mcode-core --lib):
+    con MIRIFLAGS=-Zmiri-disable-isolation PBT_PROFILE=nightly PBT_MAX_RUNS=8:
+      34 passed, 0 failed, 3 ignored; 0 Undefined Behavior
+    sin PBT_MAX_RUNS/los flags: 3 tests PBT fallan por TooSlow del framework (budget 30 s),
+      no por UB (31 passed, 3 failed).
+  Valgrind: disponible; no ejecutado (ASan+TSan+Miri cubren el mismo terreno).
+Audit/CVE:
+  cargo audit -> error: 1 vulnerability found, 2 allowed warnings:
+    VULN RUSTSEC-2026-0620 curve25519-dalek 4.1.3 (AVX-512 backend; rango 1.1.0-5.0.0)
+      cadena: wa-rs-libsignal -> wa-rs-* -> mcode-wa. 0 apariciones en
+      mcode-daemon/http/tg/acp/cli/shot. CPU local sin avx512ifma ni avx512vl.
+      cargo update -p curve25519-dalek --dry-run: Locking 0 packages (sin fix upstream).
+    WARN RUSTSEC-2025-0141 bincode 2.0.1 (unmaintained)
+    WARN RUSTSEC-2026-0543 chrono 0.4.46 (unmaintained)
+  cargo deny check: falla advisories/licenses porque NO existe deny.toml (usa config por defecto);
+    no es un gate declarado en AGENTS.md ni en CI.
+Invariantes estáticos verificados:
+  mcode-core: #![no_std], #![deny(unsafe_code)], [dependencies] vacío.
+  crates/mcode-daemon/Cargo.toml y crates/mcode-core/Cargo.toml: 0 deps tokio/reqwest/hyper/async-trait/wasmtime.
+  serde_json::Value en producción de mcode-daemon: 0 (solo tests).
+  unsafe en crates/*/src (baseline HEAD=759c62c, mismo filtro): 245 líneas, 8 sin
+    // SAFETY: 9 bloques `unsafe { libc::_exit(..) }` en el test de confinamiento de
+    mcode-http (el bloque de fork tiene SAFETY; se excluyen el literal
+    "unsafe path component" y el atributo #[unsafe(no_mangle)]).
+  Layouts POD: slot::tests::session_slot_layout, fd_entry_layout y wal::tests::header_layout_is_32_bytes OK.
+Flakes reproducibles de la suite (daemon, pre-fix):
+  - session::tests::flock_rejects_second_lock_and_wal_persists_model_set: 1/25 corridas
+    -> Mcd(Busy, "... is locked by another process") en el reopen tras drop(mgr).
+  - session::tests::close_unloads_without_deleting_wal_and_rejects_active_turn: 2/80 corridas
+    (mismo E_BUSY en reopen tras close).
+  - reactor::tests::e2e_session_close_unloads_without_deleting_wal: 1/25 corridas
+    -> reopen devolvió error (result.name == Null) tras session.close.
+  Causa raíz: forks concurrentes de otros tests retienen el fd O_CLOEXEC del `.lock`
+  hasta el exec (ventana de ms) y el flock falla con EWOULDBLOCK al reabrir.
+
+## POST-FIX (4 archivos modificados; sin deps nuevas)
+
+Cambios:
+  1. crates/mcode-tg/src/markdown_v2.rs: split_oversized ya no resta con underflow ni
+     entra en bucle infinito con max_units degenerados; 2 tests nuevos de regresión/property.
+  2. crates/mcode-daemon/src/session.rs (solo tests): open_or_create_retry absorbe E_BUSY
+     transitorio en los 2 reopens.
+  3. crates/mcode-daemon/src/reactor.rs (solo test): reintento acotado de session.open E_BUSY.
+  4. crates/mcode-http/src/main.rs (solo test): helper exit_child con // SAFETY: único.
+Verificación:
+  cargo fmt --check: OK
+  cargo clippy --workspace --all-targets -- -D warnings: OK
+  cargo test --workspace: 183 passed, 0 failed, 3 ignored (181 -> 183: +2 tests nuevos)
+  cargo test --release --workspace: 183 passed, 0 failed, 3 ignored
+  cargo test --release -p mcode-core -- --ignored: 3 passed
+  cross-checks no_std (host / x86_64-unknown-none / aarch64-unknown-linux-musl): OK
+  tear-mbt: TEAR_MBT_PASS
+  shellcheck + bash -n: SHELL_OK
+  Daemon flake stress post-fix: 0/100 corridas completas fallidas (pre-fix: 3 fallos en 25+80)
+  Campaña fuzz markdown_v2 post-fix: 5,000 inputs x [0,1,2,3,4,7,16,64,4096] x bloques
+    Text/ToolStatus/Reasoning/Code/Heading/estilos -> 0 panics, 0 hangs (9.99 s)
+  Property test permanente: render_chunks_never_panics_or_hangs_for_random_inputs
+    (500 inputs x 5 kinds x 7 límites, 0.18 s)
+  ASan post-fix: daemon 65 passed; mcode-tg 29 passed; mcode-http 14 passed; 0 reportes
+  TSan post-fix: daemon 65 passed; 0 reportes
+  Cobertura post-fix (código + tests finales; columnas: Regions, Functions, Lines):
+    TOTAL: 30,802 lines; 46.91% lines (+0.30 pp; 16,352 missed); regions 46.49% (34,240); functions 46.19% (2,587)
+    markdown_v2.rs: regions 90.82% (1,176), functions 94.12% (68), lines 91.37% (1,066, 92 missed; +5.77 pp lines)
+  measure_mem.sh post-fix: warm real-TLS uss_kb=1432 rss_kb=1440; active_delta_uss_kb=20;
+    MEMORY_GATES_PASS
+  measure_shot.sh post-fix: shot_peak_rss_kb=700; MEMORY_SHOT_PASS
+  SAFETY scan post-fix: 237 líneas unsafe, 0 sin // SAFETY: (excluye literales/atributos;
+    pre-fix HEAD=759c62c con el mismo filtro: 245 líneas, 8 sin SAFETY; los 9 _exit
+    se consolidaron en 1 helper exit_child)
+  NO VERIFICADO / residual:
+    - RUSTSEC-2026-0620 no tiene fix upstream; no explotable en este entorno (CPU sin
+      AVX-512; builds stable; bins desplegados sin curve25519-dalek). En una CPU AVX-512
+      con cargo +nightly compilando mcode-wa, el backend AVX-512 podría activarse.
+    - chrono/bincode unmaintained: deuda upstream de wa-rs/mcode-wa; sin reemplazo directo.
+    - P50/P99: no medible (no hay benchmark de latencia en el repo).

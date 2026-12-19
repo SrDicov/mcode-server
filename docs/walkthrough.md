@@ -704,3 +704,54 @@ auth, `/api/session` 200, `/api/mcp` 200.
 - **Reviewer read-only final**: APROBADO (sin bugs nuevos en el diff; equivalencia de `pickup_u32`/`load_with` verificada).
 
 - **Commit/push**: `155ea68` en `main`; CI run `50421640326` verde (gates, musl x86_64, ELF gate).
+
+### Ronda debug 2026-12-19 — bug real en MarkdownV2 y flakes de suite
+
+- **`mcode-tg/src/markdown_v2.rs:366` (Media)**: `split_oversized` hacía
+  `max_units - cur_units` tras el fallback de un carácter sin comprobar que
+  `cur_units > max_units`; con `max_units = 1`,
+  `render_markdown_chunks(Block::plain("**#**x"))` paniqueaba por underflow
+  (`attempt to subtract with overflow`, exit 101) y en release envolvía el
+  presupuesto. Con `max_units = 0`, bloques `ToolStatus` (`prefix = 1`) o
+  `max_units <= prefix + overhead`, el `continue` de la rama superior no consumía
+  `rest` (bucle infinito; observado colgado >2:50). Producción usa
+  `TELEGRAM_MAX_UTF16 = 4096`, pero `render_chunks` es API pública. Fix: guarda
+  `cur_units >= max_units || max_units <= prefix_units + overhead` que solo hace
+  flush si hay contenido y, si no, cae al fallback de un carácter con
+  `saturating_sub` de presupuesto. Tests permanentes:
+  `markdown_chunks_degenerate_limit_does_not_underflow` (falla antes, exit 101) y
+  `render_chunks_never_panics_or_hangs_for_random_inputs` (500 inputs × 5 kinds ×
+  7 límites). Fuzz dirigido post-fix: 5,000 inputs × 9 límites × bloques variados
+  sin panics ni hangs (9.99 s).
+- **Flakes de suite (Baja) `session.rs` y `reactor.rs`**: la suite del daemon
+  fallaba ~2-5 % de corridas con `E_BUSY` al reabrir una sesión justo tras
+  `close`/`drop`. Causa raíz: forks concurrentes de otros tests retienen el fd
+  `O_CLOEXEC` del `.lock` hasta el `exec` (ventana de ms) y el `flock` falla; el
+  producto es fail-closed. Solo tests: `open_or_create_retry` (100 × 2 ms) en los
+  2 reopens de `session.rs` y reintento acotado de `session.open` (20 × 5 ms) en
+  `e2e_session_close_unloads_without_deleting_wal`. Evidencia: 3 fallos pre-fix
+  (1/25 flock, 2/80 close, 1/25 reactor) → 0/100 corridas completas post-fix.
+- **SAFETY (Info) `mcode-http/src/main.rs`**: 9 bloques `unsafe { libc::_exit(N) }`
+  del test de confinamiento sin `// SAFETY:`; ahora un único helper local
+  `exit_child` en el hijo del fork con `// SAFETY:` (mismo comportamiento). Scan:
+  HEAD 245 líneas `unsafe` / 8 líneas sin justificar → 237 líneas / 0 sin justificar.
+- **Audit residual**: `cargo audit` → RUSTSEC-2026-0620 (`curve25519-dalek 4.1.3`,
+  AVX-512; solo `mcode-wa`/`wa-rs-libsignal`; 0 apariciones en bins desplegados;
+  CPU sin `avx512ifma`/`avx512vl`; sin upgrade upstream) y warnings unmaintained
+  `bincode`/`chrono`. `cargo deny` sin `deny.toml` (no es gate). Evidencia
+  completa en `debug_baseline.txt`.
+
+**Gates ronda debug**: `cargo fmt --check`; clippy workspace `-D warnings`;
+`cargo test --workspace` y `cargo test --release --workspace` 183 passed / 0 failed / 3 ignored; fuzzers 1M ignored 3
+passed; cross-checks `no_std`; `tear-mbt` `TEAR_MBT_PASS`; `shellcheck`/`bash -n`
+`SHELL_OK`; ASan/TSan (core 34, daemon 65, tg 29, http 14) 0 reportes; Miri 34
+passed sin UB (`PBT_MAX_RUNS=8`); `measure_mem.sh` `MEMORY_GATES_PASS`
+(warm real-TLS USS 1432 KiB); `measure_shot.sh` `MEMORY_SHOT_PASS`; cobertura
+46.61 % → 46.91 % líneas (markdown_v2 85.60 % → 91.37 %).
+
+**Resumen**: auditoría "delusional" (audit + debug): encontrado bug real en
+`markdown_v2.rs:366` (underflow + hang con `max_units` degenerados), detectado
+por fuzzing dirigido (20k inputs). Fix + property test permanente. 183 tests
+passing (debug y release), ASan/TSan/Miri limpios, cobertura 46.61 % → 46.91 %.
+RUSTSEC-2026-0620 documentado en `SECURITY.md` (no explotable en este host, no
+afecta binarios desplegados).

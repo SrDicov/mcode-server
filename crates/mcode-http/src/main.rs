@@ -5287,34 +5287,37 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
-            // SAFETY: in the fork child, `_exit` is async-signal-safe and never returns.
+            fn exit_child(code: i32) -> ! {
+                // SAFETY: only reachable in the fork child; `_exit` is async-signal-safe and never returns.
+                unsafe { libc::_exit(code) }
+            }
             let workdir = state_dir.join("work");
             if self_confine(&sessions_dir, &media_dir, &titles_dir, &workdir).is_err() {
-                unsafe { libc::_exit(2) };
+                exit_child(2);
             }
             if store_title(&titles_dir, "demo", "Persisted").is_err() {
-                unsafe { libc::_exit(8) };
+                exit_child(8);
             }
             if fs::write(sessions_dir.join("escape"), b"x").is_ok() {
-                unsafe { libc::_exit(9) };
+                exit_child(9);
             }
             if fs::read(&wal_file).ok().as_deref() != Some(b"wal-bytes".as_slice()) {
-                unsafe { libc::_exit(3) };
+                exit_child(3);
             }
             if fs::read(&media_file).ok().as_deref() != Some(b"png-bytes".as_slice()) {
-                unsafe { libc::_exit(7) };
+                exit_child(7);
             }
             if fs::read(&auth_file).is_ok() {
-                unsafe { libc::_exit(4) };
+                exit_child(4);
             }
             if std::os::unix::net::UnixStream::connect(&sock_path).is_err() {
-                unsafe { libc::_exit(5) };
+                exit_child(5);
             }
             let exec_res = std::process::Command::new("/bin/true").status();
             if exec_res.is_ok() {
-                unsafe { libc::_exit(6) };
+                exit_child(6);
             }
-            unsafe { libc::_exit(0) };
+            exit_child(0);
         }
         let mut status = 0i32;
         // SAFETY: wait on child pid created above.

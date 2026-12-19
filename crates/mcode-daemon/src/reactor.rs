@@ -3066,14 +3066,29 @@ mod tests {
         assert_eq!(missing["error"]["code"], "E_NOT_FOUND");
 
         // The unloaded session reopens from its preserved WAL.
-        let reopen = rpc(
+        let mut reopen_id = 6u64;
+        let mut reopen = rpc(
             &mut writer,
             &mut reader,
-            6,
+            reopen_id,
             "session.open",
             r#"{"name":"closer"}"#,
         );
-        assert_eq!(reopen["result"]["name"], "closer");
+        while reopen["error"]["code"] == "E_BUSY" && reopen_id < 26 {
+            // ponytail: parallel test forks retain O_CLOEXEC `.lock` fds until
+            // exec (ms window); retry transient E_BUSY, upgrade by closing
+            // inherited fds in pre_exec.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            reopen_id += 1;
+            reopen = rpc(
+                &mut writer,
+                &mut reader,
+                reopen_id,
+                "session.open",
+                r#"{"name":"closer"}"#,
+            );
+        }
+        assert_eq!(reopen["result"]["name"], "closer", "reopen={reopen}");
 
         drop(writer);
         shutdown_daemon(sig_w, daemon);

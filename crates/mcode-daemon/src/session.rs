@@ -1038,6 +1038,22 @@ mod tests {
         dir
     }
 
+    fn open_or_create_retry(mgr: &mut SessionManager, name: &str) -> usize {
+        // ponytail: parallel test forks retain O_CLOEXEC `.lock` fds until exec
+        // (ms window); retry transient E_BUSY, upgrade by closing inherited fds in pre_exec.
+        let mut retries = 0;
+        loop {
+            match mgr.open_or_create(name, false) {
+                Ok(idx) => return idx,
+                Err(e) if e.code() == ErrorCode::Busy && retries < 100 => {
+                    retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => panic!("open_or_create({name}) failed: {e}"),
+            }
+        }
+    }
+
     #[test]
     fn flock_rejects_second_lock_and_wal_persists_model_set() {
         let root = temp_state_dir("flock_model");
@@ -1082,7 +1098,7 @@ mod tests {
             DEFAULT_MODEL.to_string(),
             DEFAULT_EFFORT.to_string(),
         );
-        let idx2 = mgr2.open_or_create("alpha", false).unwrap();
+        let idx2 = open_or_create_retry(&mut mgr2, "alpha");
         assert_eq!(mgr2.sessions[idx2].model, REASONER_MODEL);
         assert_eq!(mgr2.sessions[idx2].effort, "high");
         assert_eq!(mgr2.sessions[idx2].messages.len(), 2);
@@ -1123,7 +1139,7 @@ mod tests {
             mgr.close(None, Some("ghost")).unwrap(),
             (false, "ghost".to_string())
         );
-        let idx2 = mgr.open_or_create("closer", false).unwrap();
+        let idx2 = open_or_create_retry(&mut mgr, "closer");
         assert_eq!(mgr.sessions[idx2].name, "closer");
         let _ = fs::remove_dir_all(&root);
     }

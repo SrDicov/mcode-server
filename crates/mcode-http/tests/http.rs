@@ -784,7 +784,7 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
     );
     assert_eq!(s, 200);
     let info: Value = serde_json::from_str(&b).unwrap();
-    assert_eq!(info["version"], "2.6.4");
+    assert_eq!(info["version"], "2.6.6");
 
     // Official app pairing: POST /api/pair -> one-time link -> token accepted as Basic password.
     let (s, _, b) = http_call(
@@ -967,8 +967,11 @@ fn opencode_v1_v2_http_sse_auth_wal_and_permissions_e2e() {
         "/api/pty",
         "/api/shell",
     ] {
-        let (s, _, _) = http_call(port, "GET", path, &[("Authorization", &basic_hdr)], "");
-        assert_eq!(s, 501, "{path}");
+        let (s, _, b) = http_call(port, "GET", path, &[("Authorization", &basic_hdr)], "");
+        assert_eq!(s, 200, "{path}: {b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["location"]["directory"], wd, "{path}: {b}");
+        assert_eq!(v["data"], json!([]), "{path}: {b}");
     }
     let (s, _, b) = http_call(
         port,
@@ -1510,24 +1513,45 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
     assert_eq!(mcp["data"][1]["status"]["status"], "failed");
     assert_eq!(mcp["data"][1]["status"]["error"], "spawn failed");
     assert_eq!(mcp["data"][2]["status"]["status"], "pending");
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/api/mcp/resource",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200, "mcp resource catalog: {b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(
+        v["data"],
+        json!({"resources": [], "templates": []}),
+        "mcp resource catalog: {b}"
+    );
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/api/experimental/migration/v1",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200, "v1 migration status: {b}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap()["status"],
+        "completed",
+        "v1 migration status: {b}"
+    );
 
     let routes: Vec<(&str, &str)> = vec![
-        ("GET", "/api/worktree"),
         ("POST", "/api/worktree"),
-        ("GET", "/api/shell"),
         ("POST", "/api/shell"),
         ("POST", "/api/pty"),
-        ("GET", "/api/mcp/resource"),
         ("POST", "/api/experimental/mcp/srv/connect"),
         ("POST", "/api/experimental/mcp/srv/disconnect"),
-        ("GET", "/api/experimental/job"),
         ("POST", "/api/experimental/job/1/cancel"),
         ("GET", "/api/experimental/automation"),
         ("POST", "/api/experimental/automation"),
         ("GET", "/api/credential"),
         ("GET", "/api/integration/default/connect/oauth/x"),
-        ("GET", "/api/form"),
-        ("GET", "/api/experimental/migration/v1"),
         ("GET", "/api/experimental/usage/limits"),
         ("GET", &export_path),
         ("GET", "/api/config/shell"),
@@ -1541,8 +1565,6 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
         ("POST", "/api/rpc/opencode.goal/get"),
         ("GET", "/api/plugin/gui"),
         ("POST", "/api/plugin/check"),
-        ("GET", "/api/vcs"),
-        ("GET", "/api/permission/saved"),
         ("GET", &permission_item_path),
         ("POST", "/api/experimental/voice/session"),
         ("POST", "/api/experimental/fs/write"),
@@ -1569,6 +1591,16 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
         assert_eq!(s, 501, "{method} {path} -> {s} {b}");
         let v: Value = serde_json::from_str(&b).unwrap();
         assert_eq!(v["error"], "E_UNSUPPORTED", "{method} {path} body: {b}");
+        assert!(
+            v["message"]
+                .as_str()
+                .is_some_and(|m| m.len() > 30 && m.contains("not supported")),
+            "{method} {path} needs a specific message: {b}"
+        );
+        assert!(
+            v["hint"].as_str().is_some_and(|h| h.len() > 15),
+            "{method} {path} needs an actionable hint: {b}"
+        );
     }
 
     // Steering delivery is a typed 501 too, not a silent 204.
@@ -1601,7 +1633,7 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
         "shell rationale must point to the bash tool: {b}"
     );
 
-    // OpenCode 2.6.4: form.list is a real empty list (mcode never creates forms);
+    // OpenCode 2.6.6: form.list is a real empty list (mcode never creates forms);
     // session.view is a 204 no-op (mcode has no unread state). Mutations stay 501.
     let (s, _, b) = http_call(
         port,
@@ -1621,6 +1653,31 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
         "",
     );
     assert_eq!(s, 404);
+    // OpenCode 2.6.6: a session without live capabilities lists no pending
+    // permissions (200 empty), and listing must not create or boot it.
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/api/session/ses_Missing/permission",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200, "missing session permission: {b}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap()["data"],
+        json!([]),
+        "missing session permission: {b}"
+    );
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/session/ses_Missing/permission",
+        &[("Authorization", &basic_hdr)],
+        "",
+    );
+    assert_eq!(s, 200, "v1 missing session permission: {b}");
+    assert_eq!(b.trim(), "[]", "v1 missing session permission: {b}");
+    assert!(!state_dir.join("sessions").join("Missing").is_dir());
     let (s, _, _) = http_call(
         port,
         "POST",
@@ -1639,6 +1696,221 @@ fn p2a_surfaces_are_typed_unsupported_and_context_reads_wal() {
         r#"{"idle":1}"#,
     );
     assert_eq!(s, 404);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = daemon_thread.join();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn opencode_v264_tier1_readonly_surfaces() {
+    let bin = env!("CARGO_BIN_EXE_mcode-http");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mcode-http-tier1-{ts}"));
+    let state_dir = root.join("state");
+    let sessions_dir = state_dir.join("sessions");
+    let workdir = root.join("repo");
+    let linked = root.join("linked");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::create_dir_all(workdir.join(".git/refs/heads")).unwrap();
+    fs::create_dir_all(workdir.join(".git/refs/remotes/origin")).unwrap();
+    fs::create_dir_all(workdir.join(".git/worktrees/wt1")).unwrap();
+    fs::create_dir_all(workdir.join(".mcode/skills/alpha")).unwrap();
+    fs::create_dir_all(workdir.join(".claude/skills/beta")).unwrap();
+    fs::create_dir_all(&linked).unwrap();
+
+    // .git fixture: branch feature/x, origin default branch main, one linked worktree.
+    fs::write(workdir.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+    fs::write(
+        workdir.join(".git/refs/heads/main"),
+        "0000000000000000000000000000000000000000\n",
+    )
+    .unwrap();
+    fs::write(
+        workdir.join(".git/refs/remotes/origin/HEAD"),
+        "ref: refs/remotes/origin/main\n",
+    )
+    .unwrap();
+    fs::write(
+        workdir.join(".git/refs/remotes/origin/main"),
+        "0000000000000000000000000000000000000000\n",
+    )
+    .unwrap();
+    fs::write(
+        workdir.join(".git/worktrees/wt1/gitdir"),
+        format!("{}/.git\n", linked.display()),
+    )
+    .unwrap();
+
+    fs::write(
+        workdir.join(".mcode/skills/alpha/SKILL.md"),
+        "---\nname: alpha-skill\ndescription: Alpha does things\n---\n# Alpha\nbody line\n",
+    )
+    .unwrap();
+    fs::write(
+        workdir.join(".claude/skills/beta/SKILL.md"),
+        "# Beta\n\nBeta first paragraph.\n",
+    )
+    .unwrap();
+
+    let sock_path = root.join("ctl.sock");
+    let (_daemon_state, stop, daemon_thread) = start_mock_daemon(&sock_path, sessions_dir);
+    let port = free_port();
+    let basic_hdr = "Basic b3BlbmNvZGU6dGVzdHBhc3M=".to_string();
+    let http_child = Command::new(bin)
+        .args([
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--sock",
+            sock_path.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--workdir",
+            workdir.to_str().unwrap(),
+        ])
+        .env("MCODE_HTTP_PASSWORD", "testpass")
+        .env("MCODE_HTTP_RATE_LIMIT", "1000")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard = ChildGuard(http_child);
+    wait_for_http_ready(port, &basic_hdr);
+    let auth = [("Authorization", basic_hdr.as_str())];
+    let wd = workdir.to_str().unwrap();
+
+    // GET /api/vcs reads .git without spawning git.
+    let (s, _, b) = http_call(port, "GET", "/api/vcs", &auth, "");
+    assert_eq!(s, 200, "vcs: {b}");
+    let vcs: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(vcs["location"]["directory"], wd);
+    assert_eq!(vcs["data"]["provider"], "git");
+    assert_eq!(vcs["data"]["branch"]["current"], "feature/x");
+    assert_eq!(vcs["data"]["branch"]["default"], "main");
+
+    // GET /api/worktree lists the root checkout plus the linked worktree.
+    let (s, _, b) = http_call(port, "GET", "/api/worktree", &auth, "");
+    assert_eq!(s, 400, "worktree without projectID: {b}");
+    let (s, _, b) = http_call(port, "GET", "/api/worktree?projectID=prj_other", &auth, "");
+    assert_eq!(s, 404, "worktree unknown project: {b}");
+    let (s, _, b) = http_call(port, "GET", "/api/worktree?projectID=prj_mcode", &auth, "");
+    assert_eq!(s, 200, "worktree: {b}");
+    let wts: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(wts.as_array().unwrap().len(), 2, "worktrees: {b}");
+    assert!(
+        wts[0]["directory"]
+            .as_str()
+            .is_some_and(|d| d.ends_with("/repo")),
+        "root worktree: {b}"
+    );
+    assert!(
+        wts[0].get("strategy").is_none(),
+        "root has no strategy: {b}"
+    );
+    assert_eq!(wts[1]["strategy"], "git");
+    assert!(
+        wts[1]["directory"]
+            .as_str()
+            .is_some_and(|d| d.ends_with("/linked")),
+        "linked worktree: {b}"
+    );
+
+    // GET /api/skill scans workdir skill roots (and carries weak ETag/304).
+    let (s, h, b) = http_call(port, "GET", "/api/skill", &auth, "");
+    assert_eq!(s, 200, "skills: {b}");
+    let skills: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(skills["location"]["directory"], wd);
+    let list = skills["data"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "skills: {b}");
+    let alpha = list.iter().find(|x| x["name"] == "alpha-skill").unwrap();
+    assert_eq!(alpha["id"], "alpha");
+    assert_eq!(alpha["description"], "Alpha does things");
+    assert_eq!(alpha["content"], "# Alpha\nbody line\n");
+    assert!(alpha["path"].as_str().unwrap().ends_with("/alpha/SKILL.md"));
+    let beta = list.iter().find(|x| x["id"] == "beta").unwrap();
+    assert_eq!(beta["name"], "beta");
+    assert!(beta.get("description").is_none(), "beta: {b}");
+    assert!(
+        beta["content"]
+            .as_str()
+            .unwrap()
+            .contains("Beta first paragraph.")
+    );
+    let etag = response_header(&h, "etag").unwrap().to_string();
+    assert!(etag.starts_with("W/\""), "skill etag: {etag}");
+    let (s, _, b) = http_call(
+        port,
+        "GET",
+        "/api/skill",
+        &[("Authorization", &basic_hdr), ("If-None-Match", &etag)],
+        "",
+    );
+    assert_eq!(s, 304, "skill revalidate: {b}");
+
+    // Surface lists that are truthfully empty (no plugins, references, forms,
+    // PTYs, shells, saved approvals, or background jobs in mcode-http).
+    for path in [
+        "/api/reference",
+        "/api/plugin",
+        "/api/form",
+        "/api/pty",
+        "/api/shell",
+    ] {
+        let (s, _, b) = http_call(port, "GET", path, &auth, "");
+        assert_eq!(s, 200, "{path}: {b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["location"]["directory"], wd, "{path}: {b}");
+        assert_eq!(v["data"], json!([]), "{path}: {b}");
+    }
+    for path in ["/api/permission/saved", "/api/experimental/job"] {
+        let (s, _, b) = http_call(port, "GET", path, &auth, "");
+        assert_eq!(s, 200, "{path}: {b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["data"], json!([]), "{path}: {b}");
+    }
+
+    // Remaining 501s carry a specific message and an actionable hint; push
+    // device registration no longer fakes success.
+    for (method, path, needle) in [
+        ("GET", "/api/vcs/status", "git"),
+        ("POST", "/api/worktree/refresh", "worktree"),
+        ("GET", "/api/experimental/automation", "scheduler"),
+        ("PUT", "/api/experimental/push/device/dev1", "push"),
+        ("GET", "/api/experimental/client-mcp", "MCP"),
+        ("PATCH", "/api/project/prj_mcode", "project metadata"),
+        (
+            "POST",
+            "/api/session/ses_missing/permission",
+            "ad-hoc permission",
+        ),
+        ("POST", "/api/rpc/opencode.goal/get", "plugin"),
+    ] {
+        let (s, _, b) = http_call(port, method, path, &auth, "");
+        assert_eq!(s, 501, "{method} {path}: {b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["error"], "E_UNSUPPORTED", "{method} {path}: {b}");
+        assert!(
+            v["message"].as_str().is_some_and(|m| m.contains(needle)),
+            "{method} {path} message should mention {needle}: {b}"
+        );
+        assert!(
+            v["hint"].as_str().is_some_and(|h| h.len() > 15),
+            "{method} {path} missing hint: {b}"
+        );
+    }
+
+    // Without .git: /api/vcs reports an empty branch and /api/worktree is empty.
+    fs::remove_dir_all(workdir.join(".git")).unwrap();
+    let (s, _, b) = http_call(port, "GET", "/api/vcs", &auth, "");
+    assert_eq!(s, 200, "no-git vcs: {b}");
+    let vcs: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(vcs["data"], json!({"branch": {}}), "no-git vcs: {b}");
+    let (s, _, b) = http_call(port, "GET", "/api/worktree?projectID=prj_mcode", &auth, "");
+    assert_eq!(s, 200, "no-git worktree: {b}");
+    assert_eq!(b.trim(), "[]", "no-git worktree: {b}");
 
     stop.store(true, Ordering::Relaxed);
     let _ = daemon_thread.join();

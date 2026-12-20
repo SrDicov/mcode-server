@@ -32,18 +32,23 @@ máquina; no contiene secretos (solo rutas a ficheros 0600).
   `/home/dicov/Proyectos` (`MCODE_WORKDIR`), modo `--yolo` (`MCODE_YOLO=1`).
 - Logs: `/home/dicov/.local/state/mcode/{daemon,http,tg,runsvdir}.log` (0600).
 - Binarios desplegados: `/home/dicov/.local/bin/{mcode-daemon,mcode-http,mcode-cli,mcode-tg,mcode-acp}`
-  reconstruidos musl el 2026-12-19 (commit `4d1d0ad`: fix `markdown_v2` en
-  `mcode-tg`, retries solo-test y SAFETY; `mcode-http` con contrato OpenCode
-  **2.6.4**: `/api/info` versión 2.6.4, `session.view` 204, `session.form.list`
-  200 `{"data":[]}`, `ETag`/`304` en catálogos y 501 tipado en superficies
-  2.6.4 no soportadas) e instalados atómicamente; servicios reiniciados y
-  verificados: `GET /api/mcp` → 200, `POST /api/session/x/shell` → 501
-  `E_UNSUPPORTED` (menciona `bash`), `GET /api/info` → 200 con auth
-  (`version=2.6.4`) y 401 sin auth, `GET /api/session` → 200,
-  `GET /api/location` → `ETag: W/"…"` + `If-None-Match` → 304,
-  `GET /api/session/ses_Energy0/form` → 200 `{"data":[]}`,
-  `POST /api/session/ses_Energy0/view` → 204, `GET /api/vcs` y
-  `POST /api/rpc/opencode.goal/get` → 501 `E_UNSUPPORTED`.
+  reconstruidos musl el 2026-12-20 (OpenCode **2.6.6** + TIER 1 P2-A en
+  `mcode-http`: `GET /api/vcs|worktree|skill|mcp/resource|experimental/migration/v1`
+  reales o vacíos honestos, listados vacíos `shell|pty|form|reference|plugin|permission/saved|experimental/job`,
+  501 con `message`+`hint` en el resto, `session.permission.list` sin sesión →
+  200 vacío sin arrancarla) e instalados atómicamente; servicios reiniciados y
+  verificados: `GET /api/info` → 200 con auth (`version=2.6.6`) y 401 sin auth,
+  `GET /api/mcp` → 200, `GET /api/vcs` → 200 `{"branch":{}}`,
+  `GET /api/worktree` sin projectID → 400 y con `projectID=prj_mcode` → 200 `[]`,
+  `GET /api/skill` → 200 `{location,data:[]}`,
+  `GET /api/mcp/resource` → 200 `{location,data:{resources:[],templates:[]}}`,
+  `GET /api/experimental/migration/v1` → 200 `{"status":"completed"}`,
+  `GET /api/shell|form|plugin` → 200 `data:[]`,
+  `GET /api/experimental/job` → 200 `{data:[]}`,
+  `POST /api/session/x/shell` y `GET /api/rpc/opencode.goal/get` → 501
+  `E_UNSUPPORTED` con `message`+`hint`, `GET /api/session/ses_Energy0/permission`
+  → 200 `{"data":[]}` (sesión inexistente → 200 vacío sin crear sesión),
+  `GET /api/location` → `ETag: W/"…"` + `If-None-Match` → 304.
 
 ## Acceso HTTP / OpenCode Mobile
 
@@ -54,17 +59,17 @@ máquina; no contiene secretos (solo rutas a ficheros 0600).
   `MCODE_HTTP_PASSWORD_FILE` apunta a ese fichero; `MCODE_HTTP_ACCESS_LOG=1`.
 - Verificado:
   - `GET /api/info` autenticado → `200` con
-    `{"version":"2.6.4","pid":9538,"urls":["http://100.125.0.87:4096"],"paths":{"tmp":"/tmp"},"capabilities":{"persistentPty":false}}`.
+    `{"version":"2.6.6","pid":4938,"urls":["http://100.125.0.87:4096"],"paths":{"tmp":"/tmp"},"capabilities":{"persistentPty":false}}`.
   - `GET /api/info` sin auth → `401`.
   - `GET /api/session` autenticado → `200`.
 - En el teléfono (prueba pendiente del usuario): configurar OpenCode Mobile con
   servidor `http://100.125.0.87:4096`, usuario `opencode` y el contenido de
   `~/.config/mcode/http.pass`. El teléfono debe estar en la misma tailnet.
-- TUI local (OpenCode 2.6.4): `OPENCODE_PASSWORD="$(cat ~/.config/mcode/http.pass)"
-  opencode --server http://100.125.0.87:4096`; probada el 2026-12-19 en ventana
-  `foot` (título `OpenCode TUI (mcode)`) contra el servidor desplegado, sin aviso
-  de versión y listando la sesión existente. No enviar prompts de prueba sin
-  querer consumir tokens.
+- TUI local (OpenCode 2.6.6): `OPENCODE_PASSWORD="$(cat ~/.config/mcode/http.pass)"
+  opencode --server http://100.125.0.87:4096`; probada el 2026-12-20 en tmux
+  contra el servidor desplegado (UI `M-Code` + `2.6.6`, sin aviso de versión ni
+  toast de migración; `migration/v1` y `mcp/resource` una sola petición cada
+  uno). No enviar prompts de prueba sin querer consumir tokens.
 
 ## Configuración
 
@@ -75,7 +80,7 @@ máquina; no contiene secretos (solo rutas a ficheros 0600).
   `MCODE_YOLO`, `MCODE_NO_SANDBOX`), `http.env` (`MCODE_STATE_DIR`,
   `MCODE_WORKDIR`, `MCODE_HTTP_BIND`, `MCODE_HTTP_PASSWORD_FILE`,
   `MCODE_HTTP_ACCESS_LOG`, `MCODE_HTTP_RATE_LIMIT=300` para el abanico de
-  peticiones de la TUI 2.6.4; el default del binario es 60/min),
+  peticiones de la TUI 2.6.6; el default del binario es 60/min),
   `tg.env` (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USERS`). `http.pass`
   contiene la contraseña Basic.
 - Scripts runit activos:

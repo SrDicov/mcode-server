@@ -44,7 +44,7 @@ use types::{
 use wal_read::{WalCache, WalMessage, WalRole};
 
 const DEFAULT_BIND: &str = "127.0.0.1:4096";
-const OPENCODE_COMPAT_VERSION: &str = "2.6.4";
+const OPENCODE_COMPAT_VERSION: &str = "2.6.6";
 const MAX_HTTP_HEAD: usize = 16 * 1024;
 const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
 const MAX_TCP_CLIENTS: usize = 64;
@@ -1967,23 +1967,126 @@ impl HttpServer {
                     PendingOpKind::McpList,
                 );
             }
-            (_, path) if path.starts_with("/api/experimental/mcp/") => {
-                self.send_unsupported(
+            ("GET", "/api/mcp/resource") => {
+                #[derive(Serialize)]
+                struct ResourceCatalog {
+                    resources: [(); 0],
+                    templates: [(); 0],
+                }
+                #[derive(Serialize)]
+                struct ResourceCatalogResp<'a> {
+                    location: LocationPublicRef<'a>,
+                    data: ResourceCatalog,
+                }
+                // mcode's daemon exposes MCP server status/tools, not resources.
+                let resp = ResourceCatalogResp {
+                    location: LocationPublicRef {
+                        directory: &self.cfg.workdir,
+                    },
+                    data: ResourceCatalog {
+                        resources: [],
+                        templates: [],
+                    },
+                };
+                let raw = json_bytes(&resp);
+                self.send_json_bytes(client_id, 200, &raw, ka);
+            }
+            ("GET", "/api/experimental/migration/v1") => {
+                #[derive(Serialize)]
+                struct MigrationStatus {
+                    status: &'static str,
+                }
+                // mcode has no OpenCode V1 (SQLite) history; sessions live in
+                // the daemon WAL. OpenCode's no-op V1Migration layer answers the same.
+                self.send_json(
                     client_id,
+                    200,
+                    &MigrationStatus {
+                        status: "completed",
+                    },
                     ka,
-                    "runtime MCP management (servers are configured statically in config.json and started per session)",
                 );
             }
-            ("GET", "/api/skill")
-            | ("GET", "/api/reference")
+            ("GET", "/api/vcs") => {
+                let wd = Path::new(&self.cfg.workdir);
+                let data = match git_dir_of(wd) {
+                    Some(git) => VcsInfoOut {
+                        provider: Some("git"),
+                        branch: read_git_branch(&git),
+                    },
+                    None => VcsInfoOut::default(),
+                };
+                let resp = VcsResp {
+                    location: LocationPublicRef {
+                        directory: &self.cfg.workdir,
+                    },
+                    data,
+                };
+                let raw = json_bytes(&resp);
+                self.send_json_bytes(client_id, 200, &raw, ka);
+            }
+            ("GET", "/api/skill") => {
+                let resp = SkillListResp {
+                    location: LocationPublicRef {
+                        directory: &self.cfg.workdir,
+                    },
+                    data: list_skills(Path::new(&self.cfg.workdir)),
+                };
+                let raw = json_bytes(&resp);
+                self.send_json_bytes(client_id, 200, &raw, ka);
+            }
+            ("GET", "/api/reference")
             | ("GET", "/api/plugin")
             | ("GET", "/api/form")
             | ("GET", "/api/pty")
             | ("GET", "/api/shell") => {
-                self.send_unsupported(client_id, ka, "this surface");
+                // mcode-http loads no OpenCode server plugins, references, forms,
+                // PTYs, or shells: every list for those surfaces is truthfully empty.
+                let resp = EmptyListResp {
+                    location: LocationPublicRef {
+                        directory: &self.cfg.workdir,
+                    },
+                    data: [],
+                };
+                let raw = json_bytes(&resp);
+                self.send_json_bytes(client_id, 200, &raw, ka);
             }
-            ("GET", "/api/experimental/job") | ("GET", "/api/experimental/automation") => {
-                self.send_unsupported(client_id, ka, "jobs/automation");
+            ("GET", "/api/permission/saved") => {
+                #[derive(Serialize)]
+                struct SavedPermissionsResp {
+                    data: [(); 0],
+                }
+                // mcode stores permission rules in config.json, not saved approvals.
+                self.send_json(client_id, 200, &SavedPermissionsResp { data: [] }, ka);
+            }
+            ("GET", "/api/experimental/job") => {
+                #[derive(Serialize)]
+                struct JobListResp {
+                    data: [(); 0],
+                }
+                // mcode turns run inline; there is no background job registry.
+                self.send_json(client_id, 200, &JobListResp { data: [] }, ka);
+            }
+            ("GET", "/api/worktree") => {
+                let Some(project_id) = req
+                    .query
+                    .iter()
+                    .find(|(k, _)| k == "projectID")
+                    .map(|(_, v)| v.trim())
+                else {
+                    self.send_client_error(client_id, ka, 400, "Missing projectID");
+                    return;
+                };
+                if project_id != PROJECT_ID {
+                    self.send_client_error(client_id, ka, 404, "Project not found");
+                    return;
+                }
+                self.send_json(
+                    client_id,
+                    200,
+                    &worktree_list(Path::new(&self.cfg.workdir)),
+                    ka,
+                );
             }
             ("GET", "/api/experimental/voice/models") => {
                 #[derive(Serialize)]
@@ -2023,7 +2126,12 @@ impl HttpServer {
                 self.send_raw_http(client_id, &raw, ka);
             }
             ("GET", "/api/config/shell") => {
-                self.send_unsupported(client_id, ka, "shell configuration");
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "shell configuration is not supported by mcode-http: it exposes no shell runtime and reads no shell config",
+                    "Use the daemon's bash tool through POST /api/session/:id/prompt.",
+                );
             }
             ("GET", "/api/experimental/push") => {
                 #[derive(Serialize)]
@@ -2048,30 +2156,6 @@ impl HttpServer {
                     },
                     ka,
                 );
-            }
-            ("PUT", path) if path.starts_with("/api/experimental/push/device/") => {
-                #[derive(Serialize)]
-                struct PushRegisteredResp {
-                    data: PushRegistered,
-                }
-                #[derive(Serialize)]
-                struct PushRegistered {
-                    #[serde(rename = "publicKey")]
-                    public_key: String,
-                }
-                self.send_json(
-                    client_id,
-                    200,
-                    &PushRegisteredResp {
-                        data: PushRegistered {
-                            public_key: String::new(),
-                        },
-                    },
-                    ka,
-                );
-            }
-            ("DELETE", path) if path.starts_with("/api/experimental/push/device/") => {
-                self.send_no_content(client_id, ka);
             }
             ("GET", "/api/model") => {
                 self.start_control_rpc(
@@ -2234,8 +2318,8 @@ impl HttpServer {
                     self.dispatch_session_subpath(client_id, ka, ApiVer::V1, m, rest, &req.body);
                     return;
                 }
-                if is_unsupported_surface(p) {
-                    self.send_unsupported(client_id, ka, "this surface");
+                if let Some((message, hint)) = unsupported_surface(p) {
+                    self.send_unsupported(client_id, ka, message, hint);
                     return;
                 }
                 self.send_client_error(client_id, ka, 404, "Not found");
@@ -2566,13 +2650,19 @@ impl HttpServer {
                 }
             }
             ("POST", [_, "move"]) | ("POST", [_, "synthetic"]) if ver == ApiVer::V2 => {
-                self.send_unsupported(client_id, ka, "this session surface");
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "moving or synthesizing sessions is not supported by mcode-http: sessions are directories in the daemon state",
+                    "Use POST /api/session/:id/fork to branch a session or PATCH /api/session/:id to rename it.",
+                );
             }
             ("POST", [_, "shell"]) => {
                 self.send_unsupported(
                     client_id,
                     ka,
-                    "session shell (use POST /api/session/:id/prompt with the bash tool)",
+                    "session shell is not supported by mcode-http: use the bash tool through POST /api/session/:id/prompt instead",
+                    "Send a prompt that invokes the bash tool; the daemon runs it confined to its --workdir.",
                 );
             }
             ("GET", [_, "context"]) if ver == ApiVer::V2 => {
@@ -2618,14 +2708,53 @@ impl HttpServer {
                 let _ = req.idle;
                 self.send_no_content(client_id, ka);
             }
-            (_, [_, "form", ..]) | (_, [_, "context", ..]) | ("GET", [_, "log"]) => {
-                self.send_unsupported(client_id, ka, "this session surface");
+            (_, [_, "form", ..]) => {
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "creating, replying to, or cancelling forms is not supported by mcode-http: mcode never emits forms",
+                    "Answer permission prompts with POST /api/session/:id/permission/:requestID/reply; GET /api/session/:id/form is an empty list.",
+                );
             }
-            ("PUT", [_, "environment"])
-            | ("POST", [_, "background"])
-            | ("POST", [_, "view"])
-            | ("POST", [_, "generate"]) => {
-                self.send_unsupported(client_id, ka, "this session surface");
+            (_, [_, "context", ..]) | ("GET", [_, "log"]) => {
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "experimental session context subroutes and the session log are not supported by mcode-http",
+                    "Use GET /api/session/:id/message for the transcript and GET /api/session/:id/context for the active context.",
+                );
+            }
+            ("PUT", [_, "environment"]) => {
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "per-session environment overrides are not supported by mcode-http",
+                    "The daemon process environment is fixed; configure providers and keys in config.json.",
+                );
+            }
+            ("POST", [_, "background"]) => {
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "background jobs are not supported by mcode-http: turns run inline inside their session",
+                    "Cancel a running turn with POST /api/session/:id/abort; GET /api/experimental/job is always empty.",
+                );
+            }
+            ("POST", [_, "view"]) => {
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "session view on the v1 API is not supported by mcode-http",
+                    "Use POST /api/session/:id/view on /api with {\"idle\": <number>}.",
+                );
+            }
+            ("POST", [_, "generate"]) => {
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "per-session generation endpoints are not supported by mcode-http",
+                    "Use POST /api/session/:id/prompt with the desired model and attachments.",
+                );
             }
             ("POST", [_, "message"]) if ver == ApiVer::V1 => {
                 let Ok(req) = serde_json::from_slice::<V1PromptReq>(body) else {
@@ -2822,7 +2951,12 @@ impl HttpServer {
                 }
                 match req.delivery.as_deref() {
                     Some("queue") => self.send_no_content(client_id, ka),
-                    Some("steer") => self.send_unsupported(client_id, ka, "steering"),
+                    Some("steer") => self.send_unsupported(
+                        client_id,
+                        ka,
+                        "inbox steering delivery is not supported by mcode-http: queued turns run in order",
+                        "Keep delivery \"queue\" or cancel the queued turn with DELETE /api/session/:id/inbox/:turn.",
+                    ),
                     _ => self.send_client_error(client_id, ka, 400, "Invalid delivery"),
                 }
             }
@@ -2851,7 +2985,12 @@ impl HttpServer {
                 );
             }
             ("GET", [_, "diff"]) if ver == ApiVer::V2 => {
-                self.send_unsupported(client_id, ka, "session diffs");
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "session diffs are not supported by mcode-http: it cannot run git (execve is blocked by its seccomp filter)",
+                    "Read files over GET /api/fs/read/* and inspect Git outside mcode.",
+                );
             }
             ("POST", [_, "abort"]) | ("POST", [_, "interrupt"]) => {
                 self.start_control_rpc(
@@ -2863,6 +3002,18 @@ impl HttpServer {
                 );
             }
             ("GET", [_, "permission"]) => {
+                // OpenCode 2.6.6: pending permissions live in memory, so a
+                // session without live capabilities has none; don't boot it.
+                if !self.cfg.sessions_dir.join(&name).is_dir() {
+                    let empty: Vec<V2PermissionReqView> = Vec::new();
+                    match ver {
+                        ApiVer::V1 => self.send_json(client_id, 200, &empty, ka),
+                        ApiVer::V2 => {
+                            self.send_json(client_id, 200, &V2DataResp { data: empty }, ka)
+                        }
+                    }
+                    return;
+                }
                 if let Ok(conn) = self.pool.ensure_session_stream(&name)
                     && let Some(sid) = conn.daemon_sid
                 {
@@ -2877,13 +3028,26 @@ impl HttpServer {
                 );
             }
             ("GET", [_, "permission", _]) => {
-                self.send_unsupported(client_id, ka, "single permission lookup");
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "fetching a single permission by request id is not supported by mcode-http",
+                    "List pending prompts with GET /api/session/:id/permission and answer with POST /api/session/:id/permission/:requestID/reply.",
+                );
             }
             ("POST", [_, "permissions", pid_str]) => {
                 self.handle_permission_reply_req(client_id, ka, ApiVer::V1, name, pid_str, body);
             }
             ("POST", [_, "permission", pid_str, "reply"]) => {
                 self.handle_permission_reply_req(client_id, ka, ApiVer::V2, name, pid_str, body);
+            }
+            ("POST", [_, "permission"]) => {
+                self.send_unsupported(
+                    client_id,
+                    ka,
+                    "creating ad-hoc permission requests is not supported by mcode-http: prompts are emitted by the daemon when a tool needs approval",
+                    "Approve real prompts with POST /api/session/:id/permission/:requestID/reply.",
+                );
             }
             _ => self.send_client_error(client_id, ka, 404, "Not found"),
         }
@@ -4470,16 +4634,18 @@ impl HttpServer {
 
     /// Typed `E_UNSUPPORTED` (HTTP 501) for known OpenCode surfaces this adapter
     /// cannot serve; never a false success.
-    fn send_unsupported(&mut self, client_id: u64, keep_alive: bool, feature: &str) {
+    fn send_unsupported(&mut self, client_id: u64, keep_alive: bool, message: &str, hint: &str) {
         self.etag_ctx.remove(&client_id);
         #[derive(Serialize)]
         struct ErrBody<'a> {
             error: &'a str,
-            message: String,
+            message: &'a str,
+            hint: &'a str,
         }
         let json = serde_json::to_vec(&ErrBody {
             error: "E_UNSUPPORTED",
-            message: format!("{feature} is not supported by mcode-http"),
+            message,
+            hint,
         })
         .unwrap_or_else(|_| b"{}".to_vec());
         let resp = build_http_response(501, "application/json", &json, keep_alive);
@@ -5006,51 +5172,577 @@ fn project_display_name(workdir: &str) -> &str {
         .unwrap_or("mcode")
 }
 
-/// Known OpenCode P2-A surfaces that `mcode-http` cannot serve over `mcd/1`:
-/// answer `501 E_UNSUPPORTED` instead of a false success or a misleading 404.
-fn is_unsupported_surface(path: &str) -> bool {
-    const EXACT: &[&str] = &["/api/config/shell"];
-    const PREFIXES: &[&str] = &[
-        "/api/worktree",
-        "/api/shell",
-        "/api/pty",
-        "/api/experimental/persistent-pty",
-        "/api/mcp",
-        "/api/experimental/mcp",
-        "/api/experimental/job",
-        "/api/experimental/automation",
-        "/api/credential",
-        "/api/integration/",
-        "/api/form",
-        "/api/experimental/migration",
-        "/api/experimental/usage",
-        "/api/experimental/session/",
-        "/api/experimental/integration",
-        "/api/experimental/client-mcp",
-        "/api/rpc/",
-        "/api/plugin",
-        "/api/debug",
-        "/api/vcs",
-        "/api/websearch",
-        "/api/skill",
-        "/api/reference",
-        "/api/permission/saved",
-        "/api/experimental/artifacts",
-        "/api/experimental/blob",
-        "/api/experimental/browser",
-        "/api/experimental/config",
-        "/api/experimental/fs",
-        "/api/experimental/generate",
-        "/api/experimental/location",
-        "/api/experimental/machine",
-        "/api/experimental/media",
-        "/api/experimental/push/",
-        "/api/experimental/secret",
-        "/api/experimental/skill",
-        "/api/experimental/space",
-        "/api/experimental/voice",
+const SKILL_ROOTS: &[&str] = &[
+    ".opencode/skill",
+    ".opencode/skills",
+    ".claude/skills",
+    ".agents/skills",
+    ".mcode/skills",
+];
+
+#[derive(Default, Serialize)]
+struct VcsBranchOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<String>,
+    #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
+    default: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+struct VcsInfoOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<&'static str>,
+    branch: VcsBranchOut,
+}
+
+#[derive(Serialize)]
+struct VcsResp<'a> {
+    location: LocationPublicRef<'a>,
+    data: VcsInfoOut,
+}
+
+#[derive(Serialize)]
+struct SkillInfoOut {
+    id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    path: String,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct SkillListResp<'a> {
+    location: LocationPublicRef<'a>,
+    data: Vec<SkillInfoOut>,
+}
+
+#[derive(Serialize)]
+struct EmptyListResp<'a> {
+    location: LocationPublicRef<'a>,
+    data: [(); 0],
+}
+
+#[derive(Serialize)]
+struct WorktreeOut {
+    directory: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strategy: Option<&'static str>,
+}
+
+/// Resolve `.git` without spawning git (mcode-http cannot execve): a directory
+/// or the `gitdir:` pointer file used by linked worktrees.
+fn git_dir_of(workdir: &Path) -> Option<PathBuf> {
+    let dot_git = workdir.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git);
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&dot_git).ok()?;
+    let rest = text.trim().strip_prefix("gitdir:")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(rest);
+    Some(if p.is_absolute() { p } else { workdir.join(p) })
+}
+
+fn read_git_branch(git_dir: &Path) -> VcsBranchOut {
+    let head = fs::read_to_string(git_dir.join("HEAD")).unwrap_or_default();
+    let current = head
+        .trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(str::to_string);
+    let heads = git_head_names(git_dir);
+    let default = read_remote_head(git_dir)
+        .or_else(|| {
+            read_git_config_default_branch(git_dir).filter(|b| heads.iter().any(|h| h == b))
+        })
+        .or_else(|| {
+            ["main", "master"]
+                .into_iter()
+                .find(|b| heads.iter().any(|h| h == b))
+                .map(str::to_string)
+        });
+    VcsBranchOut { current, default }
+}
+
+fn read_git_config(git_dir: &Path) -> String {
+    fs::read_to_string(git_dir.join("config")).unwrap_or_default()
+}
+
+fn git_remote_names(git_dir: &Path) -> Vec<String> {
+    let cfg = read_git_config(git_dir);
+    let mut names = Vec::new();
+    for line in cfg.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("[remote ") else {
+            continue;
+        };
+        let Some(name) = rest
+            .strip_suffix(']')
+            .map(str::trim)
+            .and_then(|q| q.strip_prefix('"'))
+            .and_then(|q| q.strip_suffix('"'))
+        else {
+            continue;
+        };
+        if !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+fn read_remote_head(git_dir: &Path) -> Option<String> {
+    let names = git_remote_names(git_dir);
+    let remote = if names.iter().any(|n| n == "origin") {
+        "origin"
+    } else if names.len() == 1 {
+        names[0].as_str()
+    } else if names.iter().any(|n| n == "upstream") {
+        "upstream"
+    } else {
+        names.first()?.as_str()
+    };
+    let head = fs::read_to_string(git_dir.join("refs/remotes").join(remote).join("HEAD")).ok()?;
+    let prefix = format!("ref: refs/remotes/{remote}/");
+    head.trim()
+        .strip_prefix(&prefix)
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+}
+
+fn read_git_config_default_branch(git_dir: &Path) -> Option<String> {
+    let cfg = read_git_config(git_dir);
+    let mut in_init = false;
+    for line in cfg.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_init = t.eq_ignore_ascii_case("[init]");
+        } else if in_init
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case("defaultBranch")
+        {
+            let v = v.trim().trim_matches('"');
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn git_head_names(git_dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut stack = vec![(git_dir.join("refs/heads"), String::new())];
+    let mut seen = 0usize;
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            seen += 1;
+            if seen > 4096 {
+                break;
+            }
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            let Ok(name) = ent.file_name().into_string() else {
+                continue;
+            };
+            let full = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if ft.is_dir() {
+                stack.push((ent.path(), full));
+            } else if ft.is_file() {
+                names.push(full);
+            }
+        }
+    }
+    if let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) {
+        for line in packed.lines() {
+            let line = line.trim();
+            if line.starts_with('#') || line.starts_with('^') {
+                continue;
+            }
+            if let Some((_, refname)) = line.split_once(' ')
+                && let Some(name) = refname.trim().strip_prefix("refs/heads/")
+            {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Root checkout plus linked worktrees discovered from `.git/worktrees/*/gitdir`.
+fn worktree_list(workdir: &Path) -> Vec<WorktreeOut> {
+    let Some(git_dir) = git_dir_of(workdir) else {
+        return Vec::new();
+    };
+    let root = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let root_s = root.to_string_lossy().into_owned();
+    let mut linked: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(git_dir.join("worktrees")) {
+        for ent in rd.flatten() {
+            if !ent.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let gitdir_file = ent.path().join("gitdir");
+            let meta = fs::symlink_metadata(&gitdir_file).ok();
+            if !meta.is_some_and(|m| m.is_file()) {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&gitdir_file)
+                && let Some(dir) = Path::new(text.trim()).parent()
+            {
+                let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+                let s = dir.to_string_lossy().into_owned();
+                if s != root_s && !linked.contains(&s) {
+                    linked.push(s);
+                }
+            }
+        }
+    }
+    linked.sort();
+    let mut out = vec![WorktreeOut {
+        directory: root_s,
+        strategy: None,
+    }];
+    out.extend(linked.into_iter().map(|directory| WorktreeOut {
+        directory,
+        strategy: Some("git"),
+    }));
+    out
+}
+
+/// Parse optional YAML frontmatter (OpenCode `SkillFile.parse` subset): fields
+/// `name` and `description`; body is the markdown after the closing delimiter.
+fn parse_skill(text: &str, id: &str) -> (String, Option<String>, String) {
+    let mut name = id.to_string();
+    let mut description = None;
+    let mut lines = text.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return (name, description, String::new());
+    };
+    if first.trim_end_matches(['\r', '\n']) != "---" {
+        return (name, description, text.to_string());
+    }
+    let mut rest = String::new();
+    let mut closed = false;
+    for line in lines {
+        if !closed && line.trim_end_matches(['\r', '\n']) == "---" {
+            closed = true;
+            continue;
+        }
+        if !closed {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            match k.trim() {
+                "name" if !v.is_empty() => name = v.to_string(),
+                "description" if description.is_none() => description = Some(v.to_string()),
+                _ => {}
+            }
+        } else {
+            rest.push_str(line);
+        }
+    }
+    if !closed {
+        return (name, description, text.to_string());
+    }
+    (name, description, rest)
+}
+
+/// Skills under the workdir (landlocked roots); global skill dirs are outside
+/// mcode-http's Landlock ruleset and stay in the daemon. Symlinks are skipped.
+fn list_skills(workdir: &Path) -> Vec<SkillInfoOut> {
+    const MAX_SKILL_BYTES: u64 = 256 << 10;
+    let mut out: Vec<SkillInfoOut> = Vec::new();
+    for root in SKILL_ROOTS {
+        let root_path = workdir.join(root);
+        let Ok(rmeta) = fs::symlink_metadata(&root_path) else {
+            continue;
+        };
+        if !rmeta.is_dir() {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&root_path) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = rd
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            if out.len() >= 32 {
+                return out;
+            }
+            let file = dir.join("SKILL.md");
+            let Ok(meta) = fs::symlink_metadata(&file) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_SKILL_BYTES {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let Some(id) = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+            else {
+                continue;
+            };
+            if out.iter().any(|s| s.id == id) {
+                continue;
+            }
+            let (name, description, content) = parse_skill(&text, &id);
+            let path = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+            out.push(SkillInfoOut {
+                id,
+                name,
+                description,
+                path: path.to_string_lossy().into_owned(),
+                content,
+            });
+        }
+    }
+    out
+}
+
+/// Known OpenCode 2.6.6 surfaces that `mcode-http` cannot serve over `mcd/1`:
+/// answer `501 E_UNSUPPORTED` with a specific reason and an actionable hint.
+fn unsupported_surface(path: &str) -> Option<(&'static str, &'static str)> {
+    const RULES: &[(&str, &str, &str)] = &[
+        (
+            "/api/worktree",
+            "creating, removing, or refreshing Git worktrees is not supported by mcode-http: its seccomp filter blocks execve, so it cannot run git",
+            "GET /api/worktree lists existing worktrees; create or remove them outside mcode with git worktree.",
+        ),
+        (
+            "/api/shell",
+            "running shell commands is not supported by mcode-http: it has no shell runtime and cannot execve",
+            "Use the daemon's bash tool via POST /api/session/:id/prompt; GET /api/shell lists no shells.",
+        ),
+        (
+            "/api/pty",
+            "PTY sessions are not supported by mcode-http: the daemon exposes no terminal service",
+            "Run interactive terminals outside mcode; the bash tool is non-interactive.",
+        ),
+        (
+            "/api/experimental/persistent-pty",
+            "persistent PTY sessions are not supported by mcode-http: the daemon exposes no terminal service",
+            "Run interactive terminals outside mcode; the bash tool is non-interactive.",
+        ),
+        (
+            "/api/experimental/mcp/",
+            "runtime MCP server management is not supported by mcode-http: MCP servers are configured statically in config.json and started per session",
+            "Edit mcpServers in config.json and restart the daemon; GET /api/mcp reports live client status.",
+        ),
+        (
+            "/api/mcp",
+            "MCP resource catalogs are not supported by mcode-http: MCP tools stay inside the daemon",
+            "Use GET /api/mcp for configured server status.",
+        ),
+        (
+            "/api/experimental/client-mcp",
+            "the client MCP socket endpoint is not supported by mcode-http: it has no MCP client transport",
+            "MCP servers are consumed by the daemon, not by mcode-http; see GET /api/mcp.",
+        ),
+        (
+            "/api/experimental/job",
+            "cancelling background jobs is not supported by mcode-http: turns run inline inside their session",
+            "Cancel a running turn with POST /api/session/:id/abort; GET /api/experimental/job is always empty.",
+        ),
+        (
+            "/api/experimental/automation",
+            "automation scheduling is not supported by mcode-http: mcode has no scheduler",
+            "Run recurring work externally; sessions can be driven through POST /api/session/:id/prompt.",
+        ),
+        (
+            "/api/credential",
+            "credential storage and activation are not supported by mcode-http",
+            "Provider API keys live in config.json providers[].api_key or api_key_env.",
+        ),
+        (
+            "/api/integration/",
+            "integration OAuth flows are not supported by mcode-http: there is no OAuth connection store",
+            "Configure API keys in config.json; GET /api/integration reports the static provider entry.",
+        ),
+        (
+            "/api/project/",
+            "updating project metadata (name, icon, commands) is not supported by mcode-http",
+            "GET /api/project reports the project derived from --workdir; edit files outside mcode.",
+        ),
+        (
+            "/api/form",
+            "creating or answering forms is not supported by mcode-http: mcode never emits forms",
+            "Answer permission prompts with POST /api/session/:id/permission/:requestID/reply; GET /api/form is an empty list.",
+        ),
+        (
+            "/api/experimental/migration",
+            "session import/migration is not supported by mcode-http",
+            "Sessions live in the daemon WAL; use mcode-cli migrate for Clarkode WAL migration.",
+        ),
+        (
+            "/api/experimental/usage",
+            "usage limit reporting is not supported by mcode-http",
+            "Use GET /api/session/:id/message for per-turn token usage.",
+        ),
+        (
+            "/api/experimental/session/",
+            "experimental session features (asset, export, import, stats, skill) are not supported by mcode-http",
+            "Use GET /api/session/:id/message or /api/session/:id/context for transcript data.",
+        ),
+        (
+            "/api/experimental/integration",
+            "experimental integration endpoints are not supported by mcode-http",
+            "Configure providers in config.json; GET /api/integration reports the static provider entry.",
+        ),
+        (
+            "/api/rpc/",
+            "OpenCode plugin RPC endpoints are not supported by mcode-http: it serves no plugin runtime",
+            "See docs/opencode-compat.md for the supported matrix.",
+        ),
+        (
+            "/api/plugin",
+            "server plugin management (GUI, check, update) is not supported by mcode-http: it loads no OpenCode server plugins",
+            "Daemon tool plugins are configured in config.json; GET /api/plugin is an empty list.",
+        ),
+        (
+            "/api/debug",
+            "debug heap dumps are not supported by mcode-http",
+            "Diagnose with GET /api/info, GET /api/mcp, and mcode-cli doctor.",
+        ),
+        (
+            "/api/vcs",
+            "vcs status, diff, branch, and init are not supported by mcode-http: its seccomp filter blocks execve, so it cannot run git",
+            "GET /api/vcs reports the current and default branch; inspect diffs outside mcode.",
+        ),
+        (
+            "/api/websearch",
+            "web search is not supported by mcode-http: the daemon has no search provider",
+            "Enable a search or fetch MCP server in config.json if needed.",
+        ),
+        (
+            "/api/skill",
+            "loading individual skill files is not supported by mcode-http",
+            "GET /api/skill lists discovered workdir skills with their full content.",
+        ),
+        (
+            "/api/reference",
+            "reference management is not supported by mcode-http: mcode has no project reference config",
+            "GET /api/reference is an empty list.",
+        ),
+        (
+            "/api/permission/saved",
+            "managing saved permissions is not supported by mcode-http",
+            "Permission rules come from config.json permissions; answer prompts via POST /api/session/:id/permission/:requestID/reply.",
+        ),
+        (
+            "/api/config/shell",
+            "shell configuration is not supported by mcode-http: it exposes no shell runtime and reads no shell config",
+            "Use the daemon's bash tool through POST /api/session/:id/prompt.",
+        ),
+        (
+            "/api/experimental/artifacts",
+            "artifact storage is not supported by mcode-http",
+            "Session outputs live in the daemon WAL and media store.",
+        ),
+        (
+            "/api/experimental/blob",
+            "blob storage is not supported by mcode-http",
+            "Attachments flow through POST /api/session/:id/prompt.",
+        ),
+        (
+            "/api/experimental/browser",
+            "browser automation is not supported by mcode-http",
+            "No headless browser is available in mcode.",
+        ),
+        (
+            "/api/experimental/config",
+            "experimental config APIs are not supported by mcode-http",
+            "Use GET /api/config and GET /api/location.",
+        ),
+        (
+            "/api/experimental/fs",
+            "experimental filesystem APIs are not supported by mcode-http",
+            "Use GET /api/fs/list, GET /api/fs/find, and GET /api/fs/read/*.",
+        ),
+        (
+            "/api/experimental/generate",
+            "image, video, speech, and text generation are not supported by mcode-http",
+            "mcode-daemon only serves chat completions.",
+        ),
+        (
+            "/api/experimental/location",
+            "scratch locations are not supported by mcode-http",
+            "mcode runs in a single workdir (--workdir); GET /api/location reports it.",
+        ),
+        (
+            "/api/experimental/machine",
+            "machine-level APIs are not supported by mcode-http",
+            "mcode-http is confined to its workdir and state directory.",
+        ),
+        (
+            "/api/experimental/media",
+            "experimental media endpoints are not supported by mcode-http",
+            "Attachments are ingested through POST /api/session/:id/prompt.",
+        ),
+        (
+            "/api/experimental/push",
+            "push notification registration is not supported by mcode-http: there is no push service",
+            "GET /api/experimental/push is a static empty view; no device can be registered.",
+        ),
+        (
+            "/api/experimental/secret",
+            "secret storage is not supported by mcode-http",
+            "Provider keys live in config.json providers[].api_key or api_key_env.",
+        ),
+        (
+            "/api/experimental/skill",
+            "experimental skill endpoints are not supported by mcode-http",
+            "GET /api/skill lists discovered workdir skills.",
+        ),
+        (
+            "/api/experimental/space",
+            "workspace spaces are not supported by mcode-http",
+            "mcode serves a single workdir.",
+        ),
+        (
+            "/api/experimental/voice",
+            "voice and transcription endpoints are not supported by mcode-http: there is no STT/TTS backend",
+            "GET /api/experimental/voice/models reports no models.",
+        ),
     ];
-    EXACT.contains(&path) || PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+    RULES
+        .iter()
+        .find(|(prefix, _, _)| path.starts_with(prefix))
+        .map(|&(_, message, hint)| (message, hint))
 }
 
 fn map_mcd_error_status(code: &str) -> u16 {
@@ -5117,7 +5809,7 @@ fn json_bytes<T: Serialize>(body: &T) -> Vec<u8> {
     serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-/// OpenCode 2.6.4 catalog GETs that carry weak `ETag`/`304` (mirrors `middleware/etag.ts`).
+/// OpenCode 2.6.6 catalog GETs that carry weak `ETag`/`304` (mirrors `middleware/etag.ts`).
 fn is_etag_path(path: &str) -> bool {
     matches!(
         path,

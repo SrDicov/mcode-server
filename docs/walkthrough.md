@@ -806,3 +806,65 @@ afecta binarios desplegados).
   60/min agotado por el abanico de ~30 GET al abrir la TUI).
 - Docs: `docs/opencode-compat.md` §0, `docs/agent-harness-compat.md` (nota de
   actualización), `docs/deploy-state.md`.
+
+## Checkpoint 2026-12-20 — contrato OpenCode 2.6.6 + TIER 1 P2-A
+
+- `crates/mcode-http/src/main.rs`: `OPENCODE_COMPAT_VERSION = "2.6.6"`
+  (`/api/info`, `/global/health`, `/api/health`, `/openapi.json`). Delta
+  `v2.6.4` → `v2.6.6` revisado en copia aparte de `anomalyco/opencode`
+  (`/tmp/opencode/opencode-266`): 217 operaciones OpenAPI idénticas; solo
+  `plugin.gui` gana `include=files` (`Plugin.GuiBundle.files?/filesError?`,
+  sigue 501) y `session.permission.list` de una sesión sin directorio devuelve
+  200 vacío sin arrancarla. `GET /api/session/:id/permission` (v2 y alias v1)
+  comprueba `<state_dir>/sessions/<name>` antes de `permissions.get`.
+- TIER 1 (sin métodos `mcd/1` nuevos): GET reales de solo lectura bajo
+  `--workdir` (Landlock, sin `execve`) — `GET /api/vcs` (`.git` parseado:
+  HEAD, remoto primario, `init.defaultBranch`, refs/heads recursivas y
+  `packed-refs`), `GET /api/worktree?projectID=` (raíz + `.git/worktrees/*/gitdir`;
+  400 sin projectID, 404 desconocido), `GET /api/skill` (`<root>/<dir>/SKILL.md`
+  en `.opencode/skill|skills`, `.claude/skills`, `.agents/skills`, `.mcode/skills`;
+  límites 32 skills / 256 KiB, symlinks ignorados, ETag/304), y GET de estado
+  honesto `GET /api/mcp/resource` (`{location,data:{resources:[],templates:[]}}`),
+  `GET /api/experimental/migration/v1` (`{"status":"completed"}`, mismo
+  resultado que el layer no-op de OpenCode y evita que la TUI 2.6.6 reintente
+  501 durante 30 s y muestre toast de error). Listados vacíos honestos:
+  `GET /api/shell|pty|form|reference|plugin|permission/saved|experimental/job`.
+- 501 con `message` específico + `hint` accionable (`send_unsupported` +
+  `unsupported_surface`); `PUT/DELETE /api/experimental/push/device/*` dejaron
+  de ser 200/204 falsos; `POST /api/session/:id/permission` y
+  `PATCH /api/project/:id` pasaron de 404 a 501.
+- Probe de las 217 operaciones OpenAPI (`/tmp/opencode/probe_ops.py`, daemon
+  ausente): `200:26, 400:8, 401:1, 404:8, 501:154, 503:17, 204:3`; 0 respuestas
+  501 sin `message`+`hint`.
+- Tests: `mcode-http` 15 unit + 7 integración; nueva
+  `opencode_v264_tier1_readonly_surfaces` (fixture `.git` con `feature/x`,
+  `origin/HEAD`, worktree enlazado, skills, ETag/304, 400/404 de worktree,
+  vacíos honestos, 501 con hint, sin `.git`); `p2a_surfaces_...` actualizada
+  (`/api/mcp/resource` y `migration/v1` 200; todos los 501 con hint);
+  `opencode_v1_v2...` exige `info["version"] == "2.6.6"` y
+  `GET /session/ses_Missing/permission` → `[]`.
+- **Gates**: `cargo fmt --check`; clippy workspace `-D warnings`;
+  `cargo test --workspace` **186 passed / 0 failed / 3 ignored**; fuzzers 1M
+  `3 passed`; cross-checks `no_std` (`x86_64-unknown-none`,
+  `aarch64-unknown-linux-musl`); `tear-mbt` `TEAR_MBT_PASS`; `shellcheck` +
+  `bash -n` `SHELL_OK`; `check_opencode_compat.sh` `opencode compat OK: 2.6.6`;
+  `measure_mem.sh` `MEMORY_GATES_PASS` (`mcode-daemon` ELF `1,521,976 B`,
+  `mcode-http` ELF `694,408 B`, `http_idle` USS `648 KiB`); `measure_shot.sh`
+  `MEMORY_SHOT_PASS` (`shot_elf_bytes=145624`).
+- **Despliegue/prueba**: musl release de los 5 binarios instalado
+  atómicamente en `~/.local/bin`; `sv restart` de daemon/http/tg (pids
+  31914/4938/31999 tras el rebuild de `mcode-http`); `/api/info` →
+  `version=2.6.6`, 401 sin auth; `/api/vcs` → `{branch:{}}`; `/api/worktree`
+  sin projectID → 400, con `prj_mcode` → `[]`; `/api/skill` → `[]`;
+  `/api/mcp/resource` → `{resources:[],templates:[]}`;
+  `/api/experimental/migration/v1` → `{"status":"completed"}`;
+  `/api/shell|form|plugin` → 200 `data:[]`; `/api/experimental/job` →
+  200 `{data:[]}`; `/api/rpc/...` y `POST /api/session/.../shell` → 501 con
+  `message`+`hint`; `GET /api/session/ses_Energy0/permission` y sesión
+  inexistente → 200 vacío (sin crear sesión); `mcode-cli doctor` OK.
+  TUI `opencode v2.6.6` probada en tmux con `--server` +
+  `OPENCODE_PASSWORD` (UI `M-Code`/`2.6.6`, sin warning de versión ni toast de
+  migración; `migration/v1` y `mcp/resource` una sola petición cada uno,
+  `auth=ok` en `http.log`).
+- Docs: `docs/opencode-compat.md` §0/§0.1 y §5b, `docs/agent-harness-compat.md`,
+  `docs/deploy-state.md`.
